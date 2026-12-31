@@ -1,14 +1,65 @@
 namespace vein
 
-pub const WAL_MAGIC: u32 = 0x314C_5756u32 // "VWL1" little-endian
-pub const WAL_HEADER_LEN: u64 = 21u64
+// ===========================================================================
+// Vein WAL v2 (wal.blood)
+// - 12-byte file header ("VEINWAL2" + version 2); non-WAL files fail hard
+// - 25-byte record header + 4-byte trailing CRC32C with in-header prev_crc
+// - All 11 WalOp tags keyed by stable (table_oid, attnum) + TxBegin/TxCommit
+// - 16 MiB WAL_MAX_PAYLOAD enforced BEFORE write_all_at; dynamic 8 KiB scratch
+// - Writer poisoning on ANY write/sync failure (rejects later writes w/ 58030)
+// - O(N) chunked streaming recovery (64 KiB initial buffer, half-compaction)
+// ===========================================================================
+
+pub const WAL_FILE_MAGIC: u64 = 0x324C_4157_4E49_4556u64 // "VEINWAL2" LE
+pub const WAL_FORMAT_VERSION: u32 = 2u32
+pub const WAL_FILE_HEADER_LEN: u64 = 12u64
+
+pub const WAL_MAGIC: u32 = 0x324C_5756u32 // "VWL2" LE
+pub const WAL_HEADER_LEN: u64 = 25u64
 pub const WAL_TRAILER_LEN: u64 = 4u64
-pub const WAL_OVERHEAD: u64 = 25u64
-pub const WAL_MAX_PAYLOAD: u64 = 4096u64
+pub const WAL_OVERHEAD: u64 = 29u64
+pub const WAL_MAX_PAYLOAD: u64 = 16_777_216u64 // 16 MiB
+
+const WAL_SCRATCH_INIT: u64 = 8192u64
+const WAL_SCRATCH_SHRINK_THRESHOLD: u64 = 262_144u64
+const WAL_READ_CHUNK: u64 = 65_536u64
+const WAL_MAX_ARRAY_DEPTH: u64 = 16u64
 
 pub const OP_INSERT_EVENT: u8 = 1u8
 pub const OP_CREATE_BRANCH: u8 = 2u8
 pub const OP_DROP_BRANCH: u8 = 3u8
+pub const OP_CREATE_TABLE: u8 = 4u8
+pub const OP_DROP_TABLE: u8 = 5u8
+pub const OP_ALTER_ADD_COL: u8 = 6u8
+pub const OP_DYN_INSERT: u8 = 7u8
+pub const OP_DYN_UPDATE: u8 = 8u8
+pub const OP_DYN_DELETE: u8 = 9u8
+pub const OP_TX_BEGIN: u8 = 10u8
+pub const OP_TX_COMMIT: u8 = 11u8
+
+const VAL_TAG_NULL: u8 = 0u8
+const VAL_TAG_BOOL: u8 = 1u8
+const VAL_TAG_INT: u8 = 2u8
+const VAL_TAG_FLOAT: u8 = 3u8
+const VAL_TAG_TS_US: u8 = 4u8
+const VAL_TAG_UUID: u8 = 5u8
+const VAL_TAG_TEXT: u8 = 6u8
+const VAL_TAG_BYTES: u8 = 7u8
+const VAL_TAG_JSONB: u8 = 8u8
+const VAL_TAG_ARRAY: u8 = 9u8
+
+@derive(std.Eq, std.Show, Copy)
+pub enum DurabilityMode {
+    Sync,
+    Batch,
+    Ephemeral,
+}
+
+@derive(std.Eq, Copy)
+pub enum WalWriterState {
+    Open,
+    Poisoned,
+}
 
 @derive(std.Eq, std.Show, Copy)
 pub struct EventRow {
@@ -18,39 +69,148 @@ pub struct EventRow {
     pub delta: i64
 }
 
-@derive(std.Eq, std.Show)
+pub struct WalColSpec {
+    pub attnum: u16
+    pub name: str
+    pub type_oid: u32
+    pub not_null: bool
+    pub is_pk: bool
+    pub default_kind: u8
+    pub default_lit: str
+    pub missing_val: DynVal
+}
+
+pub struct WalColDiff {
+    pub attnum: u16
+    pub val: DynVal
+}
+
+// No @derive(std.Show) on WalOp to keep binary size lean.
 pub enum WalOp {
     InsertEvent { row: EventRow },
     CreateBranch { parent_id: u32, fork_lsn: u64, name: str },
     DropBranch,
+    CreateTable { table_oid: u32, schema_name: str, table_name: str, cols: Vec<WalColSpec> },
+    DropTable { table_oid: u32 },
+    AlterAddCol { table_oid: u32, col: WalColSpec },
+    DynInsert { table_oid: u32, row_id: u64, vals: Vec<DynVal> },
+    DynUpdate { table_oid: u32, row_id: u64, diffs: Vec<WalColDiff> },
+    DynDelete { table_oid: u32, row_id: u64 },
+    TxBegin { tx_id: u64 },
+    TxCommit { tx_id: u64 },
 }
 
-@derive(std.Eq, std.Show)
 pub struct WalRecord {
     pub lsn: u64
     pub branch_id: u32
     pub op: WalOp
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, Copy)
 pub enum WalError {
     CorruptHeader,
+    CorruptRecord,
     PayloadTooLarge,
+    WriterPoisoned,
     InvalidUtf8,
 }
 
-pub fn encode_record_into(rec: WalRecord, mut out: std.bytes.Bytes) {
+// ---------------------------------------------------------------------------
+// 1. Binary Encoding Helpers (Single-Pass Length Patching + Chained CRC32C)
+// ---------------------------------------------------------------------------
+
+fn patch_u32_le(mut out: std.bytes.Bytes, off: u64, val: u32) {
+    let s: [u8] = out.slice_mut(off, off + 4u64)
+    s[0u64] = (val & 0xFFu32).to_u8()
+    s[1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    s[2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    s[3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+fn encode_dyn_val(v: DynVal, mut out: std.bytes.Bytes, depth: u64) fails { WalError } {
+    if depth > WAL_MAX_ARRAY_DEPTH {
+        fail .PayloadTooLarge
+    }
+    match v {
+        .Null => out.push_byte(VAL_TAG_NULL),
+        .Bool(b) => {
+            out.push_byte(VAL_TAG_BOOL)
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        .Int(n) => {
+            out.push_byte(VAL_TAG_INT)
+            out.push_u64_le(n.to_u64())
+        }
+        .FloatBits(bits) => {
+            out.push_byte(VAL_TAG_FLOAT)
+            out.push_u64_le(bits)
+        }
+        .TimestampUs(us) => {
+            out.push_byte(VAL_TAG_TS_US)
+            out.push_u64_le(us.to_u64())
+        }
+        .Uuid(hi, lo) => {
+            out.push_byte(VAL_TAG_UUID)
+            out.push_u64_le(hi)
+            out.push_u64_le(lo)
+        }
+        .Text(s) => {
+            out.push_byte(VAL_TAG_TEXT)
+            push_len_str(mut out, s)
+        }
+        .Bytes(bs) => {
+            out.push_byte(VAL_TAG_BYTES)
+            out.push_u32_le(bs.len().to_u32())
+            out.push_bytes(bs.view_of())
+        }
+        .Jsonb(s) => {
+            out.push_byte(VAL_TAG_JSONB)
+            push_len_str(mut out, s)
+        }
+        .Array(xs) => {
+            out.push_byte(VAL_TAG_ARRAY)
+            out.push_u32_le(xs.len().to_u32())
+            for i in 0..xs.len() {
+                encode_dyn_val(xs[i], mut out, depth + 1u64)?
+            }
+        }
+    }
+}
+
+fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalError } {
+    out.push_u16_le(col.attnum)
+    push_len_str(mut out, col.name)
+    out.push_u32_le(col.type_oid)
+    let flags: u8 = (if col.not_null { 1u8 } else { 0u8 }) | (if col.is_pk { 2u8 } else { 0u8 })
+    out.push_byte(flags)
+    out.push_byte(col.default_kind)
+    push_len_str(mut out, col.default_lit)
+    encode_dyn_val(col.missing_val, mut out, 0u64)?
+}
+
+/// Encodes one WAL v2 record in a single pass with in-header `prev_crc`,
+/// checking `WAL_MAX_PAYLOAD` BEFORE returning its chained CRC32C.
+pub fn encode_op_v2(
+    lsn: u64,
+    branch_id: u32,
+    op: WalOp,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { WalError } {
     let start: u64 = out.len()
     out.push_u32_le(WAL_MAGIC)
-    let payload_len: u32 = match rec.op {
-        .InsertEvent { .. } => 32u32,
-        .CreateBranch { name, .. } => (12u64 + name.len()).to_u32(),
-        .DropBranch => 0u32,
-    }
-    out.push_u32_le(payload_len)
-    out.push_u64_le(rec.lsn)
-    out.push_u32_le(rec.branch_id)
-    match rec.op {
+    let len_off: u64 = out.len()
+    out.push_u32_le(0u32) // placeholder for payload_len
+    out.push_u32_le(prev_crc)
+    out.push_u64_le(lsn)
+    out.push_u32_le(branch_id)
+
+    match op {
         .InsertEvent { row } => {
             out.push_byte(OP_INSERT_EVENT)
             out.push_u64_le(row.tenant_id)
@@ -67,119 +227,313 @@ pub fn encode_record_into(rec: WalRecord, mut out: std.bytes.Bytes) {
         .DropBranch => {
             out.push_byte(OP_DROP_BRANCH)
         }
+        .CreateTable { table_oid, schema_name, table_name, cols } => {
+            out.push_byte(OP_CREATE_TABLE)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, schema_name)
+            push_len_str(mut out, table_name)
+            out.push_u16_le(cols.len().to_u16())
+            for i in 0..cols.len() {
+                encode_col_spec(cols[i], mut out)?
+            }
+        }
+        .DropTable { table_oid } => {
+            out.push_byte(OP_DROP_TABLE)
+            out.push_u32_le(table_oid)
+        }
+        .AlterAddCol { table_oid, col } => {
+            out.push_byte(OP_ALTER_ADD_COL)
+            out.push_u32_le(table_oid)
+            encode_col_spec(col, mut out)?
+        }
+        .DynInsert { table_oid, row_id, vals } => {
+            out.push_byte(OP_DYN_INSERT)
+            out.push_u32_le(table_oid)
+            out.push_u64_le(row_id)
+            out.push_u16_le(vals.len().to_u16())
+            for i in 0..vals.len() {
+                encode_dyn_val(vals[i], mut out, 0u64)?
+            }
+        }
+        .DynUpdate { table_oid, row_id, diffs } => {
+            out.push_byte(OP_DYN_UPDATE)
+            out.push_u32_le(table_oid)
+            out.push_u64_le(row_id)
+            out.push_u16_le(diffs.len().to_u16())
+            for i in 0..diffs.len() {
+                out.push_u16_le(diffs[i].attnum)
+                encode_dyn_val(diffs[i].val, mut out, 0u64)?
+            }
+        }
+        .DynDelete { table_oid, row_id } => {
+            out.push_byte(OP_DYN_DELETE)
+            out.push_u32_le(table_oid)
+            out.push_u64_le(row_id)
+        }
+        .TxBegin { tx_id } => {
+            out.push_byte(OP_TX_BEGIN)
+            out.push_u64_le(tx_id)
+        }
+        .TxCommit { tx_id } => {
+            out.push_byte(OP_TX_COMMIT)
+            out.push_u64_le(tx_id)
+        }
     }
+
     let body_end: u64 = out.len()
+    let payload_len: u64 = body_end - (start + WAL_HEADER_LEN)
+    if payload_len > WAL_MAX_PAYLOAD {
+        fail .PayloadTooLarge
+    }
+    patch_u32_le(mut out, len_off, payload_len.to_u32())
     let crc: u32 = std.hash.crc32c(out.view_of()[start..body_end])
     out.push_u32_le(crc)
+    crc
+}
+
+pub fn encode_record_v2(
+    rec: WalRecord,
+    prev_crc: u32,
+    mut out: std.bytes.Bytes,
+) -> u32 fails { WalError } {
+    encode_op_v2(rec.lsn, rec.branch_id, rec.op, prev_crc, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary Decoding Helpers (Bounds-Checked, Hard Error on CRC-Valid Corrupt)
+// ---------------------------------------------------------------------------
+
+fn read_u16_le(data: [u8], pos: u64, end: u64) -> (u16, u64) fails { WalError } {
+    if pos + 2u64 > end { fail .CorruptRecord }
+    let lo: u16 = data[pos].to_u16()
+    let hi: u16 = data[pos + 1u64].to_u16()
+    (lo | (hi << 8u16), pos + 2u64)
+}
+
+fn read_u32_le(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { WalError } {
+    if pos + 4u64 > end { fail .CorruptRecord }
+    (std.bytes.load_u32_le(data, pos), pos + 4u64)
+}
+
+fn read_u64_le(data: [u8], pos: u64, end: u64) -> (u64, u64) fails { WalError } {
+    if pos + 8u64 > end { fail .CorruptRecord }
+    (std.bytes.load_u64_le(data, pos), pos + 8u64)
+}
+
+fn read_len_str(data: [u8], pos: u64, end: u64) -> (str, u64) fails { WalError } {
+    let (slen_u, p1) = read_u32_le(data, pos, end)?
+    let slen: u64 = slen_u.to_u64()
+    if slen > end - p1 { fail .CorruptRecord }
+    let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[p1..(p1 + slen)])
+    let .Ok(s) = s_res else { fail .InvalidUtf8 }
+    (s, p1 + slen)
+}
+
+fn decode_dyn_val(data: [u8], pos: u64, end: u64, depth: u64) -> (DynVal, u64) fails { WalError } {
+    if depth > WAL_MAX_ARRAY_DEPTH || pos >= end { fail .CorruptRecord }
+    let tag: u8 = data[pos]
+    let p: u64 = pos + 1u64
+    if tag == VAL_TAG_NULL {
+        return (.Null, p)
+    }
+    if tag == VAL_TAG_BOOL {
+        if p >= end { fail .CorruptRecord }
+        return (.Bool(data[p] != 0u8), p + 1u64)
+    }
+    if tag == VAL_TAG_INT {
+        let (v, p2) = read_u64_le(data, p, end)?
+        return (.Int(v.to_i64()), p2)
+    }
+    if tag == VAL_TAG_FLOAT {
+        let (bits, p2) = read_u64_le(data, p, end)?
+        return (.FloatBits(bits), p2)
+    }
+    if tag == VAL_TAG_TS_US {
+        let (v, p2) = read_u64_le(data, p, end)?
+        return (.TimestampUs(v.to_i64()), p2)
+    }
+    if tag == VAL_TAG_UUID {
+        let (hi, p1) = read_u64_le(data, p, end)?
+        let (lo, p2) = read_u64_le(data, p1, end)?
+        return (.Uuid(hi, lo), p2)
+    }
+    if tag == VAL_TAG_TEXT {
+        let (s, p2) = read_len_str(data, p, end)?
+        return (.Text(s), p2)
+    }
+    if tag == VAL_TAG_BYTES {
+        let (blen_u, p1) = read_u32_le(data, p, end)?
+        let blen: u64 = blen_u.to_u64()
+        if blen > end - p1 { fail .CorruptRecord }
+        let bs: Vec<u8> = data[p1..(p1 + blen)].to_vec()
+        return (.Bytes(bs), p1 + blen)
+    }
+    if tag == VAL_TAG_JSONB {
+        let (s, p2) = read_len_str(data, p, end)?
+        return (.Jsonb(s), p2)
+    }
+    if tag == VAL_TAG_ARRAY {
+        let (cnt_u, p1) = read_u32_le(data, p, end)?
+        let cnt: u64 = cnt_u.to_u64()
+        if cnt > end - p1 { fail .CorruptRecord }
+        let xs: Vec<DynVal> = Vec.with_capacity(cnt)
+        let cur: u64 = p1
+        for _ in 0..cnt {
+            let (elem, next_p) = decode_dyn_val(data, cur, end, depth + 1u64)?
+            xs.push(move elem)
+            cur = next_p
+        }
+        return (.Array(xs), cur)
+    }
+    fail .CorruptRecord
+}
+
+fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fails { WalError } {
+    let (attnum, p1) = read_u16_le(data, pos, end)?
+    let (name, p2) = read_len_str(data, p1, end)?
+    let (type_oid, p3) = read_u32_le(data, p2, end)?
+    if p3 + 2u64 > end { fail .CorruptRecord }
+    let flags: u8 = data[p3]
+    let default_kind: u8 = data[p3 + 1u64]
+    let (default_lit, p4) = read_len_str(data, p3 + 2u64, end)?
+    let (missing_val, p5) = decode_dyn_val(data, p4, end, 0u64)?
+    (
+        WalColSpec {
+            attnum,
+            name,
+            type_oid,
+            not_null: (flags & 1u8) != 0u8,
+            is_pk: (flags & 2u8) != 0u8,
+            default_kind,
+            default_lit,
+            missing_val,
+        },
+        p5,
+    )
+}
+
+/// Decodes a CRC-validated record body. Any unknown op_tag or malformed body
+/// is a HARD WalError (never silently truncated).
+fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fails { WalError } {
+    let payload_len: u64 = body_end - p
+    if op_tag == OP_INSERT_EVENT {
+        if payload_len != 32u64 { fail .CorruptRecord }
+        let row = EventRow {
+            tenant_id: std.bytes.load_u64_le(data, p),
+            seq: std.bytes.load_u64_le(data, p + 8u64),
+            account_id: std.bytes.load_u64_le(data, p + 16u64),
+            delta: std.bytes.load_u64_le(data, p + 24u64).to_i64(),
+        }
+        return .InsertEvent { row }
+    }
+    if op_tag == OP_CREATE_BRANCH {
+        if payload_len < 12u64 { fail .CorruptRecord }
+        let parent_id: u32 = std.bytes.load_u32_le(data, p)
+        let fork_lsn: u64 = std.bytes.load_u64_le(data, p + 4u64)
+        let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[(p + 12u64)..body_end])
+        let .Ok(name) = name_res else { fail .InvalidUtf8 }
+        return .CreateBranch { parent_id, fork_lsn, name }
+    }
+    if op_tag == OP_DROP_BRANCH {
+        if payload_len != 0u64 { fail .CorruptRecord }
+        return .DropBranch
+    }
+    if op_tag == OP_CREATE_TABLE {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (schema_name, p2) = read_len_str(data, p1, body_end)?
+        let (table_name, p3) = read_len_str(data, p2, body_end)?
+        let (ncols_u, p4) = read_u16_le(data, p3, body_end)?
+        let ncols: u64 = ncols_u.to_u64()
+        let cols: Vec<WalColSpec> = Vec.with_capacity(ncols)
+        let cur: u64 = p4
+        for _ in 0..ncols {
+            let (cs, np) = decode_col_spec(data, cur, body_end)?
+            cols.push(move cs)
+            cur = np
+        }
+        if cur != body_end { fail .CorruptRecord }
+        return .CreateTable { table_oid, schema_name, table_name, cols }
+    }
+    if op_tag == OP_DROP_TABLE {
+        if payload_len != 4u64 { fail .CorruptRecord }
+        let (table_oid, _) = read_u32_le(data, p, body_end)?
+        return .DropTable { table_oid }
+    }
+    if op_tag == OP_ALTER_ADD_COL {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (col, p2) = decode_col_spec(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .AlterAddCol { table_oid, col }
+    }
+    if op_tag == OP_DYN_INSERT {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (row_id, p2) = read_u64_le(data, p1, body_end)?
+        let (nvals_u, p3) = read_u16_le(data, p2, body_end)?
+        let nvals: u64 = nvals_u.to_u64()
+        let vals: Vec<DynVal> = Vec.with_capacity(nvals)
+        let cur: u64 = p3
+        for _ in 0..nvals {
+            let (v, np) = decode_dyn_val(data, cur, body_end, 0u64)?
+            vals.push(move v)
+            cur = np
+        }
+        if cur != body_end { fail .CorruptRecord }
+        return .DynInsert { table_oid, row_id, vals }
+    }
+    if op_tag == OP_DYN_UPDATE {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (row_id, p2) = read_u64_le(data, p1, body_end)?
+        let (ndiffs_u, p3) = read_u16_le(data, p2, body_end)?
+        let ndiffs: u64 = ndiffs_u.to_u64()
+        let diffs: Vec<WalColDiff> = Vec.with_capacity(ndiffs)
+        let cur: u64 = p3
+        for _ in 0..ndiffs {
+            let (attnum, p4) = read_u16_le(data, cur, body_end)?
+            let (val, np) = decode_dyn_val(data, p4, body_end, 0u64)?
+            diffs.push(WalColDiff { attnum, val })
+            cur = np
+        }
+        if cur != body_end { fail .CorruptRecord }
+        return .DynUpdate { table_oid, row_id, diffs }
+    }
+    if op_tag == OP_DYN_DELETE {
+        if payload_len != 12u64 { fail .CorruptRecord }
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (row_id, _) = read_u64_le(data, p1, body_end)?
+        return .DynDelete { table_oid, row_id }
+    }
+    if op_tag == OP_TX_BEGIN {
+        if payload_len != 8u64 { fail .CorruptRecord }
+        let (tx_id, _) = read_u64_le(data, p, body_end)?
+        return .TxBegin { tx_id }
+    }
+    if op_tag == OP_TX_COMMIT {
+        if payload_len != 8u64 { fail .CorruptRecord }
+        let (tx_id, _) = read_u64_le(data, p, body_end)?
+        return .TxCommit { tx_id }
+    }
+    fail .CorruptRecord
 }
 
 pub struct DecodedWal {
     pub records: Vec<WalRecord>
     pub valid_bytes: u64
     pub last_lsn: u64
+    pub last_crc: u32
     pub truncated_tail: bool
 }
 
-/// Scans a raw WAL byte buffer from offset 0, stopping cleanly at the first
-/// torn, truncated, checksum-mismatched, or non-monotonic tail record.
-pub fn decode_wal_bytes(data: [u8]) -> DecodedWal {
-    let records: Vec<WalRecord> = []
-    let pos: u64 = 0u64
-    let last_lsn: u64 = 0u64
-    let truncated: bool = false
-    let total: u64 = data.len
-
-    while pos < total {
-        if total - pos < WAL_OVERHEAD {
-            truncated = true
-            break
-        }
-        let magic: u32 = std.bytes.load_u32_le(data, pos)
-        if magic != WAL_MAGIC {
-            truncated = true
-            break
-        }
-        let payload_len: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
-        if payload_len > WAL_MAX_PAYLOAD {
-            truncated = true
-            break
-        }
-        let rec_len: u64 = WAL_OVERHEAD + payload_len
-        if total - pos < rec_len {
-            truncated = true
-            break
-        }
-
-        let body_end: u64 = pos + WAL_HEADER_LEN + payload_len
-        let expected_crc: u32 = std.bytes.load_u32_le(data, body_end)
-        let actual_crc: u32 = std.hash.crc32c(data[pos..body_end])
-        if actual_crc != expected_crc {
-            truncated = true
-            break
-        }
-
-        let lsn: u64 = std.bytes.load_u64_le(data, pos + 8u64)
-        if lsn <= last_lsn {
-            truncated = true
-            break
-        }
-        let branch_id: u32 = std.bytes.load_u32_le(data, pos + 16u64)
-        let op_tag: u8 = data[pos + 20u64]
-        let p: u64 = pos + WAL_HEADER_LEN
-
-        if op_tag == OP_INSERT_EVENT {
-            if payload_len != 32u64 {
-                truncated = true
-                break
-            }
-            let row = EventRow {
-                tenant_id: std.bytes.load_u64_le(data, p),
-                seq: std.bytes.load_u64_le(data, p + 8u64),
-                account_id: std.bytes.load_u64_le(data, p + 16u64),
-                delta: std.bytes.load_u64_le(data, p + 24u64).to_i64(),
-            }
-            records.push(WalRecord { lsn, branch_id, op: .InsertEvent { row } })
-        } else if op_tag == OP_CREATE_BRANCH {
-            if payload_len < 12u64 {
-                truncated = true
-                break
-            }
-            let parent_id: u32 = std.bytes.load_u32_le(data, p)
-            let fork_lsn: u64 = std.bytes.load_u64_le(data, p + 4u64)
-            let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[(p + 12u64)..body_end])
-            let .Ok(name) = name_res else {
-                truncated = true
-                break
-            }
-            records.push(WalRecord { lsn, branch_id, op: .CreateBranch { parent_id, fork_lsn, name } })
-        } else if op_tag == OP_DROP_BRANCH {
-            if payload_len != 0u64 {
-                truncated = true
-                break
-            }
-            records.push(WalRecord { lsn, branch_id, op: .DropBranch })
-        } else {
-            truncated = true
-            break
-        }
-
-        last_lsn = lsn
-        pos += rec_len
-    }
-
-    DecodedWal {
-        records,
-        valid_bytes: pos,
-        last_lsn,
-        truncated_tail: truncated,
-    }
-}
+// ---------------------------------------------------------------------------
+// 3. WalWriter (Linear Fd, Writer Poisoning, Dynamic 8 KiB Scratch, write_all)
+// ---------------------------------------------------------------------------
 
 pub linear struct WalWriter {
     fd: std.os.Fd
     pub offset: u64
     pub last_lsn: u64
+    pub last_crc: u32
     pub bytes_written: u64
+    pub state: WalWriterState
     buf: std.bytes.Bytes
 }
 
@@ -188,7 +542,43 @@ pub linear struct OpenedWal {
     pub recovered: DecodedWal
 }
 
-pub fn open_wal(path: str) -> OpenedWal needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0u64
+    while written < data.len {
+        let n: u64 = std.sys.Fs.write_at(fd, offset + written, data[written..data.len])?
+        if n == 0u64 {
+            // Short zero-byte write is an I/O failure
+            let _ = std.sys.Fs.sync(fd, .Stable)?
+            break
+        }
+        written += n
+    }
+}
+
+fn maybe_shrink_scratch(mut w: WalWriter) {
+    if w.buf.len() > WAL_SCRATCH_SHRINK_THRESHOLD {
+        w.buf = std.bytes.Bytes.with_capacity(WAL_SCRATCH_INIT)
+    } else {
+        w.buf.clear()
+    }
+}
+
+fn compact_sliding_buf(mut buf: std.bytes.Bytes, mut swap: std.bytes.Bytes, pos: u64) {
+    swap.clear()
+    if pos < buf.len() {
+        swap.push_bytes(buf.view_of()[pos..buf.len()])
+    }
+    buf.clear()
+    if swap.len() > 0u64 {
+        buf.push_bytes(swap.view_of())
+    }
+}
+
+/// Opens (or initializes) a WAL v2 file and performs O(N) chunked streaming recovery.
+/// - Non-WAL files or corrupt headers fail hard with `WalError.CorruptHeader`.
+/// - CRC-valid unknown/corrupt records fail hard with `WalError.CorruptRecord`.
+/// - Torn tails and incomplete `TxBegin` tails without `TxCommit` are cleanly truncated.
+pub fn open_wal(path: str) -> OpenedWal needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
     let existed: bool = std.sys.Fs.exists(path)?
     let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -198,62 +588,361 @@ pub fn open_wal(path: str) -> OpenedWal needs { std.sys.Fs } fails { std.sys.IoE
     }
 
     let sz: u64 = std.sys.Fs.size(fd)?
-    let raw = std.bytes.Bytes.with_capacity(sz)
-    if sz > 0u64 {
-        let at: u64 = 0u64
-        while at < sz {
-            let n: u64 = std.sys.Fs.read_at(fd, at, sz - at, mut raw)?
-            if n == 0u64 { break }
-            at += n
+    if sz == 0u64 {
+        let hdr = std.bytes.Bytes.with_capacity(WAL_FILE_HEADER_LEN)
+        hdr.push_u64_le(WAL_FILE_MAGIC)
+        hdr.push_u32_le(WAL_FORMAT_VERSION)
+        write_all_at(fd, 0u64, hdr.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        let writer = WalWriter {
+            fd: move fd,
+            offset: WAL_FILE_HEADER_LEN,
+            last_lsn: 0u64,
+            last_crc: 0u32,
+            bytes_written: 0u64,
+            state: .Open,
+            buf: std.bytes.Bytes.with_capacity(WAL_SCRATCH_INIT),
+        }
+        return OpenedWal {
+            writer: move writer,
+            recovered: DecodedWal {
+                records: [],
+                valid_bytes: WAL_FILE_HEADER_LEN,
+                last_lsn: 0u64,
+                last_crc: 0u32,
+                truncated_tail: false,
+            },
         }
     }
 
-    let decoded: DecodedWal = decode_wal_bytes(raw.view_of())
-    if decoded.truncated_tail || decoded.valid_bytes < sz {
-        std.sys.Fs.truncate(fd, decoded.valid_bytes)?
+    if sz < WAL_FILE_HEADER_LEN {
+        fail .CorruptHeader
+    }
+    let fhdr = std.bytes.Bytes.with_capacity(WAL_FILE_HEADER_LEN)
+    let fgot: u64 = 0u64
+    while fgot < WAL_FILE_HEADER_LEN {
+        let n: u64 = std.sys.Fs.read_at(fd, fgot, WAL_FILE_HEADER_LEN - fgot, mut fhdr)?
+        if n == 0u64 { fail .CorruptHeader }
+        fgot += n
+    }
+    let fmagic: u64 = std.bytes.load_u64_le(fhdr.view_of(), 0u64)
+    let fver: u32 = std.bytes.load_u32_le(fhdr.view_of(), 8u64)
+    if fmagic != WAL_FILE_MAGIC || fver != WAL_FORMAT_VERSION {
+        fail .CorruptHeader
+    }
+
+    // O(N) chunked streaming recovery starting at 64 KiB, growing on demand up to 16 MiB + 29 B
+    let buf = std.bytes.Bytes.with_capacity(WAL_READ_CHUNK)
+    let swap = std.bytes.Bytes.with_capacity(WAL_READ_CHUNK)
+    let file_pos: u64 = WAL_FILE_HEADER_LEN
+    let buf_file_off: u64 = WAL_FILE_HEADER_LEN
+    let pos: u64 = 0u64
+
+    let committed: Vec<WalRecord> = []
+    let tx_pending: Vec<WalRecord> = []
+    let in_tx: bool = false
+    let active_tx_id: u64 = 0u64
+    let tx_start_off: u64 = WAL_FILE_HEADER_LEN
+    let tx_start_lsn: u64 = 0u64
+    let tx_start_crc: u32 = 0u32
+
+    let last_lsn: u64 = 0u64
+    let last_crc: u32 = 0u32
+    let valid_bytes: u64 = WAL_FILE_HEADER_LEN
+    let truncated: bool = false
+
+    while true {
+        // Compact when cursor passes midpoint (strictly O(N) total bytes moved)
+        if pos > 0u64 && pos >= buf.len() / 2u64 {
+            compact_sliding_buf(mut buf, mut swap, pos)
+            buf_file_off += pos
+            pos = 0u64
+        }
+
+        // Top up buffer if less than WAL_OVERHEAD bytes available
+        while buf.len() - pos < WAL_OVERHEAD && file_pos < sz {
+            let want: u64 = if sz - file_pos < WAL_READ_CHUNK { sz - file_pos } else { WAL_READ_CHUNK }
+            let n: u64 = std.sys.Fs.read_at(fd, file_pos, want, mut buf)?
+            if n == 0u64 { break }
+            file_pos += n
+        }
+
+        let avail: u64 = buf.len() - pos
+        if avail == 0u64 {
+            break
+        }
+        if avail < WAL_OVERHEAD {
+            truncated = true
+            break
+        }
+
+        let rec_magic: u32 = std.bytes.load_u32_le(buf.view_of(), pos)
+        if rec_magic != WAL_MAGIC {
+            truncated = true
+            break
+        }
+        let payload_len: u64 = std.bytes.load_u32_le(buf.view_of(), pos + 4u64).to_u64()
+        if payload_len > WAL_MAX_PAYLOAD {
+            truncated = true
+            break
+        }
+        let rec_len: u64 = WAL_OVERHEAD + payload_len
+
+        // Grow & read remaining bytes if this valid record straddles a chunk boundary
+        if buf.len() - pos < rec_len {
+            if pos > 0u64 {
+                compact_sliding_buf(mut buf, mut swap, pos)
+                buf_file_off += pos
+                pos = 0u64
+            }
+            while buf.len() - pos < rec_len && file_pos < sz {
+                let need: u64 = rec_len - (buf.len() - pos)
+                let step: u64 = if need > WAL_READ_CHUNK { need } else { WAL_READ_CHUNK }
+                let want: u64 = if sz - file_pos < step { sz - file_pos } else { step }
+                let n: u64 = std.sys.Fs.read_at(fd, file_pos, want, mut buf)?
+                if n == 0u64 { break }
+                file_pos += n
+            }
+            if buf.len() - pos < rec_len {
+                truncated = true
+                break
+            }
+        }
+
+        let data: [u8] = buf.view_of()
+        let body_end: u64 = pos + WAL_HEADER_LEN + payload_len
+        let expected_crc: u32 = std.bytes.load_u32_le(data, body_end)
+        let actual_crc: u32 = std.hash.crc32c(data[pos..body_end])
+        if actual_crc != expected_crc {
+            truncated = true
+            break
+        }
+
+        let rec_prev_crc: u32 = std.bytes.load_u32_le(data, pos + 8u64)
+        if rec_prev_crc != last_crc {
+            truncated = true
+            break
+        }
+
+        let lsn: u64 = std.bytes.load_u64_le(data, pos + 12u64)
+        if lsn <= last_lsn {
+            truncated = true
+            break
+        }
+
+        let branch_id: u32 = std.bytes.load_u32_le(data, pos + 20u64)
+        let op_tag: u8 = data[pos + 24u64]
+
+        // CRC + prev_crc + LSN validated: any decode error here is a HARD error!
+        let op: WalOp = decode_op_payload(op_tag, data, pos + WAL_HEADER_LEN, body_end)?
+        let rec_file_off: u64 = buf_file_off + pos
+
+        match op {
+            .TxBegin { tx_id } => {
+                if in_tx {
+                    fail .CorruptRecord
+                }
+                in_tx = true
+                active_tx_id = tx_id
+                tx_start_off = rec_file_off
+                tx_start_lsn = last_lsn
+                tx_start_crc = last_crc
+                tx_pending.clear()
+            }
+            .TxCommit { tx_id } => {
+                if !in_tx || tx_id != active_tx_id {
+                    fail .CorruptRecord
+                }
+                for rec in move tx_pending {
+                    committed.push(move rec)
+                }
+                tx_pending = []
+                in_tx = false
+                valid_bytes = rec_file_off + rec_len
+            }
+            other => {
+                let rec = WalRecord { lsn, branch_id, op: move other }
+                if in_tx {
+                    tx_pending.push(move rec)
+                } else {
+                    committed.push(move rec)
+                    valid_bytes = rec_file_off + rec_len
+                }
+            }
+        }
+
+        last_lsn = lsn
+        last_crc = actual_crc
+        pos += rec_len
+    }
+
+    // Rewind any incomplete transaction without a matching TxCommit
+    if in_tx {
+        tx_pending.clear()
+        valid_bytes = tx_start_off
+        last_lsn = tx_start_lsn
+        last_crc = tx_start_crc
+        truncated = true
+    }
+
+    if truncated || valid_bytes < sz {
+        std.sys.Fs.truncate(fd, valid_bytes)?
         std.sys.Fs.sync(fd, .Stable)?
     }
 
     let writer = WalWriter {
         fd: move fd,
-        offset: decoded.valid_bytes,
-        last_lsn: decoded.last_lsn,
+        offset: valid_bytes,
+        last_lsn,
+        last_crc,
         bytes_written: 0u64,
-        buf: std.bytes.Bytes.with_capacity(4096u64),
+        state: .Open,
+        buf: std.bytes.Bytes.with_capacity(WAL_SCRATCH_INIT),
     }
-    OpenedWal { writer: move writer, recovered: decoded }
+    OpenedWal {
+        writer: move writer,
+        recovered: DecodedWal {
+            records: committed,
+            valid_bytes,
+            last_lsn,
+            last_crc,
+            truncated_tail: truncated,
+        },
+    }
 }
 
-pub fn wal_append(mut w: WalWriter, rec: WalRecord, durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.buf.clear()
-    encode_record_into(rec, mut w.buf)
+fn flush_writer_buf(
+    mut w: WalWriter,
+    new_last_lsn: u64,
+    new_last_crc: u32,
+    mode: DurabilityMode,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     let len: u64 = w.buf.len()
-    let _ = std.sys.Fs.write_at(w.fd, w.offset, w.buf.view_of())?
-    if durable {
-        std.sys.Fs.sync(w.fd, .Stable)?
+    let write_res: Result<(), std.sys.IoError> = try {
+        write_all_at(w.fd, w.offset, w.buf.view_of())?
+        if mode == .Sync {
+            std.sys.Fs.sync(w.fd, .Stable)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
     }
-    w.offset += len
-    w.last_lsn = rec.lsn
-    w.bytes_written += len
+    match write_res {
+        .Ok(()) => {
+            w.offset += len
+            w.last_lsn = new_last_lsn
+            w.last_crc = new_last_crc
+            w.bytes_written += len
+            maybe_shrink_scratch(mut w)
+        }
+        .Err(ioe) => {
+            // POISON writer immediately: never accept further writes until reopen!
+            w.state = .Poisoned
+            maybe_shrink_scratch(mut w)
+            fail ioe
+        }
+    }
 }
 
-pub fn wal_append_batch(mut w: WalWriter, recs: [WalRecord], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn wal_append(
+    mut w: WalWriter,
+    rec: WalRecord,
+    mode: DurabilityMode,
+) needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    if w.state == .Poisoned {
+        fail .WriterPoisoned
+    }
+    w.buf.clear()
+    let next_crc: u32 = encode_record_v2(rec, w.last_crc, mut w.buf)?
+    flush_writer_buf(mut w, rec.lsn, next_crc, mode)?
+}
+
+pub fn wal_append_batch(
+    mut w: WalWriter,
+    recs: [WalRecord],
+    mode: DurabilityMode,
+) needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
     if recs.len == 0u64 { return }
+    if w.state == .Poisoned {
+        fail .WriterPoisoned
+    }
     w.buf.clear()
+    let cur_crc: u32 = w.last_crc
     for i in 0..recs.len {
-        encode_record_into(recs[i], mut w.buf)
+        cur_crc = encode_record_v2(recs[i], cur_crc, mut w.buf)?
     }
-    let len: u64 = w.buf.len()
-    let _ = std.sys.Fs.write_at(w.fd, w.offset, w.buf.view_of())?
-    if durable {
-        std.sys.Fs.sync(w.fd, .Stable)?
-    }
-    w.offset += len
-    w.last_lsn = recs[recs.len - 1u64].lsn
-    w.bytes_written += len
+    let last_lsn: u64 = recs[recs.len - 1u64].lsn
+    flush_writer_buf(mut w, last_lsn, cur_crc, mode)?
 }
 
-pub fn wal_sync(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Appends a multi-record atomic transaction wrapped in TxBegin .. TxCommit
+/// in a single write_all_at + single fsync.
+pub fn wal_append_tx(
+    mut w: WalWriter,
+    tx_id: u64,
+    branch_id: u32,
+    first_lsn: u64,
+    recs: [WalRecord],
+    mode: DurabilityMode,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    if w.state == .Poisoned {
+        fail .WriterPoisoned
+    }
+    w.buf.clear()
+    let cur_crc: u32 = w.last_crc
+    let cur_lsn: u64 = first_lsn
+
+    let begin_op: WalOp = .TxBegin { tx_id }
+    cur_crc = encode_op_v2(cur_lsn, branch_id, begin_op, cur_crc, mut w.buf)?
+    cur_lsn += 1u64
+
+    for i in 0..recs.len {
+        cur_crc = encode_op_v2(cur_lsn, recs[i].branch_id, recs[i].op, cur_crc, mut w.buf)?
+        cur_lsn += 1u64
+    }
+
+    let commit_op: WalOp = .TxCommit { tx_id }
+    cur_crc = encode_op_v2(cur_lsn, branch_id, commit_op, cur_crc, mut w.buf)?
+    flush_writer_buf(mut w, cur_lsn, cur_crc, mode)?
+    cur_lsn + 1u64
+}
+
+/// Appends a multi-op atomic transaction (same branch_id) wrapped in TxBegin .. TxCommit
+/// without allocating a temporary Vec<WalRecord>.
+pub fn wal_append_tx_ops(
+    mut w: WalWriter,
+    tx_id: u64,
+    branch_id: u32,
+    first_lsn: u64,
+    ops: [WalOp],
+    mode: DurabilityMode,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    if w.state == .Poisoned {
+        fail .WriterPoisoned
+    }
+    w.buf.clear()
+    let cur_crc: u32 = w.last_crc
+    let cur_lsn: u64 = first_lsn
+
+    let begin_op: WalOp = .TxBegin { tx_id }
+    cur_crc = encode_op_v2(cur_lsn, branch_id, begin_op, cur_crc, mut w.buf)?
+    cur_lsn += 1u64
+
+    for i in 0..ops.len {
+        cur_crc = encode_op_v2(cur_lsn, branch_id, ops[i], cur_crc, mut w.buf)?
+        cur_lsn += 1u64
+    }
+
+    let commit_op: WalOp = .TxCommit { tx_id }
+    cur_crc = encode_op_v2(cur_lsn, branch_id, commit_op, cur_crc, mut w.buf)?
+    flush_writer_buf(mut w, cur_lsn, cur_crc, mode)?
+    cur_lsn + 1u64
+}
+
+priv fn wal_sync(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    if w.state == .Poisoned {
+        fail .WriterPoisoned
+    }
     std.sys.Fs.sync(w.fd, .Stable)?
 }
 

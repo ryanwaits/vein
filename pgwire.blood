@@ -23,9 +23,14 @@ fn write_param_status(mut out: std.bytes.Bytes, key: str, val: str) {
     push_pg_frame(mut out, 'S', p.view_of())
 }
 
-fn write_ready(mut out: std.bytes.Bytes, in_tx: bool) {
+fn write_ready(mut out: std.bytes.Bytes, status: TxStatus) {
     let p = std.bytes.Bytes.with_capacity(1u64)
-    p.push_byte(if in_tx { 'T' } else { 'I' })
+    let code: u8 = match status {
+        .Idle => 'I',
+        .Active => 'T',
+        .Aborted => 'E',
+    }
+    p.push_byte(code)
     push_pg_frame(mut out, 'Z', p.view_of())
 }
 
@@ -57,21 +62,19 @@ fn oid_type_size(oid: i32) -> u16 {
 
 fn write_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
     if res.columns.len() > 0u64 {
-        // RowDescription ('T')
         let td = std.bytes.Bytes.new()
         td.push_u16_be(res.columns.len().to_u16())
         for i in 0..res.columns.len() {
             push_cstr(mut td, res.columns[i].name)
-            td.push_u32_be(0u32) // table OID
-            td.push_u16_be(0u16) // attr num
+            td.push_u32_be(0u32)
+            td.push_u16_be(0u16)
             td.push_u32_be(res.columns[i].type_oid.to_u32())
             td.push_u16_be(oid_type_size(res.columns[i].type_oid))
-            td.push_u32_be(0xFFFF_FFFFu32) // typmod = -1
-            td.push_u16_be(0u16) // text format
+            td.push_u32_be(0xFFFF_FFFFu32)
+            td.push_u16_be(0u16)
         }
         push_pg_frame(mut out, 'T', td.view_of())
 
-        // DataRows ('D') with proper SQL NULL (-1 length) support
         let has_nulls: bool = res.row_nulls.len() == res.rows.len()
         for r in 0..res.rows.len() {
             let dr = std.bytes.Bytes.new()
@@ -80,7 +83,7 @@ fn write_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
             for c in 0..ncols {
                 let is_null: bool = has_nulls && c < res.row_nulls[r].len() && res.row_nulls[r][c]
                 if is_null {
-                    dr.push_u32_be(0xFFFF_FFFFu32) // -1 = NULL
+                    dr.push_u32_be(0xFFFF_FFFFu32)
                 } else {
                     let cell: str = res.rows[r][c]
                     dr.push_u32_be(cell.len().to_u32())
@@ -91,7 +94,6 @@ fn write_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
         }
     }
 
-    // CommandComplete ('C')
     if res.tag.is_empty() {
         let empty = std.bytes.Bytes.new()
         push_pg_frame(mut out, 'I', empty.view_of())
@@ -102,7 +104,6 @@ fn write_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
     }
 }
 
-/// Reads exact `want` bytes from `fd` into `buf` (returns false on clean EOF before any byte).
 fn recv_exact(fd: std.os.Fd, want: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     buf.clear()
     let got: u64 = 0u64
@@ -131,7 +132,6 @@ fn load_u16_be(data: [u8], off: u64) -> u16 {
     ((data[off].to_u16() << 8u16) | data[off + 1u64].to_u16())
 }
 
-/// Counts highest `$N` parameter placeholder in a SQL string for `ParameterDescription ('t')`.
 fn count_sql_params(sql: str) -> u16 {
     let max_n: u64 = 0u64
     let n: u64 = sql.len()
@@ -160,7 +160,6 @@ fn count_sql_params(sql: str) -> u16 {
     max_n.to_u16()
 }
 
-/// Parses PG Wire v3 `Bind ('B')` message into `(stmt_name, params)`.
 fn parse_bind_message(raw: [u8]) -> (str, Vec<DynCell>) {
     let portal: str = cstr_from_slice(raw)
     let pos: u64 = portal.len() + 1u64
@@ -224,7 +223,7 @@ fn exec_under_lock(
     mut sess: SessionState,
     query: str,
     params: Vec<DynCell>,
-) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     shared_eng.with { mut eng =>
         let r: Result<Vec<QueryResult>, SqlError> = try {
             let v: Vec<QueryResult> = sql_exec_params(mut eng, mut sess, query, params)?
@@ -240,13 +239,22 @@ fn exec_under_lock(
 fn handle_pg_connection(
     fd: std.os.Fd,
     shared_eng: std.sync.Mutex<VeinEngine>,
-) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let hdr = std.bytes.Bytes.with_capacity(16u64)
     let body = std.bytes.Bytes.with_capacity(4096u64)
     let out = std.bytes.Bytes.with_capacity(4096u64)
 
-    // 1. Handshake (handle optional SSLRequest first)
     let sess: SessionState = session_new()
+    defer {
+        if sess.active_tx_id is .Some(tid) {
+            shared_eng.with { mut eng =>
+                engine_tx_rollback(mut eng, tid)
+            }
+        }
+    }
+
+    // 1. Handshake (reject unknown startup database with 3D000 instead of silently falling back to main!)
+    let startup_err: Option<str> = .None
     loop (attempts: u64 = 0u64) {
         if attempts >= 2u64 { return }
         if !recv_exact(fd, 8u64, mut hdr)? { return }
@@ -277,13 +285,15 @@ fn handle_pg_connection(
                 if pos >= raw.len { break }
                 let v: str = cstr_from_slice(raw[pos..raw.len])
                 pos += v.len() + 1u64
-                if k == "database" && v != "postgres" {
+                if k == "database" && v != "postgres" && v != "main" {
                     let resolved: Option<u32> = shared_eng.with { mut eng =>
-                        (try engine_resolve_branch(eng, v.clone())).ok()
+                        (try engine_resolve_branch(eng, v)).ok()
                     }
                     if resolved is .Some(bid) {
                         sess.branch_name = v
                         sess.branch_id = bid
+                    } else {
+                        startup_err = .Some("database \"$v\" does not exist")
                     }
                 }
             }
@@ -291,12 +301,19 @@ fn handle_pg_connection(
         break
     }
 
+    if startup_err is .Some(msg) {
+        out.clear()
+        write_error(mut out, "3D000", msg, "")
+        std.sys.Net.send(fd, out.view_of())?
+        return
+    }
+
     // Send AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery
     out.clear()
     let auth = std.bytes.Bytes.with_capacity(4u64)
     auth.push_u32_be(0u32)
     push_pg_frame(mut out, 'R', auth.view_of())
-    write_param_status(mut out, "server_version", "18.0 (vein 0.2.0)")
+    write_param_status(mut out, "server_version", "18.0 (vein 0.3.0)")
     write_param_status(mut out, "client_encoding", "UTF8")
     write_param_status(mut out, "server_encoding", "UTF8")
     write_param_status(mut out, "standard_conforming_strings", "on")
@@ -307,7 +324,7 @@ fn handle_pg_connection(
     bkd.push_u32_be(1u32)
     bkd.push_u32_be(0x5645_494Eu32)
     push_pg_frame(mut out, 'K', bkd.view_of())
-    write_ready(mut out, sess.in_tx)
+    write_ready(mut out, sess.tx_status)
     std.sys.Net.send(fd, out.view_of())?
 
     // 2. Main PG Wire v3 Query Loop
@@ -347,27 +364,24 @@ fn handle_pg_connection(
                     write_error(mut out, se.sqlstate, se.message, se.hint)
                 }
             }
-            write_ready(mut out, sess.in_tx)
+            write_ready(mut out, sess.tx_status)
             std.sys.Net.send(fd, out.view_of())?
             out.clear()
         } else if tag == 'P' {
-            // Extended Query: Parse (stmt_name\0 query\0 ...)
             let raw: [u8] = body.view_of()
             let sname: str = cstr_from_slice(raw)
             let qoff: u64 = sname.len() + 1u64
             let qstr: str = if qoff < raw.len { cstr_from_slice(raw[qoff..raw.len]) } else { "" }
             prepared.insert(sname, qstr)
             let empty = std.bytes.Bytes.new()
-            push_pg_frame(mut out, '1', empty.view_of()) // ParseComplete
+            push_pg_frame(mut out, '1', empty.view_of())
         } else if tag == 'B' {
-            // Extended Query: Bind (portal\0 stmt\0 param_formats params result_formats)
             let (sname, params) = parse_bind_message(body.view_of())
             bound_stmt = sname
             bound_params = params
             let empty = std.bytes.Bytes.new()
-            push_pg_frame(mut out, '2', empty.view_of()) // BindComplete
+            push_pg_frame(mut out, '2', empty.view_of())
         } else if tag == 'D' {
-            // Extended Query: Describe ('S' statement | 'P' portal)
             let raw: [u8] = body.view_of()
             let kind: u8 = if raw.len > 0u64 { raw[0u64] } else { 'P' }
             if kind == 'S' {
@@ -377,12 +391,12 @@ fn handle_pg_connection(
                 let pd = std.bytes.Bytes.new()
                 pd.push_u16_be(nparams)
                 for _ in 0..nparams.to_u64() {
-                    pd.push_u32_be(0u32) // 0 = unspecified OID -> driver sends text format
+                    pd.push_u32_be(0u32)
                 }
-                push_pg_frame(mut out, 't', pd.view_of()) // ParameterDescription
+                push_pg_frame(mut out, 't', pd.view_of())
             }
             let empty = std.bytes.Bytes.new()
-            push_pg_frame(mut out, 'n', empty.view_of()) // NoData
+            push_pg_frame(mut out, 'n', empty.view_of())
         } else if tag == 'E' {
             let qstr: str = prepared.lookup(bound_stmt) ?? ""
             let exec_res: Result<Vec<QueryResult>, SqlError> = exec_under_lock(shared_eng, mut sess, qstr, bound_params)?
@@ -398,14 +412,14 @@ fn handle_pg_connection(
             }
         } else if tag == 'C' {
             let empty = std.bytes.Bytes.new()
-            push_pg_frame(mut out, '3', empty.view_of()) // CloseComplete
+            push_pg_frame(mut out, '3', empty.view_of())
         } else if tag == 'H' {
             if !out.is_empty() {
                 std.sys.Net.send(fd, out.view_of())?
                 out.clear()
             }
         } else if tag == 'S' {
-            write_ready(mut out, sess.in_tx)
+            write_ready(mut out, sess.tx_status)
             std.sys.Net.send(fd, out.view_of())?
             out.clear()
         }
@@ -415,11 +429,16 @@ fn handle_pg_connection(
 fn pg_worker_loop(
     ch: std.sync.Channel<std.os.Fd>,
     shared_eng: std.sync.Mutex<VeinEngine>,
-) needs { std.sys.Fs, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     while true {
         let recv_r = try ch.recv()
         let .Ok(cfd) = recv_r else { break }
-        let _ = try handle_pg_connection(cfd, shared_eng)
+        let _handled: bool = try {
+            handle_pg_connection(cfd, shared_eng)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
         std.sys.Net.close_quiet(move cfd)
     }
 }
@@ -428,9 +447,9 @@ fn pg_worker_loop(
 pub fn serve_pgwire(
     port: u16,
     wal_path: str,
-    durable_wal: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let eng: VeinEngine = engine_open(wal_path.clone(), durable_wal)?
+    durability: DurabilityMode,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, EngineError } {
+    let eng: VeinEngine = engine_open_mode(wal_path, durability)?
     let shared_eng: std.sync.Mutex<VeinEngine> = std.sync.Mutex.new(move eng)
     defer {
         let final_eng: VeinEngine = std.sync.Mutex.into_inner(move shared_eng)
@@ -445,7 +464,7 @@ pub fn serve_pgwire(
     defer std.sys.Net.close_quiet(move listener)
 
     let bound_port: u16 = std.sys.Net.local_port(listener)?
-    std.sys.Stdio.write_out("vein 0.2.0 listening on 127.0.0.1:$bound_port (PG wire v3, multi-client, dynamic CoW tables)\n")?
+    std.sys.Stdio.write_out("vein 0.3.0 listening on 127.0.0.1:$bound_port (PG wire v3, WAL v2, flat-SoA CoW)\n")?
     std.sys.Stdio.write_out("connect: psql -h 127.0.0.1 -p $bound_port -d main\n")?
 
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)

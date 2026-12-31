@@ -1,0 +1,1425 @@
+namespace vein
+
+// ===========================================================================
+// Vein M1a Pure Dynamic Storage Engine (dyn_cow.blood)
+// - 100% pure (needs {}, zero Fs/Net/Clock, zero unsafe)
+// - True O(1) CoW branching via CatalogNode + TableSchemaStore + dual-bump owner_token
+// - Flat SoA DynPageStore (64-slot / 256 B pages, zero per-page mallocs)
+// - Append-only RowStore with view borrows & free_slots recycling
+// - Dynamic radix height 0..3 (0 internal nodes for <=64 rows, up to 16.7M rows/table)
+// - Typed inline DynVal enum (zero heap allocs for Null/Bool/Int/Float/Timestamp/Uuid)
+// ===========================================================================
+
+pub const DYN_NO_NODE: u32 = 0xFFFF_FFFFu32
+pub const DYN_FANOUT: u64 = 64u64
+pub const DYN_FANOUT_SHIFT: u64 = 6u64
+pub const DYN_FANOUT_MASK: u64 = 63u64
+pub const DYN_MAX_ROWS: u64 = 16_777_216u64 // 64^4 = 16,777,216 rows per table
+
+// ---------------------------------------------------------------------------
+// 1. Typed Inline DynVal (no @derive(std.Show) to keep binary lean)
+// ---------------------------------------------------------------------------
+
+pub enum DynVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),       // IEEE-754 f64 bits for exact Eq + zero-cost wire encoding
+    TimestampUs(i64),     // PG epoch microseconds (2000-01-01 00:00:00 UTC)
+    Uuid(u64, u64),       // 16-byte UUID inline (zero heap allocs)
+    Text(str),            // <=23 B inline SSO in Blood
+    Bytes(Vec<u8>),       // raw bytea
+    Jsonb(str),           // canonical JSON text
+    Array(Vec<DynVal>),   // typed PG array
+}
+
+pub fn dyn_val_eq(a: DynVal, b: DynVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => match b {
+            .Bool(y) => x == y,
+            _ => false,
+        },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .FloatBits(x) => match b {
+            .FloatBits(y) => x == y,
+            _ => false,
+        },
+        .TimestampUs(x) => match b {
+            .TimestampUs(y) => x == y,
+            _ => false,
+        },
+        .Uuid(hi1, lo1) => match b {
+            .Uuid(hi2, lo2) => hi1 == hi2 && lo1 == lo2,
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => x == y,
+            _ => false,
+        },
+        .Bytes(x) => match b {
+            .Bytes(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x[i] != y[i] { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Jsonb(x) => match b {
+            .Jsonb(y) => x == y,
+            _ => false,
+        },
+        .Array(xs) => match b {
+            .Array(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !dyn_val_eq(xs[i], ys[i]) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+pub fn dyn_val_clone(v: DynVal) -> DynVal {
+    match v {
+        .Null => .Null,
+        .Bool(x) => .Bool(x),
+        .Int(x) => .Int(x),
+        .FloatBits(x) => .FloatBits(x),
+        .TimestampUs(x) => .TimestampUs(x),
+        .Uuid(hi, lo) => .Uuid(hi, lo),
+        .Text(s) => .Text(s.clone()),
+        .Bytes(bs) => .Bytes(bs.slice(0u64, bs.len())),
+        .Jsonb(s) => .Jsonb(s.clone()),
+        .Array(xs) => {
+            let out: Vec<DynVal> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(dyn_val_clone(xs[i]))
+            }
+            .Array(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Append-Only RowStore (immutable rows, direct view borrow on reads)
+// ---------------------------------------------------------------------------
+
+pub struct DynStoredRow {
+    pub row_id: u64
+    pub vals: Vec<DynVal>
+}
+
+pub struct RowStore {
+    pub rows: Vec<DynStoredRow>
+    pub row_refs: Vec<u32>
+    pub free_slots: Vec<u32>
+    pub live_slots: u64
+}
+
+pub fn row_store_new() -> RowStore {
+    RowStore {
+        rows: [],
+        row_refs: [],
+        free_slots: [],
+        live_slots: 0u64,
+    }
+}
+
+pub fn row_store_alloc(mut rs: RowStore, move row: DynStoredRow) -> u32 {
+    rs.live_slots += 1u64
+    if rs.free_slots.len() > 0u64 {
+        let slot: u32 = rs.free_slots.pop() catch { NotFound => 0u32 }
+        let idx: u64 = slot.to_u64()
+        rs.rows[idx] = move row
+        rs.row_refs[idx] = 1u32
+        return slot
+    }
+    let slot: u32 = rs.rows.len().to_u32()
+    rs.rows.push(move row)
+    rs.row_refs.push(1u32)
+    slot
+}
+
+pub fn row_store_retain(mut rs: RowStore, slot: u32) {
+    if slot == DYN_NO_NODE { return }
+    let idx: u64 = slot.to_u64()
+    if idx < rs.row_refs.len() {
+        rs.row_refs[idx] += 1u32
+    }
+}
+
+pub fn row_store_release(mut rs: RowStore, slot: u32) {
+    if slot == DYN_NO_NODE { return }
+    let idx: u64 = slot.to_u64()
+    if idx >= rs.row_refs.len() { return }
+    if rs.row_refs[idx] > 1u32 {
+        rs.row_refs[idx] -= 1u32
+        return
+    }
+    if rs.row_refs[idx] == 1u32 {
+        rs.row_refs[idx] = 0u32
+        rs.rows[idx] = DynStoredRow { row_id: 0u64, vals: [] }
+        rs.free_slots.push(slot)
+        if rs.live_slots > 0u64 {
+            rs.live_slots -= 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Flat SoA DynPageStore (stride 64 = 256 B pages, zero per-page mallocs)
+// ---------------------------------------------------------------------------
+
+pub struct DynPageStore {
+    pub leaf_slots: Vec<u32>   // len = leaf_count * 64
+    pub leaf_owners: Vec<u64>  // len = leaf_count
+    pub leaf_refs: Vec<u32>    // len = leaf_count
+    pub free_leaves: Vec<u32>
+    pub leaf_count: u32
+
+    pub int_slots: Vec<u32>    // len = int_count * 64
+    pub int_owners: Vec<u64>   // len = int_count
+    pub int_refs: Vec<u32>     // len = int_count
+    pub free_ints: Vec<u32>
+    pub int_count: u32
+
+    pub cow_leaf_copies: u64
+    pub cow_int_copies: u64
+}
+
+pub fn dyn_page_store_new() -> DynPageStore {
+    DynPageStore {
+        leaf_slots: [],
+        leaf_owners: [],
+        leaf_refs: [],
+        free_leaves: [],
+        leaf_count: 0u32,
+        int_slots: [],
+        int_owners: [],
+        int_refs: [],
+        free_ints: [],
+        int_count: 0u32,
+        cow_leaf_copies: 0u64,
+        cow_int_copies: 0u64,
+    }
+}
+
+fn alloc_leaf_empty(mut ps: DynPageStore, owner: u64) -> u32 {
+    if ps.free_leaves.len() > 0u64 {
+        let lid: u32 = ps.free_leaves.pop() catch { NotFound => 0u32 }
+        let idx: u64 = lid.to_u64()
+        let base: u64 = idx * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            ps.leaf_slots[base + i] = DYN_NO_NODE
+        }
+        ps.leaf_owners[idx] = owner
+        ps.leaf_refs[idx] = 1u32
+        return lid
+    }
+    let lid: u32 = ps.leaf_count
+    ps.leaf_count += 1u32
+    for _ in 0..DYN_FANOUT {
+        ps.leaf_slots.push(DYN_NO_NODE)
+    }
+    ps.leaf_owners.push(owner)
+    ps.leaf_refs.push(1u32)
+    lid
+}
+
+fn cow_clone_leaf(mut ps: DynPageStore, mut rs: RowStore, src_lid: u32, new_owner: u64) -> u32 {
+    let dst_lid: u32 = if ps.free_leaves.len() > 0u64 {
+        let lid: u32 = ps.free_leaves.pop() catch { NotFound => 0u32 }
+        let dst_idx: u64 = lid.to_u64()
+        let dst_base: u64 = dst_idx * DYN_FANOUT
+        let src_base: u64 = src_lid.to_u64() * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            let rslot: u32 = ps.leaf_slots[src_base + i]
+            ps.leaf_slots[dst_base + i] = rslot
+            row_store_retain(mut rs, rslot)
+        }
+        ps.leaf_owners[dst_idx] = new_owner
+        ps.leaf_refs[dst_idx] = 1u32
+        lid
+    } else {
+        let lid: u32 = ps.leaf_count
+        ps.leaf_count += 1u32
+        let src_base: u64 = src_lid.to_u64() * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            let rslot: u32 = ps.leaf_slots[src_base + i]
+            ps.leaf_slots.push(rslot)
+            row_store_retain(mut rs, rslot)
+        }
+        ps.leaf_owners.push(new_owner)
+        ps.leaf_refs.push(1u32)
+        lid
+    }
+    ps.cow_leaf_copies += 1u64
+    dst_lid
+}
+
+fn alloc_int_empty(mut ps: DynPageStore, owner: u64) -> u32 {
+    if ps.free_ints.len() > 0u64 {
+        let nid: u32 = ps.free_ints.pop() catch { NotFound => 0u32 }
+        let idx: u64 = nid.to_u64()
+        let base: u64 = idx * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            ps.int_slots[base + i] = DYN_NO_NODE
+        }
+        ps.int_owners[idx] = owner
+        ps.int_refs[idx] = 1u32
+        return nid
+    }
+    let nid: u32 = ps.int_count
+    ps.int_count += 1u32
+    for _ in 0..DYN_FANOUT {
+        ps.int_slots.push(DYN_NO_NODE)
+    }
+    ps.int_owners.push(owner)
+    ps.int_refs.push(1u32)
+    nid
+}
+
+fn retain_node(mut ps: DynPageStore, node_id: u32, height: u8) {
+    if node_id == DYN_NO_NODE { return }
+    let idx: u64 = node_id.to_u64()
+    if height == 0u8 {
+        ps.leaf_refs[idx] += 1u32
+    } else {
+        ps.int_refs[idx] += 1u32
+    }
+}
+
+fn cow_clone_int(mut ps: DynPageStore, src_nid: u32, child_height: u8, new_owner: u64) -> u32 {
+    let dst_nid: u32 = if ps.free_ints.len() > 0u64 {
+        let nid: u32 = ps.free_ints.pop() catch { NotFound => 0u32 }
+        let dst_idx: u64 = nid.to_u64()
+        let dst_base: u64 = dst_idx * DYN_FANOUT
+        let src_base: u64 = src_nid.to_u64() * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            let child: u32 = ps.int_slots[src_base + i]
+            ps.int_slots[dst_base + i] = child
+            retain_node(mut ps, child, child_height)
+        }
+        ps.int_owners[dst_idx] = new_owner
+        ps.int_refs[dst_idx] = 1u32
+        nid
+    } else {
+        let nid: u32 = ps.int_count
+        ps.int_count += 1u32
+        let src_base: u64 = src_nid.to_u64() * DYN_FANOUT
+        for i in 0..DYN_FANOUT {
+            let child: u32 = ps.int_slots[src_base + i]
+            ps.int_slots.push(child)
+            retain_node(mut ps, child, child_height)
+        }
+        ps.int_owners.push(new_owner)
+        ps.int_refs.push(1u32)
+        nid
+    }
+    ps.cow_int_copies += 1u64
+    dst_nid
+}
+
+/// Releases a subtree when its refcount hits 0 (stops immediately at shared nodes).
+pub fn dyn_tree_release(mut ps: DynPageStore, mut rs: RowStore, node_id: u32, height: u8) {
+    if node_id == DYN_NO_NODE { return }
+    let idx: u64 = node_id.to_u64()
+    if height == 0u8 {
+        if ps.leaf_refs[idx] > 1u32 {
+            ps.leaf_refs[idx] -= 1u32
+            return
+        }
+        if ps.leaf_refs[idx] == 1u32 {
+            ps.leaf_refs[idx] = 0u32
+            let base: u64 = idx * DYN_FANOUT
+            for i in 0..DYN_FANOUT {
+                let rslot: u32 = ps.leaf_slots[base + i]
+                if rslot != DYN_NO_NODE {
+                    row_store_release(mut rs, rslot)
+                    ps.leaf_slots[base + i] = DYN_NO_NODE
+                }
+            }
+            ps.free_leaves.push(node_id)
+        }
+        return
+    }
+
+    if ps.int_refs[idx] > 1u32 {
+        ps.int_refs[idx] -= 1u32
+        return
+    }
+    if ps.int_refs[idx] == 1u32 {
+        ps.int_refs[idx] = 0u32
+        let base: u64 = idx * DYN_FANOUT
+        let child_h: u8 = height - 1u8
+        for i in 0..DYN_FANOUT {
+            let child: u32 = ps.int_slots[base + i]
+            if child != DYN_NO_NODE {
+                dyn_tree_release(mut ps, mut rs, child, child_h)
+                ps.int_slots[base + i] = DYN_NO_NODE
+            }
+        }
+        ps.free_ints.push(node_id)
+    }
+}
+
+fn capacity_for_height(h: u8) -> u64 {
+    if h == 0u8 { return 64u64 }
+    if h == 1u8 { return 4096u64 }
+    if h == 2u8 { return 262_144u64 }
+    16_777_216u64
+}
+
+fn shift_for_level(level: u8) -> u64 {
+    level.to_u64() * DYN_FANOUT_SHIFT
+}
+
+/// Zero-allocation O(height <= 4) lookup returning the RowStore slot_id (or DYN_NO_NODE).
+pub fn dyn_tree_get_slot(ps: DynPageStore, root: u32, height: u8, row_id: u64) -> u32 {
+    if root == DYN_NO_NODE || row_id >= capacity_for_height(height) {
+        return DYN_NO_NODE
+    }
+    let cur: u32 = root
+    let lvl: u8 = height
+    while lvl > 0u8 {
+        let idx: u64 = (row_id >> shift_for_level(lvl)) & DYN_FANOUT_MASK
+        let next_node: u32 = ps.int_slots[cur.to_u64() * DYN_FANOUT + idx]
+        if next_node == DYN_NO_NODE {
+            return DYN_NO_NODE
+        }
+        cur = next_node
+        lvl -= 1u8
+    }
+    let leaf_idx: u64 = row_id & DYN_FANOUT_MASK
+    ps.leaf_slots[cur.to_u64() * DYN_FANOUT + leaf_idx]
+}
+
+fn dyn_tree_set_recursive(
+    mut ps: DynPageStore,
+    mut rs: RowStore,
+    node_id: u32,
+    height: u8,
+    owner: u64,
+    path_exclusive: bool,
+    row_id: u64,
+    new_slot: u32,
+) -> (u32, u32) {
+    if height == 0u8 {
+        let leaf_idx: u64 = row_id & DYN_FANOUT_MASK
+        let target_lid: u32 = if node_id == DYN_NO_NODE {
+            if new_slot == DYN_NO_NODE {
+                return (DYN_NO_NODE, DYN_NO_NODE)
+            }
+            alloc_leaf_empty(mut ps, owner)
+        } else {
+            let idx: u64 = node_id.to_u64()
+            let can_mutate: bool = path_exclusive && ps.leaf_refs[idx] == 1u32
+            if can_mutate || (ps.leaf_owners[idx] == owner && ps.leaf_refs[idx] == 1u32) {
+                ps.leaf_owners[idx] = owner
+                node_id
+            } else {
+                let cloned: u32 = cow_clone_leaf(mut ps, mut rs, node_id, owner)
+                dyn_tree_release(mut ps, mut rs, node_id, 0u8)
+                cloned
+            }
+        }
+        let slot_pos: u64 = target_lid.to_u64() * DYN_FANOUT + leaf_idx
+        let old_slot: u32 = ps.leaf_slots[slot_pos]
+        ps.leaf_slots[slot_pos] = new_slot
+        return (target_lid, old_slot)
+    }
+
+    let child_h: u8 = height - 1u8
+    let child_idx: u64 = (row_id >> shift_for_level(height)) & DYN_FANOUT_MASK
+    let target_nid: u32 = if node_id == DYN_NO_NODE {
+        if new_slot == DYN_NO_NODE {
+            return (DYN_NO_NODE, DYN_NO_NODE)
+        }
+        alloc_int_empty(mut ps, owner)
+    } else {
+        let idx: u64 = node_id.to_u64()
+        let can_mutate: bool = path_exclusive && ps.int_refs[idx] == 1u32
+        if can_mutate || (ps.int_owners[idx] == owner && ps.int_refs[idx] == 1u32) {
+            ps.int_owners[idx] = owner
+            node_id
+        } else {
+            let cloned: u32 = cow_clone_int(mut ps, node_id, child_h, owner)
+            dyn_tree_release(mut ps, mut rs, node_id, height)
+            cloned
+        }
+    }
+
+    let child_pos: u64 = target_nid.to_u64() * DYN_FANOUT + child_idx
+    let old_child: u32 = ps.int_slots[child_pos]
+    let next_excl: bool = path_exclusive && ps.int_refs[target_nid.to_u64()] == 1u32
+    let (new_child, old_slot) = dyn_tree_set_recursive(
+        mut ps,
+        mut rs,
+        old_child,
+        child_h,
+        owner,
+        next_excl,
+        row_id,
+        new_slot,
+    )
+    ps.int_slots[child_pos] = new_child
+    (target_nid, old_slot)
+}
+
+/// Inserts, replaces, or deletes (new_slot == DYN_NO_NODE) a row_id in a dynamic-height radix tree.
+/// Automatically grows height 0 -> 1 -> 2 -> 3 only when row_id exceeds current capacity.
+/// Returns (new_root, new_height, replaced_old_slot_id).
+pub fn dyn_tree_set_slot(
+    mut ps: DynPageStore,
+    mut rs: RowStore,
+    root: u32,
+    height: u8,
+    owner: u64,
+    row_id: u64,
+    new_slot: u32,
+) -> (u32, u8, u32) {
+    let cur_root: u32 = root
+    let cur_h: u8 = height
+    if new_slot != DYN_NO_NODE {
+        while row_id >= capacity_for_height(cur_h) && cur_h < 3u8 {
+            if cur_root == DYN_NO_NODE {
+                cur_h += 1u8
+            } else {
+                let parent_id: u32 = alloc_int_empty(mut ps, owner)
+                ps.int_slots[parent_id.to_u64() * DYN_FANOUT] = cur_root
+                cur_root = parent_id
+                cur_h += 1u8
+            }
+        }
+    } else if row_id >= capacity_for_height(cur_h) {
+        return (cur_root, cur_h, DYN_NO_NODE)
+    }
+
+    let (next_root, old_slot) = dyn_tree_set_recursive(
+        mut ps,
+        mut rs,
+        cur_root,
+        cur_h,
+        owner,
+        true,
+        row_id,
+        new_slot,
+    )
+    (next_root, cur_h, old_slot)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Immutable Interned TableSchemaStore + 32-Byte Copy TableState + CatalogNode
+// ---------------------------------------------------------------------------
+
+pub struct DynColDef {
+    pub attnum: u16
+    pub name: str
+    pub type_oid: u32
+    pub not_null: bool
+    pub is_pk: bool
+    pub default_kind: u8
+    pub default_lit: str
+    pub missing_val: DynVal
+}
+
+pub struct TableSchema {
+    pub table_oid: u32
+    pub schema_name: str
+    pub table_name: str
+    pub cols: Vec<DynColDef>
+    pub col_by_name: Map<str, u16>
+    pub next_attnum: u16
+}
+
+@derive(Copy, std.Eq)
+pub struct TableState {
+    pub table_oid: u32
+    pub schema_id: u32
+    pub data_root: u32
+    pub data_height: u8
+    pub index_bundle_id: u32
+    pub next_row_id: u64
+    pub live_rows: u64
+}
+
+pub struct CatalogNode {
+    pub owner_token: u64
+    pub refs: u32
+    pub tables: Vec<TableState>
+    pub name_to_slot: Map<str, u32>
+    pub oid_to_slot: Map<u32, u32>
+}
+
+@derive(Copy, std.Eq)
+pub struct CatalogRef {
+    pub catalog_id: u32
+    pub owner_token: u64
+}
+
+pub struct DynStore {
+    pub pages: DynPageStore
+    pub rows: RowStore
+    pub schemas: Vec<TableSchema>
+    pub catalogs: Vec<CatalogNode>
+    pub free_catalogs: Vec<u32>
+    pub next_owner_token: u64
+    pub next_table_oid: u32
+    pub cow_catalog_copies: u64
+}
+
+pub fn dyn_store_new() -> DynStore {
+    let empty_cat = CatalogNode {
+        owner_token: 1u64,
+        refs: 1u32,
+        tables: [],
+        name_to_slot: Map.new(),
+        oid_to_slot: Map.new(),
+    }
+    DynStore {
+        pages: dyn_page_store_new(),
+        rows: row_store_new(),
+        schemas: [],
+        catalogs: [empty_cat],
+        free_catalogs: [],
+        next_owner_token: 2u64,
+        next_table_oid: 16384u32, // PG user OID start
+        cow_catalog_copies: 0u64,
+    }
+}
+
+pub fn dyn_store_initial_catalog() -> CatalogRef {
+    CatalogRef {
+        catalog_id: 0u32,
+        owner_token: 1u64,
+    }
+}
+
+/// True O(1) zero-allocation CoW fork of an entire multi-table database catalog.
+/// Bumps owner_token on BOTH parent and child; bumps catalog refcount by 1.
+/// Copies 0 tables, 0 columns, 0 constraints, 0 pages.
+pub fn dyn_catalog_fork(mut ds: DynStore, mut parent: CatalogRef) -> CatalogRef {
+    let tok_parent: u64 = ds.next_owner_token
+    let tok_child: u64 = tok_parent + 1u64
+    ds.next_owner_token += 2u64
+    parent.owner_token = tok_parent
+    let cid: u32 = parent.catalog_id
+    ds.catalogs[cid.to_u64()].refs += 1u32
+    CatalogRef {
+        catalog_id: cid,
+        owner_token: tok_child,
+    }
+}
+
+/// Releases a CatalogRef (branch drop, tx rollback, savepoint release, checkpoint release).
+/// Stops immediately at shared nodes; reclaims only dirty nodes whose refcount reaches 0.
+pub fn dyn_catalog_release(mut ds: DynStore, cref: CatalogRef) {
+    let cid: u32 = cref.catalog_id
+    let idx: u64 = cid.to_u64()
+    if idx >= ds.catalogs.len() { return }
+    if ds.catalogs[idx].refs > 1u32 {
+        ds.catalogs[idx].refs -= 1u32
+        return
+    }
+    if ds.catalogs[idx].refs == 1u32 {
+        ds.catalogs[idx].refs = 0u32
+        let tcount: u64 = ds.catalogs[idx].tables.len()
+        for i in 0..tcount {
+            let ts: TableState = ds.catalogs[idx].tables[i]
+            if ts.data_root != DYN_NO_NODE {
+                dyn_tree_release(mut ds.pages, mut ds.rows, ts.data_root, ts.data_height)
+            }
+        }
+        ds.catalogs[idx].tables.clear()
+        ds.catalogs[idx].name_to_slot = Map.new()
+        ds.catalogs[idx].oid_to_slot = Map.new()
+        ds.free_catalogs.push(cid)
+    }
+}
+
+fn clone_str_u32_map(src: Map<str, u32>) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len {
+        let k: str = keys[i].clone()
+        if src.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+fn clone_u32_u32_map(src: Map<u32, u32>) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len {
+        let k: u32 = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+/// Ensures `cref` points to an exclusively-owned CatalogNode before mutating table states.
+pub fn dyn_ensure_writable_catalog(mut ds: DynStore, mut cref: CatalogRef) -> u32 {
+    let cid: u32 = cref.catalog_id
+    let idx: u64 = cid.to_u64()
+    if ds.catalogs[idx].refs == 1u32 {
+        ds.catalogs[idx].owner_token = cref.owner_token
+        return cid
+    }
+    // CoW-copy ONLY the CatalogNode (compact 32-byte Copy TableState structs + index maps)
+    let tcount: u64 = ds.catalogs[idx].tables.len()
+    let copied_tables: Vec<TableState> = ds.catalogs[idx].tables.slice(0u64, tcount)
+    for i in 0..tcount {
+        let ts: TableState = copied_tables[i]
+        retain_node(mut ds.pages, ts.data_root, ts.data_height)
+    }
+    let new_node = CatalogNode {
+        owner_token: cref.owner_token,
+        refs: 1u32,
+        tables: copied_tables,
+        name_to_slot: clone_str_u32_map(ds.catalogs[idx].name_to_slot),
+        oid_to_slot: clone_u32_u32_map(ds.catalogs[idx].oid_to_slot),
+    }
+    ds.catalogs[idx].refs -= 1u32
+    ds.cow_catalog_copies += 1u64
+
+    let new_cid: u32 = if ds.free_catalogs.len() > 0u64 {
+        let reused: u32 = ds.free_catalogs.pop() catch { NotFound => 0u32 }
+        ds.catalogs[reused.to_u64()] = move new_node
+        reused
+    } else {
+        let fresh: u32 = ds.catalogs.len().to_u32()
+        ds.catalogs.push(move new_node)
+        fresh
+    }
+    cref.catalog_id = new_cid
+    new_cid
+}
+
+pub fn dyn_qual_key(schema_name: str, table_name: str) -> str {
+    let s: str = std.text.ascii_lower_str(schema_name)
+    let t: str = std.text.ascii_lower_str(table_name)
+    "$s.$t"
+}
+
+/// Registers an immutable TableSchema with an explicit `table_oid` (used by both live DDL and WAL replay).
+pub fn dyn_store_create_table_with_oid(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    schema_name: str,
+    table_name: str,
+    move cols: Vec<DynColDef>,
+) -> u32 {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    if table_oid >= ds.next_table_oid {
+        ds.next_table_oid = table_oid + 1u32
+    }
+
+    let col_by_name: Map<str, u16> = Map.new()
+    let max_att: u16 = 0u16
+    for i in 0..cols.len() {
+        let lname: str = std.text.ascii_lower_str(cols[i].name)
+        col_by_name.insert(lname, i.to_u16())
+        if cols[i].attnum > max_att {
+            max_att = cols[i].attnum
+        }
+    }
+
+    let schema_id: u32 = ds.schemas.len().to_u32()
+    let qkey: str = dyn_qual_key(schema_name, table_name)
+    ds.schemas.push(TableSchema {
+        table_oid,
+        schema_name: std.text.ascii_lower_str(schema_name),
+        table_name: std.text.ascii_lower_str(table_name),
+        cols: move cols,
+        col_by_name,
+        next_attnum: max_att + 1u16,
+    })
+
+    let cidx: u64 = cid.to_u64()
+    let slot: u32 = ds.catalogs[cidx].tables.len().to_u32()
+    ds.catalogs[cidx].tables.push(TableState {
+        table_oid,
+        schema_id,
+        data_root: DYN_NO_NODE,
+        data_height: 0u8,
+        index_bundle_id: DYN_NO_NODE,
+        next_row_id: 0u64,
+        live_rows: 0u64,
+    })
+    ds.catalogs[cidx].name_to_slot.insert(qkey, slot)
+    ds.catalogs[cidx].oid_to_slot.insert(table_oid, slot)
+    table_oid
+}
+
+/// Registers an immutable TableSchema with a fresh OID and attaches an empty TableState to `cref`.
+priv fn dyn_store_create_table(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    schema_name: str,
+    table_name: str,
+    move cols: Vec<DynColDef>,
+) -> u32 {
+    let oid: u32 = ds.next_table_oid
+    ds.next_table_oid += 1u32
+    dyn_store_create_table_with_oid(mut ds, mut cref, oid, schema_name, table_name, move cols)
+}
+
+pub fn dyn_store_find_table(ds: DynStore, cref: CatalogRef, schema_name: str, table_name: str) -> Option<u32> {
+    let qkey: str = dyn_qual_key(schema_name, table_name)
+    let cidx: u64 = cref.catalog_id.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].name_to_slot.lookup(qkey) else {
+        return .None
+    }
+    .Some(ds.catalogs[cidx].tables[tslot.to_u64()].table_oid)
+}
+
+pub fn dyn_store_table_state(ds: DynStore, cref: CatalogRef, table_oid: u32) -> Option<TableState> {
+    let cidx: u64 = cref.catalog_id.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return .None
+    }
+    .Some(ds.catalogs[cidx].tables[tslot.to_u64()])
+}
+
+/// Drops a table by `table_oid`, releasing its data tree when refcount reaches 0.
+pub fn dyn_store_drop_table(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let sch_name: str = ds.schemas[ts.schema_id.to_u64()].schema_name.clone()
+    let tbl_name: str = ds.schemas[ts.schema_id.to_u64()].table_name.clone()
+    let qkey: str = dyn_qual_key(sch_name, tbl_name)
+
+    if ts.data_root != DYN_NO_NODE {
+        dyn_tree_release(mut ds.pages, mut ds.rows, ts.data_root, ts.data_height)
+    }
+
+    let last_idx: u64 = ds.catalogs[cidx].tables.len() - 1u64
+    let _ = ds.catalogs[cidx].name_to_slot.remove(qkey)
+    let _ = ds.catalogs[cidx].oid_to_slot.remove(table_oid)
+
+    if ti < last_idx {
+        let moved_ts: TableState = ds.catalogs[cidx].tables[last_idx]
+        ds.catalogs[cidx].tables[ti] = moved_ts
+        let m_sch: str = ds.schemas[moved_ts.schema_id.to_u64()].schema_name.clone()
+        let m_tbl: str = ds.schemas[moved_ts.schema_id.to_u64()].table_name.clone()
+        ds.catalogs[cidx].name_to_slot.insert(dyn_qual_key(m_sch, m_tbl), tslot)
+        ds.catalogs[cidx].oid_to_slot.insert(moved_ts.table_oid, tslot)
+    }
+    let _ = try ds.catalogs[cidx].tables.pop()
+    true
+}
+
+fn clone_col_def(c: DynColDef) -> DynColDef {
+    DynColDef {
+        attnum: c.attnum,
+        name: c.name.clone(),
+        type_oid: c.type_oid,
+        not_null: c.not_null,
+        is_pk: c.is_pk,
+        default_kind: c.default_kind,
+        default_lit: c.default_lit.clone(),
+        missing_val: dyn_val_clone(c.missing_val),
+    }
+}
+
+/// Appends a new column to an immutable TableSchema copy and updates `schema_id` in O(1) rows.
+/// Existing rows lazily pad via `col.missing_val` on read.
+pub fn dyn_store_alter_add_col(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    move new_col: DynColDef,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let old_sid: u64 = ts.schema_id.to_u64()
+
+    let old_len: u64 = ds.schemas[old_sid].cols.len()
+    let new_cols: Vec<DynColDef> = Vec.with_capacity(old_len + 1u64)
+    let col_by_name: Map<str, u16> = Map.new()
+    let max_att: u16 = 0u16
+    for i in 0..old_len {
+        let c: DynColDef = clone_col_def(ds.schemas[old_sid].cols[i])
+        let lname: str = std.text.ascii_lower_str(c.name)
+        col_by_name.insert(lname, i.to_u16())
+        if c.attnum > max_att { max_att = c.attnum }
+        new_cols.push(move c)
+    }
+    let add_att: u16 = if new_col.attnum > 0u16 { new_col.attnum } else { max_att + 1u16 }
+    if add_att > max_att { max_att = add_att }
+    let add_lname: str = std.text.ascii_lower_str(new_col.name)
+    col_by_name.insert(add_lname, old_len.to_u16())
+    new_cols.push(DynColDef {
+        attnum: add_att,
+        name: new_col.name,
+        type_oid: new_col.type_oid,
+        not_null: new_col.not_null,
+        is_pk: new_col.is_pk,
+        default_kind: new_col.default_kind,
+        default_lit: new_col.default_lit,
+        missing_val: new_col.missing_val,
+    })
+
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    let sch_name: str = ds.schemas[old_sid].schema_name.clone()
+    let tbl_name: str = ds.schemas[old_sid].table_name.clone()
+    ds.schemas.push(TableSchema {
+        table_oid,
+        schema_name: sch_name,
+        table_name: tbl_name,
+        cols: move new_cols,
+        col_by_name,
+        next_attnum: max_att + 1u16,
+    })
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+/// Inserts a row at an explicit `row_id` (used by WAL replay and staged autocommit).
+pub fn dyn_store_insert_row_at(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    row_id: u64,
+    move vals: Vec<DynVal>,
+) -> bool {
+    if row_id >= DYN_MAX_ROWS { return false }
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let rslot: u32 = row_store_alloc(mut ds.rows, DynStoredRow { row_id, vals: move vals })
+    let (new_root, new_h, old_slot) = dyn_tree_set_slot(
+        mut ds.pages,
+        mut ds.rows,
+        ts.data_root,
+        ts.data_height,
+        cref.owner_token,
+        row_id,
+        rslot,
+    )
+    let was_occupied: bool = old_slot != DYN_NO_NODE
+    if was_occupied {
+        row_store_release(mut ds.rows, old_slot)
+    }
+    let next_rid: u64 = if row_id + 1u64 > ts.next_row_id { row_id + 1u64 } else { ts.next_row_id }
+    let next_live: u64 = if was_occupied { ts.live_rows } else { ts.live_rows + 1u64 }
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: ts.schema_id,
+        data_root: new_root,
+        data_height: new_h,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: next_rid,
+        live_rows: next_live,
+    }
+    true
+}
+
+/// Applies sparse (attnum, val) updates to `row_id` via CoW (used by live UPDATE and WAL replay).
+pub fn dyn_store_apply_diffs(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    row_id: u64,
+    diffs: [WalColDiff],
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let existing: u32 = dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, row_id)
+    if existing == DYN_NO_NODE {
+        return false
+    }
+    let sid: u64 = ts.schema_id.to_u64()
+    let ncols: u64 = ds.schemas[sid].cols.len()
+    let cur_len: u64 = ds.rows.rows[existing.to_u64()].vals.len()
+    let new_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        if c < cur_len {
+            new_vals.push(dyn_val_clone(ds.rows.rows[existing.to_u64()].vals[c]))
+        } else {
+            new_vals.push(dyn_val_clone(ds.schemas[sid].cols[c].missing_val))
+        }
+    }
+    for d in 0..diffs.len {
+        let target_att: u16 = diffs[d].attnum
+        for c in 0..ncols {
+            if ds.schemas[sid].cols[c].attnum == target_att {
+                new_vals[c] = dyn_val_clone(diffs[d].val)
+                break
+            }
+        }
+    }
+    dyn_store_update_row(mut ds, mut cref, table_oid, row_id, move new_vals)
+}
+
+pub fn dyn_col_to_wal(c: DynColDef) -> WalColSpec {
+    WalColSpec {
+        attnum: c.attnum,
+        name: c.name.clone(),
+        type_oid: c.type_oid,
+        not_null: c.not_null,
+        is_pk: c.is_pk,
+        default_kind: c.default_kind,
+        default_lit: c.default_lit.clone(),
+        missing_val: dyn_val_clone(c.missing_val),
+    }
+}
+
+pub fn dyn_col_from_wal(c: WalColSpec) -> DynColDef {
+    DynColDef {
+        attnum: c.attnum,
+        name: c.name.clone(),
+        type_oid: c.type_oid,
+        not_null: c.not_null,
+        is_pk: c.is_pk,
+        default_kind: c.default_kind,
+        default_lit: c.default_lit.clone(),
+        missing_val: dyn_val_clone(c.missing_val),
+    }
+}
+
+/// Reads a single cell at `(row_slot, col_idx)` with O(1) lazy ALTER ADD COLUMN padding.
+pub fn dyn_row_cell_val(ds: DynStore, schema_id: u32, row_slot: u32, col_idx: u64) -> DynVal {
+    let ridx: u64 = row_slot.to_u64()
+    if col_idx < ds.rows.rows[ridx].vals.len() {
+        return dyn_val_clone(ds.rows.rows[ridx].vals[col_idx])
+    }
+    dyn_val_clone(ds.schemas[schema_id.to_u64()].cols[col_idx].missing_val)
+}
+
+/// Converts a DynVal into canonical PG text wire representation (plus `is_null`).
+pub fn dyn_val_to_cell(v: DynVal) -> DynCell {
+    match v {
+        .Null => cell_null(),
+        .Bool(b) => cell_val(if b { "t" } else { "f" }),
+        .Int(n) => cell_val("$n"),
+        .FloatBits(bits) => cell_val("$bits"),
+        .TimestampUs(us) => cell_val(format_pg_timestamp_us(us)),
+        .Uuid(hi, lo) => cell_val(format_uuid_u64s(hi, lo)),
+        .Text(s) => cell_val(s),
+        .Bytes(bs) => {
+            let hx: str = std.enc.hex_str(bs.view_of())
+            cell_val("\\x$hx")
+        }
+        .Jsonb(s) => cell_val(s),
+        .Array(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte('{')
+            for i in 0..xs.len() {
+                if i > 0u64 { b.push_byte(',') }
+                let c: DynCell = dyn_val_to_cell(xs[i])
+                if c.is_null {
+                    b.push_str("NULL")
+                } else {
+                    b.push_str(c.text)
+                }
+            }
+            b.push_byte('}')
+            cell_val((try b.to_str()).ok() ?? "{}")
+        }
+    }
+}
+
+/// Formats a Unix-epoch microsecond timestamp with zero-padded 6-digit microseconds:
+/// `YYYY-MM-DD HH:MM:SS.uuuuuu+00`
+pub fn format_pg_timestamp_us(unix_us: i64) -> str {
+    let sec: i64 = if unix_us >= 0i64 { unix_us / 1_000_000i64 } else { (unix_us - 999_999i64) / 1_000_000i64 }
+    let rem_us: i64 = unix_us - sec * 1_000_000i64
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: sec * 1_000_000_000i64 }
+    let dt: std.time.DateTime = std.time.utc(ts)
+    let base: str = std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+    let us_u: u64 = rem_us.to_u64()
+    let z0: u64 = 48u64
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str(base)
+    b.push_byte('.')
+    b.push_byte((z0 + (us_u / 100_000u64) % 10u64).to_u8())
+    b.push_byte((z0 + (us_u / 10_000u64) % 10u64).to_u8())
+    b.push_byte((z0 + (us_u / 1_000u64) % 10u64).to_u8())
+    b.push_byte((z0 + (us_u / 100u64) % 10u64).to_u8())
+    b.push_byte((z0 + (us_u / 10u64) % 10u64).to_u8())
+    b.push_byte((z0 + us_u % 10u64).to_u8())
+    b.push_str("+00")
+    (try b.to_str()).ok() ?? "1970-01-01 00:00:00.000000+00"
+}
+
+fn push_hex_u64_part(mut out: std.bytes.Bytes, v: u64, nibbles: u64) {
+    let hex: str = "0123456789abcdef"
+    let i: u64 = nibbles
+    while i > 0u64 {
+        i -= 1u64
+        let nib: u64 = (v >> (i * 4u64)) & 0xFu64
+        out.push_byte(hex.byte(nib))
+    }
+}
+
+pub fn format_uuid_u64s(hi: u64, lo: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    push_hex_u64_part(mut b, hi >> 32u64, 8u64)
+    b.push_byte('-')
+    push_hex_u64_part(mut b, (hi >> 16u64) & 0xFFFFu64, 4u64)
+    b.push_byte('-')
+    push_hex_u64_part(mut b, hi & 0xFFFFu64, 4u64)
+    b.push_byte('-')
+    push_hex_u64_part(mut b, lo >> 48u64, 4u64)
+    b.push_byte('-')
+    push_hex_u64_part(mut b, lo & 0xFFFF_FFFF_FFFFu64, 12u64)
+    (try b.to_str()).ok() ?? "00000000-0000-4000-8000-000000000000"
+}
+
+fn hex_val_byte(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10u64) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10u64) }
+    .None
+}
+
+pub fn parse_uuid_u64s(s: str) -> Option<(u64, u64)> {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    let nibs: u64 = 0u64
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == '-' { continue }
+        let .Some(v) = hex_val_byte(ch) else { return .None }
+        if nibs < 16u64 {
+            hi = (hi << 4u64) | v
+        } else if nibs < 32u64 {
+            lo = (lo << 4u64) | v
+        } else {
+            return .None
+        }
+        nibs += 1u64
+    }
+    if nibs != 32u64 { return .None }
+    .Some((hi, lo))
+}
+
+/// Converts a PG text `DynCell` into a typed inline `DynVal` using the column's `type_oid`.
+pub fn dyn_val_from_cell(cell: DynCell, type_oid: u32) -> DynVal {
+    if cell.is_null { return .Null }
+    let s: str = cell.text
+    if type_oid == 16u32 {
+        let lo: str = std.text.ascii_lower_str(s)
+        return .Bool(lo == "t" || lo == "true" || lo == "1" || lo == "yes" || lo == "on")
+    }
+    if type_oid == 20u32 || type_oid == 23u32 || type_oid == 21u32 || type_oid == 26u32 {
+        let parsed_i: Option<i64> = try std.num.parse_i64(s)
+        if parsed_i is .Some(v) {
+            return .Int(v)
+        }
+        return .Text(s.clone())
+    }
+    if type_oid == 2950u32 {
+        if parse_uuid_u64s(s) is .Some((hi, lo)) {
+            return .Uuid(hi, lo)
+        }
+        return .Text(s.clone())
+    }
+    if type_oid == 3802u32 {
+        return .Jsonb(s.clone())
+    }
+    if type_oid == 1184u32 || type_oid == 1114u32 {
+        // Normalize PG space-separated or ISO timestamps to RFC3339 for std.time.parse_rfc3339
+        let norm: str = s.replace(" ", "T")
+        let norm2: str = if norm.ends_with("+00") {
+            let pfx: str = norm[0u64..(norm.len() - 3u64)].clone()
+            "${pfx}Z"
+        } else if norm.ends_with("+00:00") {
+            let pfx: str = norm[0u64..(norm.len() - 6u64)].clone()
+            "${pfx}Z"
+        } else {
+            norm
+        }
+        if (try std.time.parse_rfc3339(norm2)) is .Ok(ts) {
+            return .TimestampUs(ts.ns / 1000i64)
+        }
+        return .Text(s.clone())
+    }
+    .Text(s.clone())
+}
+
+/// Inserts a row into `table_oid` on `cref`, returning the assigned `row_id`.
+priv fn dyn_store_insert_row(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    move vals: Vec<DynVal>,
+) -> Option<u64> {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return .None
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    if ts.next_row_id >= DYN_MAX_ROWS {
+        return .None
+    }
+    let row_id: u64 = ts.next_row_id
+    let rslot: u32 = row_store_alloc(mut ds.rows, DynStoredRow { row_id, vals: move vals })
+    let (new_root, new_h, old_slot) = dyn_tree_set_slot(
+        mut ds.pages,
+        mut ds.rows,
+        ts.data_root,
+        ts.data_height,
+        cref.owner_token,
+        row_id,
+        rslot,
+    )
+    if old_slot != DYN_NO_NODE {
+        row_store_release(mut ds.rows, old_slot)
+    }
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: ts.schema_id,
+        data_root: new_root,
+        data_height: new_h,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: row_id + 1u64,
+        live_rows: ts.live_rows + 1u64,
+    }
+    .Some(row_id)
+}
+
+/// Replaces an existing row's immutable DynStoredRow via CoW (zero in-place mutation of shared rows).
+pub fn dyn_store_update_row(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    row_id: u64,
+    move new_vals: Vec<DynVal>,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let existing: u32 = dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, row_id)
+    if existing == DYN_NO_NODE {
+        return false
+    }
+    let rslot: u32 = row_store_alloc(mut ds.rows, DynStoredRow { row_id, vals: move new_vals })
+    let (new_root, new_h, old_slot) = dyn_tree_set_slot(
+        mut ds.pages,
+        mut ds.rows,
+        ts.data_root,
+        ts.data_height,
+        cref.owner_token,
+        row_id,
+        rslot,
+    )
+    if old_slot != DYN_NO_NODE {
+        row_store_release(mut ds.rows, old_slot)
+    }
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: ts.schema_id,
+        data_root: new_root,
+        data_height: new_h,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+/// Deletes `row_id` (sets leaf slot to DYN_NO_NODE and releases RowStore slot if unshared).
+pub fn dyn_store_delete_row(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    row_id: u64,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
+        return false
+    }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let existing: u32 = dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, row_id)
+    if existing == DYN_NO_NODE {
+        return false
+    }
+    let (new_root, new_h, old_slot) = dyn_tree_set_slot(
+        mut ds.pages,
+        mut ds.rows,
+        ts.data_root,
+        ts.data_height,
+        cref.owner_token,
+        row_id,
+        DYN_NO_NODE,
+    )
+    if old_slot != DYN_NO_NODE {
+        row_store_release(mut ds.rows, old_slot)
+    }
+    let next_live: u64 = if ts.live_rows > 0u64 { ts.live_rows - 1u64 } else { 0u64 }
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: ts.schema_id,
+        data_root: new_root,
+        data_height: new_h,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: next_live,
+    }
+    true
+}
+
+/// Zero-allocation point lookup returning the RowStore slot_id for (table_slot, row_id).
+priv fn dyn_store_lookup_slot(ds: DynStore, cref: CatalogRef, table_slot: u32, row_id: u64) -> u32 {
+    let ts: TableState = ds.catalogs[cref.catalog_id.to_u64()].tables[table_slot.to_u64()]
+    dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, row_id)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pre-M1 Ownership, Zero-Alloc @budget, Isolation & GC Reclamation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn hot_dyn_row_read_zero_alloc(ds: DynStore, cref: CatalogRef, table_slot: u32, row_id: u64) -> i64 {
+    let rslot: u32 = dyn_store_lookup_slot(ds, cref, table_slot, row_id)
+    if rslot == DYN_NO_NODE { return -1i64 }
+    match ds.rows.rows[rslot.to_u64()].vals[0u64] {
+        .Int(v) => v,
+        _ => -2i64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_dyn_catalog_fork_zero_alloc(mut ds: DynStore, mut parent: CatalogRef) -> CatalogRef {
+    dyn_catalog_fork(mut ds, mut parent)
+}
+
+test "dyn_cow: O(1) zero-alloc fork, 10k in-place inserts, isolation, GC & @budget read" {
+    let ds: DynStore = dyn_store_new()
+    let main_ref: CatalogRef = dyn_store_initial_catalog()
+
+    // Create 100 tables to prove fork is O(1) even with a 100-table schema
+    let first_oid: u32 = 0u32
+    for t in 0..100u64 {
+        let cols: Vec<DynColDef> = [
+            DynColDef {
+                attnum: 1u16,
+                name: "id",
+                type_oid: 20u32,
+                not_null: true,
+                is_pk: true,
+                default_kind: DEF_NONE,
+                default_lit: "",
+                missing_val: .Null,
+            },
+            DynColDef {
+                attnum: 2u16,
+                name: "label",
+                type_oid: 25u32,
+                not_null: false,
+                is_pk: false,
+                default_kind: DEF_NONE,
+                default_lit: "",
+                missing_val: .Null,
+            },
+        ]
+        let oid: u32 = dyn_store_create_table(mut ds, mut main_ref, "public", "tbl_$t", move cols)
+        if t == 0u64 { first_oid = oid }
+    }
+
+    // 10,000 autocommit inserts into tbl_0: MUST mutate in-place with ZERO CoW leaf/int copies!
+    for i in 0..10000u64 {
+        let r: Option<u64> = dyn_store_insert_row(mut ds, mut main_ref, first_oid, [
+            .Int(i.to_i64() * 10i64),
+            .Text("row_$i"),
+        ])
+        assert r == .Some(i)
+    }
+    assert ds.pages.cow_leaf_copies == 0u64
+    assert ds.pages.cow_int_copies == 0u64
+    assert ds.cow_catalog_copies == 0u64
+    // 10,000 rows / 64 = 157 leaf pages (not 10,000!)
+    assert ds.pages.leaf_count == 157u32
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 9999u64) == 99990i64
+
+    // Fork 100-table DB with ZERO heap allocations!
+    let branch_ref: CatalogRef = hot_dyn_catalog_fork_zero_alloc(mut ds, mut main_ref)
+    assert ds.cow_catalog_copies == 0u64
+
+    // Mutate row 500 and delete row 501 on branch; insert row 10000 on branch
+    assert dyn_store_update_row(mut ds, mut branch_ref, first_oid, 500u64, [.Int(777777i64), .Text("branch_mod")])
+    assert dyn_store_delete_row(mut ds, mut branch_ref, first_oid, 501u64)
+    assert dyn_store_insert_row(mut ds, mut branch_ref, first_oid, [.Int(888888i64), .Text("branch_new")]) == .Some(10000u64)
+
+    // Strict isolation: main is untouched, branch sees its mutations
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 500u64) == 5000i64
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 501u64) == 5010i64
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 10000u64) == -1i64
+    assert hot_dyn_row_read_zero_alloc(ds, branch_ref, 0u32, 500u64) == 777777i64
+    assert hot_dyn_row_read_zero_alloc(ds, branch_ref, 0u32, 501u64) == -1i64
+    assert hot_dyn_row_read_zero_alloc(ds, branch_ref, 0u32, 10000u64) == 888888i64
+
+    // Only the 2 touched leaf pages (500/64=7 and 10000/64=156) were CoW-copied!
+    assert ds.pages.cow_leaf_copies == 2u64
+    assert ds.cow_catalog_copies == 1u64
+
+    // Drop branch: dirty leaves/rows/catalog MUST be reclaimed into free lists, main intact!
+    let live_before_drop: u64 = ds.rows.live_slots
+    dyn_catalog_release(mut ds, branch_ref)
+    assert ds.free_catalogs.len() == 1u64
+    assert ds.pages.free_leaves.len() == 2u64
+    assert ds.rows.live_slots == 10000u64
+    assert live_before_drop == 10002u64
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 500u64) == 5000i64
+    assert hot_dyn_row_read_zero_alloc(ds, main_ref, 0u32, 501u64) == 5010i64
+
+    // Subsequent branch fork + drop reuses freed catalog/leaf/row slots (bounded memory!)
+    for cycle in 0..50u64 {
+        let tmp: CatalogRef = hot_dyn_catalog_fork_zero_alloc(mut ds, mut main_ref)
+        let _ = dyn_store_update_row(mut ds, mut tmp, first_oid, 0u64, [.Int(cycle.to_i64()), .Text("cyc")])
+        dyn_catalog_release(mut ds, tmp)
+    }
+    assert ds.catalogs.len() == 2u64
+    assert ds.pages.leaf_count == 159u32
+    assert ds.rows.live_slots == 10000u64
+}

@@ -32,9 +32,25 @@ fn assert_all_branches_ivm_exact(mut eng: VeinEngine) fails { EngineError } {
 // 2. Exhaustive Power-Loss Cut Sweep (512B torn writes + fsync barriers)
 // ---------------------------------------------------------------------------
 
+fn open_wal_for_sweep(path: str) -> Option<VeinEngine> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(engine_open(path, true)?)
+    } catch {
+        EngineError.WalFailure { .. } => .None,
+        EngineError.BranchExists { .. } => .None,
+        EngineError.BranchNotFound { .. } => .None,
+        EngineError.CannotDropMain => .None,
+        EngineError.CapacityExceeded => .None,
+        EngineError.LockNotAvailable { .. } => .None,
+        EngineError.ActiveTransaction => .None,
+        EngineError.PlanContractViolation { .. } => .None,
+        _ => ?,
+    }
+}
+
 layer VeinCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
-        let eng: VeinEngine = engine_open("vein.wal", true)?
+        let .Some(eng) = open_wal_for_sweep("vein.wal")? else { return }
         defer { let _ = try engine_close(move eng) }
         for i in 0..4u64 {
             let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow {
@@ -47,7 +63,7 @@ layer VeinCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 
     fn run() fails { std.sys.IoError } {
-        let eng: VeinEngine = engine_open("vein.wal", true)?
+        let .Some(eng) = open_wal_for_sweep("vein.wal")? else { return }
         defer { let _ = try engine_close(move eng) }
         let b1_opt: Option<u32> = try engine_create_branch(mut eng, "agent_1", "main")
         if b1_opt is .Some(b1) {
@@ -69,7 +85,7 @@ layer VeinCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 
     fn verify() -> bool fails { std.sys.IoError } {
-        let eng: VeinEngine = engine_open("vein.wal", true)?
+        let .Some(eng) = open_wal_for_sweep("vein.wal")? else { return false }
         defer { let _ = try engine_close(move eng) }
         // Base 4 rows from setup() MUST always survive every power cut
         if eng.branches[0u64].row_count < 4u64 {
@@ -336,5 +352,276 @@ test "guardrails: fail-closed plan contract & zero-alloc hot path @budget" {
         )
         assert bal == 500i64
         assert hot_page_read_zero_alloc(eng.pages, eng.branches[0u64].page_root, 50u64) == 5i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. M1a: Exhaustive 512B Torn-Write Cut Sweep Over Dynamic Tables + Atomic Tx
+// ---------------------------------------------------------------------------
+
+layer DynCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("dyn_cut.wal")? else { return }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "CREATE TABLE jobs (id text primary key, state text not null, note text)", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "INSERT INTO jobs (id, state, note) VALUES ('j0', 'ready', 'base')", [])
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("dyn_cut.wal")? else { return }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            // Atomic 3-row transaction: MUST recover as either 0 or all 3 rows, NEVER 1 or 2!
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "BEGIN", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "INSERT INTO jobs (id, state, note) VALUES ('tx1', 'pending', 'a')", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "INSERT INTO jobs (id, state, note) VALUES ('tx2', 'pending', 'b')", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "INSERT INTO jobs (id, state, note) VALUES ('tx3', 'pending', 'c')", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "COMMIT", [])
+
+            // Branch fork + ALTER TABLE ADD COLUMN + UPDATE + DELETE
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "CREATE DATABASE worker_1 TEMPLATE main", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "ALTER TABLE jobs ADD COLUMN tag text DEFAULT 'v1'", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "UPDATE jobs SET state = 'done' WHERE id = 'j0'", [])
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "DELETE FROM jobs WHERE id = 'tx2'", [])
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("dyn_cut.wal")? else { return false }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let res_opt: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "SELECT id, state FROM jobs", [])
+            let .Some(list) = res_opt else { return false }
+            if list.len() != 1u64 { return false }
+            let rows: Vec<Vec<str>> = list[0u64].rows
+            let has_j0: bool = false
+            let has_tx1: bool = false
+            let has_tx2: bool = false
+            let has_tx3: bool = false
+            for r in 0..rows.len() {
+                let id: str = rows[r][0u64]
+                if id == "j0" { has_j0 = true }
+                if id == "tx1" { has_tx1 = true }
+                if id == "tx2" { has_tx2 = true }
+                if id == "tx3" { has_tx3 = true }
+            }
+            // Base row j0 MUST always survive
+            if !has_j0 { return false }
+            // Transaction atomicity invariant: tx1 and tx3 MUST either BOTH exist or NEITHER exist!
+            // (tx2 may be absent only after the later DELETE when both tx1 and tx3 exist)
+            if has_tx1 != has_tx3 { return false }
+            if has_tx2 && !has_tx1 { return false }
+            true
+        }
+    }
+}
+
+test "m1a: exhaustive 512B cut sweep over dynamic tables + atomic TxBegin/TxCommit" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, DynCutTarget } {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            ordered_volatile: true,
+            subsector_tear: true,
+            drop_dirty_on_sync_eio: true,
+        })
+        let sweep: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. M1a: Writer Poisoning, Hard Header/Record Errors & Chunk-Straddling Record
+// ---------------------------------------------------------------------------
+
+test "m1a: WAL v2 writer poisoning on EIO, non-WAL preservation & chunk-straddling recovery" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Non-WAL file MUST fail hard with CorruptHeader and MUST NOT be truncated to 0!
+        let garbage: Vec<u8> = std.bytes.of_str("this is definitely not a vein wal file!")
+        std.sys.Fs.write("not_a_wal.dat", garbage)?
+        let open_bad: bool = try {
+            let e: VeinEngine = engine_open("not_a_wal.dat", true)?
+            let _ = try engine_close(move e)
+            false
+        } catch {
+            EngineError.WalFailure { err: .CorruptHeader } => true,
+            _ => ?,
+        }
+        assert open_bad
+        let preserved: Vec<u8> = std.sys.Fs.read("not_a_wal.dat")?
+        assert preserved.len() == 39u64
+
+        // 2. Writer poisoning on ENOSPC / EIO: subsequent writes MUST fail with 58030!
+        {
+            let eng: VeinEngine = engine_open("poison.wal", true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE t (id text, body text)", [])?
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO t (id, body) VALUES ('ok1', 'good')", [])?
+            assert !engine_is_poisoned(eng)
+
+            // Cap disk space at current WAL offset so next write fails and poisons writer
+            let cur_off: u64 = engine_wal_offset(eng)
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64,
+                space: cur_off,
+                drop_dirty_on_sync_eio: true,
+            })
+            let fail1: Option<Vec<QueryResult>> = try sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO t (id, body) VALUES ('bad1', 'boom')",
+                [],
+            )
+            assert fail1.is_none()
+            assert engine_is_poisoned(eng)
+
+            // Lift disk space cap: poisoned writer MUST STILL refuse writes with 58030 until reopen!
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64,
+                space: 0u64,
+                drop_dirty_on_sync_eio: true,
+            })
+            let poisoned_code: str = try {
+                let _ = sql_exec_params(
+                    mut eng,
+                    mut s,
+                    "INSERT INTO t (id, body) VALUES ('after', 'blocked')",
+                    [],
+                )?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert poisoned_code == "58030"
+        }
+
+        // Reopen recovers cleanly with only 'ok1', and accepts writes again!
+        let eng2: VeinEngine = engine_open("poison.wal", true)?
+        defer { let _ = try engine_close(move eng2) }
+        let s2: SessionState = session_new()
+        let sel: Vec<QueryResult> = sql_exec_params(mut eng2, mut s2, "SELECT id FROM t", [])?
+        assert sel[0u64].rows.len() == 1u64
+        assert sel[0u64].rows[0u64][0u64] == "ok1"
+
+        // 3. Large record (>128 KiB, straddling multiple 64 KiB recovery chunks) round-trips cleanly!
+        let big_buf = std.bytes.Bytes.with_capacity(140_000u64)
+        for _ in 0..140_000u64 {
+            big_buf.push_byte('A')
+        }
+        let big_str: str = big_buf.to_str()?
+        let _ = sql_exec_params(
+            mut eng2,
+            mut s2,
+            "INSERT INTO t (id, body) VALUES ($1, $2)",
+            [cell_val("big1"), cell_val(big_str)],
+        )?
+        let eng3_path: str = "poison.wal"
+        // Reopen in separate handle after sync
+        engine_sync(eng2)?
+        let reopened: VeinEngine = engine_open(eng3_path, true)?
+        defer { let _ = try engine_close(move reopened) }
+        let s3: SessionState = session_new()
+        let sel3: Vec<QueryResult> = sql_exec_params(mut reopened, mut s3, "SELECT id, body FROM t WHERE id = 'big1'", [])?
+        assert sel3[0u64].rows.len() == 1u64
+        assert sel3[0u64].rows[0u64][1u64].len() == 140_000u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. M1a: Two-Session Explicit Tx Isolation, 55P03 Lock, User `events` Table & Tx-Stable now()
+// ---------------------------------------------------------------------------
+
+test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs & tx-stable now()" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let eng: VeinEngine = engine_open("iso.wal", true)?
+            defer { let _ = try engine_close(move eng) }
+            let sa: SessionState = session_new()
+            let sb: SessionState = session_new()
+
+            // User table named `events` MUST shadow built-in `vein.events`!
+            let _ = sql_exec_params(
+                mut eng,
+                mut sa,
+                "CREATE TABLE events (id uuid DEFAULT gen_random_uuid(), name text, ts timestamptz DEFAULT now())",
+                [],
+            )?
+
+            // Session A starts BEGIN and inserts uncommitted row
+            let _ = sql_exec_params(mut eng, mut sa, "BEGIN", [])?
+            let r1: Vec<QueryResult> = sql_exec_params(
+                mut eng,
+                mut sa,
+                "INSERT INTO events (name) VALUES ('uncommitted_a') RETURNING id, ts",
+                [],
+            )?
+            let r2: Vec<QueryResult> = sql_exec_params(
+                mut eng,
+                mut sa,
+                "INSERT INTO events (name) VALUES ('uncommitted_a2') RETURNING id, ts",
+                [],
+            )?
+            // Tx-stable now(): both inserts inside same BEGIN get identical timestamp!
+            assert r1[0u64].rows[0u64][1u64] == r2[0u64].rows[0u64][1u64]
+            // Distinct UUIDs even within the same transaction!
+            assert r1[0u64].rows[0u64][0u64] != r2[0u64].rows[0u64][0u64]
+
+            // Session A sees its own 2 uncommitted rows
+            let sa_view: Vec<QueryResult> = sql_exec_params(mut eng, mut sa, "SELECT name FROM events", [])?
+            assert sa_view[0u64].rows.len() == 2u64
+
+            // Session B MUST NOT see Session A's uncommitted rows!
+            let sb_view: Vec<QueryResult> = sql_exec_params(mut eng, mut sb, "SELECT name FROM events", [])?
+            assert sb_view[0u64].rows.len() == 0u64
+
+            // Competing write from Session B to same branch MUST fail with 55P03!
+            let lock_err: str = try {
+                let _ = sql_exec_params(
+                    mut eng,
+                    mut sb,
+                    "INSERT INTO events (name) VALUES ('b_conflict')",
+                    [],
+                )?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert lock_err == "55P03"
+
+            // CREATE DATABASE TEMPLATE fork MUST see ONLY committed root (0 rows)!
+            let _ = sql_exec_params(mut eng, mut sb, "CREATE DATABASE snap_clean TEMPLATE main", [])?
+            let s_snap: SessionState = session_new()
+            let _ = sql_exec_params(mut eng, mut s_snap, "USE BRANCH snap_clean", [])?
+            let snap_view: Vec<QueryResult> = sql_exec_params(mut eng, mut s_snap, "SELECT name FROM events", [])?
+            assert snap_view[0u64].rows.len() == 0u64
+
+            // Session A ROLLBACK: releases lock and leaves main clean
+            let _ = sql_exec_params(mut eng, mut sa, "ROLLBACK", [])?
+            let _ = sql_exec_params(mut eng, mut sb, "INSERT INTO events (name) VALUES ('committed_b')", [])?
+
+            // Session A commits a new tx
+            let _ = sql_exec_params(mut eng, mut sa, "BEGIN", [])?
+            let _ = sql_exec_params(mut eng, mut sa, "INSERT INTO events (name) VALUES ('committed_a')", [])?
+            let _ = sql_exec_params(mut eng, mut sa, "COMMIT", [])?
+        }
+
+        // Both committed rows survive restart, rolled-back rows never resurrect!
+        let eng_re: VeinEngine = engine_open("iso.wal", true)?
+        defer { let _ = try engine_close(move eng_re) }
+        let s_chk: SessionState = session_new()
+        let final_rows: Vec<QueryResult> = sql_exec_params(mut eng_re, mut s_chk, "SELECT name FROM events", [])?
+        assert final_rows[0u64].rows.len() == 2u64
+        assert final_rows[0u64].rows[0u64][0u64] == "committed_b"
+        assert final_rows[0u64].rows[1u64][0u64] == "committed_a"
     }
 }

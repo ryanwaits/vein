@@ -21,19 +21,28 @@ pub struct SqlError {
     pub hint: str
 }
 
+@derive(Copy, std.Eq)
+pub enum TxStatus {
+    Idle,
+    Active,
+    Aborted,
+}
+
 pub struct SessionState {
     pub branch_name: str
     pub branch_id: u32
-    pub in_tx: bool
-    pub tx_snapshot: Option<DynCatalog>
+    pub tx_status: TxStatus
+    pub active_tx_id: Option<u64>
+    pub tx_now_us: i64
 }
 
 pub fn session_new() -> SessionState {
     SessionState {
         branch_name: "main",
         branch_id: 0u32,
-        in_tx: false,
-        tx_snapshot: .None,
+        tx_status: .Idle,
+        active_tx_id: .None,
+        tx_now_us: 0i64,
     }
 }
 
@@ -69,7 +78,7 @@ fn tokenize_sql(raw: str) -> Vec<str> {
             if i < n { i += 1u64 }
             continue
         }
-        if b == '(' || b == ')' || b == ',' || b == ';' || b == '=' || b == '*' {
+        if b == '(' || b == ')' || b == ',' || b == ';' || b == '=' || b == '*' || b == '.' {
             out.push(raw[i..(i + 1u64)].clone())
             i += 1u64
             continue
@@ -90,7 +99,7 @@ fn tokenize_sql(raw: str) -> Vec<str> {
 
 fn tok_upper(tokens: Vec<str>, idx: u64) -> str {
     if idx >= tokens.len() { return "" }
-    let s: str = tokens[idx].clone()
+    let s: str = tokens[idx]
     let b = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let c: u8 = s.byte(i)
@@ -100,7 +109,7 @@ fn tok_upper(tokens: Vec<str>, idx: u64) -> str {
             b.push_byte(c)
         }
     }
-    (try b.to_str()).ok() ?? s
+    (try b.to_str()).ok() ?? s.clone()
 }
 
 fn parse_u64_tok(tok: str) -> u64 fails { SqlError } {
@@ -127,7 +136,7 @@ fn parse_i64_tok(tok: str) -> i64 fails { SqlError } {
     v
 }
 
-fn map_engine_err(e: EngineError) -> SqlError {
+pub fn map_engine_err(e: EngineError) -> SqlError {
     match e {
         .BranchExists { name } => SqlError {
             sqlstate: "42P04",
@@ -136,7 +145,7 @@ fn map_engine_err(e: EngineError) -> SqlError {
         },
         .BranchNotFound { name } => SqlError {
             sqlstate: "3D000",
-            message: "branch '$name' does not exist",
+            message: "database/branch '$name' does not exist",
             hint: "run SHOW BRANCHES to list active branches",
         },
         .CannotDropMain => SqlError {
@@ -149,6 +158,33 @@ fn map_engine_err(e: EngineError) -> SqlError {
             message: "branch page directory capacity exceeded",
             hint: "",
         },
+        .LockNotAvailable { branch_id } => SqlError {
+            sqlstate: "55P03",
+            message: "could not obtain write lock on branch #$branch_id (concurrent transaction in progress)",
+            hint: "retry after the other transaction commits or rolls back",
+        },
+        .ActiveTransaction => SqlError {
+            sqlstate: "25001",
+            message: "statement cannot run inside a transaction block",
+            hint: "",
+        },
+        .WalFailure { err } => match err {
+            .PayloadTooLarge => SqlError {
+                sqlstate: "54000",
+                message: "WAL record exceeds maximum 16 MiB payload limit",
+                hint: "",
+            },
+            .WriterPoisoned => SqlError {
+                sqlstate: "58030",
+                message: "WAL writer is poisoned after prior I/O failure; reopen required",
+                hint: "",
+            },
+            _ => SqlError {
+                sqlstate: "58030",
+                message: "WAL storage error",
+                hint: "",
+            },
+        },
         .PlanContractViolation { reason, remediation } => SqlError {
             sqlstate: "VE001",
             message: "PLAN CONTRACT VIOLATION: $reason",
@@ -157,53 +193,84 @@ fn map_engine_err(e: EngineError) -> SqlError {
     }
 }
 
+fn ensure_session_branch(eng: VeinEngine, mut sess: SessionState) fails { SqlError } {
+    let bid: u32 = engine_resolve_branch(eng, sess.branch_name) catch {
+        e => fail map_engine_err(e),
+    }
+    sess.branch_id = bid
+}
+
 fn exec_single_tokens_raw(
     mut eng: VeinEngine,
     mut sess: SessionState,
     tokens: Vec<str>,
-) -> QueryResult needs { std.sys.Fs } fails { std.sys.IoError, EngineError, SqlError } {
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, EngineError, SqlError } {
     if tokens.len() == 0u64 {
         return QueryResult { tag: "", columns: [], rows: [] }
     }
 
-    // Re-resolve session branch in case it was dropped
-    let bid: u32 = (try engine_resolve_branch(eng, sess.branch_name)).ok() ?? 0u32
-    sess.branch_id = bid
-
     let kw0: str = tok_upper(tokens, 0u64)
 
-    // Transaction & session commands (BEGIN/COMMIT/ROLLBACK use O(1) CoW catalog snapshot!)
+    // Aborted transaction rejects everything except ROLLBACK / COMMIT
+    if sess.tx_status == .Aborted {
+        if kw0 == "ROLLBACK" || kw0 == "ABORT" || kw0 == "COMMIT" || kw0 == "END" {
+            if sess.active_tx_id is .Some(tid) {
+                engine_tx_rollback(mut eng, tid)
+            }
+            sess.tx_status = .Idle
+            sess.active_tx_id = .None
+            return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
+        }
+        fail SqlError {
+            sqlstate: "25P02",
+            message: "current transaction is aborted, commands ignored until end of transaction block",
+            hint: "run ROLLBACK to end the failed transaction",
+        }
+    }
+
+    // Transaction commands
     if kw0 == "BEGIN" || (kw0 == "START" && tok_upper(tokens, 1u64) == "TRANSACTION") {
-        let bid_u: u64 = sess.branch_id.to_u64()
-        sess.in_tx = true
-        sess.tx_snapshot = .Some(dyn_catalog_clone(eng.branches[bid_u].dyn_cat))
+        if sess.tx_status == .Active {
+            // Nested BEGIN is a no-op in PostgreSQL
+            return QueryResult { tag: "BEGIN", columns: [], rows: [] }
+        }
+        ensure_session_branch(eng, mut sess)?
+        let now_us: i64 = engine_alloc_now_us(mut eng)
+        let tid: u64 = engine_tx_begin(mut eng, sess.branch_id, now_us)?
+        sess.tx_status = .Active
+        sess.active_tx_id = .Some(tid)
+        sess.tx_now_us = now_us
         return QueryResult { tag: "BEGIN", columns: [], rows: [] }
     }
     if kw0 == "COMMIT" || kw0 == "END" {
-        sess.in_tx = false
-        sess.tx_snapshot = .None
+        if sess.active_tx_id is .Some(tid) {
+            sess.tx_status = .Idle
+            sess.active_tx_id = .None
+            engine_tx_commit(mut eng, tid)?
+        } else {
+            sess.tx_status = .Idle
+        }
         return QueryResult { tag: "COMMIT", columns: [], rows: [] }
     }
     if kw0 == "ROLLBACK" || kw0 == "ABORT" {
-        let bid_u: u64 = sess.branch_id.to_u64()
-        let restored: Option<DynCatalog> = if sess.tx_snapshot is .Some(snap) {
-            .Some(dyn_catalog_clone(snap))
-        } else {
-            .None
+        if sess.active_tx_id is .Some(tid) {
+            engine_tx_rollback(mut eng, tid)
         }
-        if restored is .Some(cat) {
-            eng.branches[bid_u].dyn_cat = cat
-        }
-        sess.in_tx = false
-        sess.tx_snapshot = .None
+        sess.tx_status = .Idle
+        sess.active_tx_id = .None
         return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
     }
     if kw0 == "SET" || kw0 == "DEALLOCATE" || kw0 == "DISCARD" {
         return QueryResult { tag: kw0, columns: [], rows: [] }
     }
 
+    ensure_session_branch(eng, mut sess)?
+
     // CREATE BRANCH <name> [FROM <parent>]
     if kw0 == "CREATE" && tok_upper(tokens, 1u64) == "BRANCH" {
+        if sess.tx_status == .Active {
+            fail .ActiveTransaction
+        }
         if tokens.len() < 3u64 {
             fail SqlError { sqlstate: "42601", message: "expected branch name after CREATE BRANCH", hint: "CREATE BRANCH agent_1 [FROM main]" }
         }
@@ -213,7 +280,7 @@ fn exec_single_tokens_raw(
         } else {
             sess.branch_name.clone()
         }
-        let new_id: u32 = engine_create_branch(mut eng, name.clone(), parent)?
+        let new_id: u32 = engine_create_branch(mut eng, name, parent)?
         return QueryResult {
             tag: "CREATE BRANCH",
             columns: [
@@ -226,11 +293,14 @@ fn exec_single_tokens_raw(
 
     // USE BRANCH <name>
     if kw0 == "USE" && tok_upper(tokens, 1u64) == "BRANCH" {
+        if sess.tx_status == .Active {
+            fail .ActiveTransaction
+        }
         if tokens.len() < 3u64 {
             fail SqlError { sqlstate: "42601", message: "expected branch name after USE BRANCH", hint: "" }
         }
         let name: str = tokens[2u64].clone()
-        let target: u32 = engine_resolve_branch(eng, name.clone())?
+        let target: u32 = engine_resolve_branch(eng, name)?
         sess.branch_name = name.clone()
         sess.branch_id = target
         return QueryResult {
@@ -242,15 +312,14 @@ fn exec_single_tokens_raw(
 
     // DROP BRANCH <name>
     if kw0 == "DROP" && tok_upper(tokens, 1u64) == "BRANCH" {
+        if sess.tx_status == .Active {
+            fail .ActiveTransaction
+        }
         if tokens.len() < 3u64 {
             fail SqlError { sqlstate: "42601", message: "expected branch name after DROP BRANCH", hint: "" }
         }
         let name: str = tokens[2u64].clone()
-        engine_drop_branch(mut eng, name.clone())?
-        if sess.branch_name == name {
-            sess.branch_name = "main"
-            sess.branch_id = 0u32
-        }
+        engine_drop_branch(mut eng, name)?
         return QueryResult { tag: "DROP BRANCH", columns: [], rows: [] }
     }
 
@@ -297,7 +366,6 @@ fn exec_single_tokens_raw(
                 rows: [[j]],
             }
         }
-        // Standard PG GUC fallback for drivers
         return QueryResult {
             tag: "SHOW",
             columns: [QueryColumn { name: kw1, type_oid: 25i32 }],
@@ -305,7 +373,7 @@ fn exec_single_tokens_raw(
         }
     }
 
-    // INSERT INTO events [(...)] VALUES (t, s, a, d), ...
+    // INSERT INTO [vein.]events [(...)] VALUES (t, s, a, d), ...
     if kw0 == "INSERT" {
         let pos: u64 = 0u64
         while pos < tokens.len() && tok_upper(tokens, pos) != "VALUES" {
@@ -329,7 +397,6 @@ fn exec_single_tokens_raw(
                 fail SqlError { sqlstate: "42601", message: "expected 4 values (tenant_id, seq, account_id, delta)", hint: "" }
             }
             let tenant_id: u64 = parse_u64_tok(tokens[pos])?
-            // skip ','
             let seq: u64 = parse_u64_tok(tokens[pos + 2u64])?
             let account_id: u64 = parse_u64_tok(tokens[pos + 4u64])?
             let delta: i64 = parse_i64_tok(tokens[pos + 6u64])?
@@ -376,7 +443,7 @@ fn exec_single_tokens_raw(
     fail SqlError {
         sqlstate: "42601",
         message: "unsupported SQL command: $kw0",
-        hint: "supported: INSERT INTO events, SELECT FROM events|balance_rollup, CREATE|USE|DROP BRANCH, SHOW BRANCHES|STATS, EXPLAIN",
+        hint: "supported: DDL/DML on dynamic tables, vein.events, vein.balance_rollup, CREATE|USE|DROP BRANCH, SHOW BRANCHES|STATS, EXPLAIN",
     }
 }
 
@@ -384,12 +451,15 @@ fn exec_single_tokens(
     mut eng: VeinEngine,
     mut sess: SessionState,
     tokens: Vec<str>,
-) -> QueryResult needs { std.sys.Fs } fails { std.sys.IoError, SqlError } {
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SqlError } {
     exec_single_tokens_raw(mut eng, mut sess, tokens) catch {
         EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
         EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
         EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
+        EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+        EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
+        EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
         _ => ?,
     }
@@ -415,16 +485,21 @@ fn parse_select_clauses(tokens: Vec<str>) -> ParsedSelect fails { SqlError } {
     while i < tokens.len() {
         let kw: str = tok_upper(tokens, i)
         if kw == "FROM" && i + 1u64 < tokens.len() {
-            table = tok_upper(tokens, i + 1u64)
-            i += 2u64
+            if i + 3u64 < tokens.len() && tokens[i + 2u64] == "." {
+                table = tok_upper(tokens, i + 3u64)
+                i += 4u64
+            } else {
+                table = tok_upper(tokens, i + 1u64)
+                i += 2u64
+            }
             continue
         }
-        if (kw == "TENANT_ID") && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
+        if kw == "TENANT_ID" && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
             tenant_id = .Some(parse_u64_tok(tokens[i + 2u64])?)
             i += 3u64
             continue
         }
-        if (kw == "ACCOUNT_ID") && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
+        if kw == "ACCOUNT_ID" && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
             account_id = .Some(parse_u64_tok(tokens[i + 2u64])?)
             i += 3u64
             continue
@@ -486,7 +561,7 @@ fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> Que
         return QueryResult {
             tag: "SELECT 1",
             columns: [QueryColumn { name: "version", type_oid: 25i32 }],
-            rows: [["vein 0.1.0 (Blood v0.0.28, PG wire v3, CoW branching + DBSP IVM)"]],
+            rows: [["vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)"]],
         }
     }
     if kw1 == "CURRENT_DATABASE" || kw1 == "CURRENT_BRANCH" {
@@ -506,7 +581,6 @@ fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> Que
 
     let p: ParsedSelect = parse_select_clauses(tokens)?
 
-    // Live DBSP Materialized View: balance_rollup
     if p.table == "BALANCE_ROLLUP" {
         if p.tenant_id is .Some(tid) && p.account_id is .Some(aid) {
             let st_opt: Option<RollupState> = engine_query_rollup(
@@ -550,7 +624,6 @@ fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> Que
         }
     }
 
-    // Base CoW Table: events
     if p.table == "EVENTS" {
         let evs: Vec<EventRow> = if p.tenant_id is .Some(tid) && p.account_id is .Some(aid) {
             engine_query_events_indexed(
@@ -585,7 +658,6 @@ fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> Que
         }
     }
 
-    // Fallback for pg_catalog / psql probe queries so psql connects smoothly
     QueryResult {
         tag: "SELECT 0",
         columns: [],
@@ -594,34 +666,47 @@ fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> Que
 }
 
 /// Executes a SQL string with optional Extended Query `$1..$N` parameters.
-/// Routes dynamic DDL/DML (`CREATE/DROP/ALTER TABLE`, `UPDATE`, `DELETE`,
-/// `CREATE/DROP DATABASE`, and dynamic table `INSERT`/`SELECT`) through `dyn_exec_sql`,
-/// while keeping built-in high-speed CoW `events` / `balance_rollup` / `CREATE BRANCH` intact.
+/// Marks explicit transactions `.Aborted` on error (except when already aborted).
 pub fn sql_exec_params(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
     params: Vec<DynCell>,
-) -> Vec<QueryResult> needs { std.sys.Fs } fails { std.sys.IoError, SqlError } {
-    // Re-resolve session branch in case it was dropped
-    let bid: u32 = (try engine_resolve_branch(eng, sess.branch_name)).ok() ?? 0u32
-    sess.branch_id = bid
-
-    let dyn_try: Option<QueryResult> = try {
-        dyn_exec_sql(mut eng, mut sess, query.clone(), params)?
-    } catch {
-        EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
-        EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
-        EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
-        EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
-        EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
-        SqlError { sqlstate, message, hint } => fail SqlError { sqlstate, message, hint },
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    if sess.tx_status != .Aborted {
+        let dyn_try: Option<QueryResult> = try {
+            ensure_session_branch(eng, mut sess)?
+            dyn_exec_sql(mut eng, mut sess, query, params)?
+        } catch {
+            EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
+            EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
+            EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
+            EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
+            EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+            EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
+            EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
+            EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
+            SqlError { sqlstate, message, hint } => {
+                if sess.tx_status == .Active {
+                    sess.tx_status = .Aborted
+                }
+                fail SqlError { sqlstate, message, hint }
+            }
+            _ => ?,
+        }
+        if dyn_try is .Some(res) {
+            return [res]
+        }
+    }
+    sql_exec(mut eng, mut sess, query) catch {
+        SqlError { sqlstate, message, hint } => {
+            if sess.tx_status == .Active {
+                sess.tx_status = .Aborted
+            }
+            fail SqlError { sqlstate, message, hint }
+        }
         _ => ?,
     }
-    if dyn_try is .Some(res) {
-        return [res]
-    }
-    sql_exec(mut eng, mut sess, query)?
 }
 
 /// Executes a SQL string (supporting `;`-separated statements) and returns
@@ -630,7 +715,7 @@ pub fn sql_exec(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
-) -> Vec<QueryResult> needs { std.sys.Fs } fails { std.sys.IoError, SqlError } {
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SqlError } {
     let all_tokens: Vec<str> = tokenize_sql(query)
     let results: Vec<QueryResult> = []
     let cur: Vec<str> = []
