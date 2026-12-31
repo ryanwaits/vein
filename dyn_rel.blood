@@ -437,6 +437,22 @@ pub struct JoinedRow {
     pub slots: Vec<u32> // DYN_NO_NODE for NULL-padded LEFT JOIN non-match
 }
 
+pub struct EvalSessionInfo {
+    pub pid: u32
+    pub branch_name: str
+    pub current_schema: str
+    pub deadline_ns: u64
+}
+
+pub fn eval_session_info_default() -> EvalSessionInfo {
+    EvalSessionInfo {
+        pid: 1u32,
+        branch_name: "main",
+        current_schema: "public",
+        deadline_ns: 0u64,
+    }
+}
+
 pub struct EvalRowCtx {
     pub bindings: Vec<JoinBinding>
     pub slots: Vec<u32>
@@ -445,6 +461,45 @@ pub struct EvalRowCtx {
     pub outer_slots: Vec<u32>
     pub has_excluded: bool
     pub excluded_vals: Vec<DynVal>
+    pub pid: u32 = 1u32
+    pub branch_name: str = "main"
+    pub current_schema: str = "public"
+    pub deadline_ns: u64 = 0u64
+}
+
+fn eval_ctx_with_session(
+    move bindings: Vec<JoinBinding>,
+    move slots: Vec<u32>,
+    has_outer: bool,
+    move outer_bindings: Vec<JoinBinding>,
+    move outer_slots: Vec<u32>,
+    si: EvalSessionInfo,
+) -> EvalRowCtx {
+    EvalRowCtx {
+        bindings,
+        slots,
+        has_outer,
+        outer_bindings,
+        outer_slots,
+        has_excluded: false,
+        excluded_vals: [],
+        pid: si.pid,
+        branch_name: si.branch_name.clone(),
+        current_schema: si.current_schema.clone(),
+        deadline_ns: si.deadline_ns,
+    }
+}
+
+fn eval_check_deadline(deadline_ns: u64, counter: u64) needs { std.sys.Clock } fails { SqlError } {
+    if deadline_ns > 0u64 && (counter & 255u64) == 0u64 {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail SqlError {
+                sqlstate: "57014",
+                message: "canceling statement due to statement timeout",
+                hint: "",
+            }
+        }
+    }
 }
 
 pub fn eval_ctx_single(move binding: JoinBinding, slot: u32) -> EvalRowCtx {
@@ -541,7 +596,7 @@ pub fn eval_expr_ctx(
     now_us: i64,
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
-) -> DynVal needs { std.sys.Random } fails { SqlError } {
+) -> DynVal needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
         .Null => .Null,
@@ -630,6 +685,47 @@ pub fn eval_expr_ctx(
                     let neg: bool = op == .NotLike || op == .NotILike
                     .Bool(if neg { !m } else { m })
                 }
+                .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let ci: bool = op == .RegexIMatch || op == .RegexNotIMatch
+                    let m: bool = sql_regex_match(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text, ci)?
+                    let neg: bool = op == .RegexNotMatch || op == .RegexNotIMatch
+                    .Bool(if neg { !m } else { m })
+                }
+                .JsonContains => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    match lv {
+                        .Array(l_elems) => {
+                            let r_elems: Vec<DynVal> = match rv {
+                                .Array(re) => re,
+                                _ => {
+                                    let ps: Vec<str> = parse_pg_array_text(dyn_val_to_cell(rv).text)
+                                    let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
+                                    for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
+                                    tmp
+                                }
+                            }
+                            let all_in: bool = for ri in 0..r_elems.len() {
+                                let found: bool = for li in 0..l_elems.len() {
+                                    if eval_cmp_op(.Eq, l_elems[li], r_elems[ri]) == .True { break true }
+                                } else { false }
+                                if !found { break false }
+                            } else { true }
+                            .Bool(all_in)
+                        }
+                        _ => {
+                            let ls: str = dyn_val_to_cell(lv).text
+                            let rs: str = dyn_val_to_cell(rv).text
+                            if ls.starts_with("{") && rs.starts_with("{") {
+                                let inner_r: str = rs[1u64..(rs.len() - 1u64)].trim()
+                                if inner_r.len() == 0u64 { return .Bool(true) }
+                                .Bool(ls.contains(inner_r))
+                            } else {
+                                .Bool(ls == rs)
+                            }
+                        }
+                    }
+                }
                 .Concat => {
                     if (lv is .Null) || (rv is .Null) { return .Null }
                     let ls: str = dyn_val_to_cell(lv).text
@@ -687,6 +783,7 @@ pub fn eval_expr_ctx(
                     tmp
                 }
                 .None => {
+                    let si = EvalSessionInfo { pid: ctx.pid, branch_name: ctx.branch_name.clone(), current_schema: ctx.current_schema.clone(), deadline_ns: ctx.deadline_ns }
                     let res: QueryResult = exec_subquery_plan(
                         ds,
                         vis_ref,
@@ -698,6 +795,7 @@ pub fn eval_expr_ctx(
                         now_us,
                         mut uuid_nonce,
                         params,
+                        si,
                     )?
                     let tmp: Vec<DynVal> = Vec.with_capacity(res.rows.len())
                     for r in 0..res.rows.len() {
@@ -718,6 +816,7 @@ pub fn eval_expr_ctx(
             .Bool(negated)
         }
         .ScalarSubquery { subq_id } => {
+            let si = EvalSessionInfo { pid: ctx.pid, branch_name: ctx.branch_name.clone(), current_schema: ctx.current_schema.clone(), deadline_ns: ctx.deadline_ns }
             let res: QueryResult = exec_subquery_plan(
                 ds,
                 vis_ref,
@@ -729,6 +828,7 @@ pub fn eval_expr_ctx(
                 now_us,
                 mut uuid_nonce,
                 params,
+                si,
             )?
             if res.rows.len() == 0u64 { return .Null }
             if res.rows.len() > 1u64 {
@@ -738,6 +838,7 @@ pub fn eval_expr_ctx(
             dyn_val_clone(res.rows[0u64][0u64])
         }
         .ExistsSubquery { subq_id, negated } => {
+            let si = EvalSessionInfo { pid: ctx.pid, branch_name: ctx.branch_name.clone(), current_schema: ctx.current_schema.clone(), deadline_ns: ctx.deadline_ns }
             let res: QueryResult = exec_subquery_plan(
                 ds,
                 vis_ref,
@@ -749,6 +850,7 @@ pub fn eval_expr_ctx(
                 now_us,
                 mut uuid_nonce,
                 params,
+                si,
             )?
             let exists: bool = res.rows.len() > 0u64
             .Bool(if negated { !exists } else { exists })
@@ -792,6 +894,33 @@ pub fn eval_expr_ctx(
             if name == "gen_random_uuid" {
                 let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
                 return .Uuid(hi, lo)
+            }
+            if name == "pg_backend_pid" { return .Int(ctx.pid.to_i64()) }
+            if name == "current_database" || name == "current_branch" { return .Text(ctx.branch_name.clone()) }
+            if name == "current_schema" { return .Text(ctx.current_schema.clone()) }
+            if name == "version" { return .Text("PostgreSQL 18.0 (vein 0.4.0, Blood v0.0.28)") }
+            if name == "has_schema_privilege" { return .Bool(true) }
+            if name == "col_description" || name == "pg_get_serial_sequence" { return .Null }
+            if name == "quote_ident" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx(arena, args[0u64], ds, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return .Text(pg_quote_ident(dyn_val_to_cell(a).text))
+            }
+            if name == "to_regclass" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx(arena, args[0u64], ds, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let raw: str = dyn_val_to_cell(a).text.trim()
+                let sch_q: str = ctx.current_schema.clone()
+                let tbl_q: str = raw.clone()
+                let dot_opt: Option<u64> = try raw.find(".")
+                if dot_opt is .Some(di) {
+                    sch_q = raw[0u64..di].trim()
+                    tbl_q = raw[(di + 1u64)..raw.len()].trim()
+                }
+                if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q).is_some() || is_pg_catalog_table_name(tbl_q) {
+                    return .Text(raw)
+                }
+                return .Null
             }
             if name == "coalesce" {
                 for i in 0..args.len() {
@@ -883,7 +1012,7 @@ pub fn pre_materialize_in_subqueries(
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
     mut cache: Map<u32, Vec<DynVal>>,
-) needs { std.sys.Random } fails { SqlError } {
+) needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     match arena.nodes[eid.idx.to_u64()] {
         .InSubquery { expr, subq_id, .. } => {
             pre_materialize_in_subqueries(arena, expr, ds, vis_ref, now_us, mut uuid_nonce, params, mut cache)?
@@ -899,6 +1028,7 @@ pub fn pre_materialize_in_subqueries(
                     now_us,
                     mut uuid_nonce,
                     params,
+                    eval_session_info_default(),
                 )
                 if res_opt is .Some(res) {
                     let vals: Vec<DynVal> = Vec.with_capacity(res.rows.len())
@@ -1011,7 +1141,7 @@ pub fn try_index_scan_rids(
     now_us: i64,
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
-) -> Option<Vec<u64>> needs { std.sys.Random } fails { SqlError } {
+) -> Option<Vec<u64>> needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     if b.ts.index_bundle_id == IDX_NO_NODE { return .None }
     let sid: u64 = b.schema_id.to_u64()
     let bidx: u64 = b.ts.index_bundle_id.to_u64()
@@ -1155,7 +1285,7 @@ fn eval_agg_expr_on_group(
     now_us: i64,
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
-) -> DynVal needs { std.sys.Random } fails { SqlError } {
+) -> DynVal needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     match arena.nodes[eid.idx.to_u64()] {
         .FuncCall { name, args, star, distinct } => {
             if name == "count" {
@@ -1350,10 +1480,17 @@ fn infer_multi_expr_oid(arena: ExprArena, eid: ExprId, ds: DynStore, bindings: [
             if (name == "min" || name == "max") && args.len() == 1u64 {
                 return infer_multi_expr_oid(arena, args[0u64], ds, bindings)
             }
+            if (name == "least" || name == "greatest" || name == "coalesce") && args.len() > 0u64 {
+                return infer_multi_expr_oid(arena, args[0u64], ds, bindings)
+            }
+            if name == "pg_backend_pid" { return 23u32 }
+            if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" || name == "pg_advisory_unlock" {
+                return 16u32
+            }
             if name == "now" || name == "current_timestamp" { return 1184u32 }
             if name == "gen_random_uuid" { return 2950u32 }
             if name == "length" || name == "char_length" { return 20u32 }
-            0u32
+            25u32
         }
         .Cast { target, .. } => target.oid,
         .Bool(_) => 16u32,
@@ -1562,20 +1699,20 @@ pub fn exec_subquery_plan(
     now_us: i64,
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
-) -> QueryResult needs { std.sys.Random } fails { SqlError } {
+    sess_info: EvalSessionInfo,
+) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     // 1. Expression-only SELECT (no FROM)
     let .Some(from_tbl) = plan.from_table else {
         let cols: Vec<QueryColumn> = []
         let row: Vec<DynVal> = []
-        let ctx = EvalRowCtx {
-            bindings: [],
-            slots: [],
+        let ctx: EvalRowCtx = eval_ctx_with_session(
+            [],
+            [],
             has_outer,
-            outer_bindings: clone_bindings(outer_bindings),
-            outer_slots: outer_slots.to_vec(),
-            has_excluded: false,
-            excluded_vals: [],
-        }
+            clone_bindings(outer_bindings),
+            outer_slots.to_vec(),
+            sess_info,
+        )
         let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
         for i in 0..plan.items.len() {
             let it: SelectItem = plan.items[i]
@@ -1706,20 +1843,20 @@ pub fn exec_subquery_plan(
         ts: bindings[0u64].ts,
     }]
     for i in 0..cand_rids_0.len() {
+        eval_check_deadline(sess_info.deadline_ns, i)?
         let rid: u64 = cand_rids_0[i]
         let rslot: u32 = dyn_tree_get_slot(ds.pages, bindings[0u64].ts.data_root, bindings[0u64].ts.data_height, rid)
         if rslot == DYN_NO_NODE { continue }
         let ok: bool = true
         if pushed_t0.len() > 0u64 {
-            let ctx = EvalRowCtx {
-                bindings: clone_bindings(b0_only.view_of()),
-                slots: [rslot],
+            let ctx: EvalRowCtx = eval_ctx_with_session(
+                clone_bindings(b0_only.view_of()),
+                [rslot],
                 has_outer,
-                outer_bindings: clone_bindings(outer_bindings),
-                outer_slots: outer_slots.to_vec(),
-                has_excluded: false,
-                excluded_vals: [],
-            }
+                clone_bindings(outer_bindings),
+                outer_slots.to_vec(),
+                sess_info,
+            )
             for pc in 0..pushed_t0.len() {
                 let v: DynVal = eval_expr_ctx(arena, pushed_t0[pc], ds, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
                 if !tri_is_true(dyn_val_to_tribool(v)) { ok = false; break }
@@ -1760,19 +1897,19 @@ pub fn exec_subquery_plan(
             ts: r_bind.ts,
         }]
         for ri in 0..r_cands.len() {
+            eval_check_deadline(sess_info.deadline_ns, ri)?
             let rslot: u32 = dyn_tree_get_slot(ds.pages, r_bind.ts.data_root, r_bind.ts.data_height, r_cands[ri])
             if rslot == DYN_NO_NODE { continue }
             let ok: bool = true
             if pushed_join[j].len() > 0u64 {
-                let ctx = EvalRowCtx {
-                    bindings: clone_bindings(r_only.view_of()),
-                    slots: [rslot],
+                let ctx: EvalRowCtx = eval_ctx_with_session(
+                    clone_bindings(r_only.view_of()),
+                    [rslot],
                     has_outer,
-                    outer_bindings: clone_bindings(outer_bindings),
-                    outer_slots: outer_slots.to_vec(),
-                    has_excluded: false,
-                    excluded_vals: [],
-                }
+                    clone_bindings(outer_bindings),
+                    outer_slots.to_vec(),
+                    sess_info,
+                )
                 for pc in 0..pushed_join[j].len() {
                     let v: DynVal = eval_expr_ctx(arena, pushed_join[j][pc], ds, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
                     if !tri_is_true(dyn_val_to_tribool(v)) { ok = false; break }
@@ -1940,15 +2077,15 @@ pub fn exec_subquery_plan(
     if post_conj.len() > 0u64 {
         let filtered: Vec<JoinedRow> = Vec.with_capacity(joined.len())
         for i in 0..joined.len() {
-            let ctx = EvalRowCtx {
-                bindings: clone_bindings(bindings.view_of()),
-                slots: joined[i].slots.slice(0u64, joined[i].slots.len()),
+            eval_check_deadline(sess_info.deadline_ns, i)?
+            let ctx: EvalRowCtx = eval_ctx_with_session(
+                clone_bindings(bindings.view_of()),
+                joined[i].slots.slice(0u64, joined[i].slots.len()),
                 has_outer,
-                outer_bindings: clone_bindings(outer_bindings),
-                outer_slots: outer_slots.to_vec(),
-                has_excluded: false,
-                excluded_vals: [],
-            }
+                clone_bindings(outer_bindings),
+                outer_slots.to_vec(),
+                sess_info,
+            )
             let ok: bool = true
             for pc in 0..post_conj.len() {
                 let v: DynVal = eval_expr_ctx(arena, post_conj[pc], ds, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
@@ -2135,15 +2272,14 @@ pub fn exec_subquery_plan(
     let out_rows: Vec<Vec<DynVal>> = Vec.with_capacity(take_n)
     for k in 0..take_n {
         let r_idx: u64 = row_order[start + k]
-        let ctx = EvalRowCtx {
-            bindings: clone_bindings(bindings.view_of()),
-            slots: joined[r_idx].slots.slice(0u64, joined[r_idx].slots.len()),
+        let ctx: EvalRowCtx = eval_ctx_with_session(
+            clone_bindings(bindings.view_of()),
+            joined[r_idx].slots.slice(0u64, joined[r_idx].slots.len()),
             has_outer,
-            outer_bindings: clone_bindings(outer_bindings),
-            outer_slots: outer_slots.to_vec(),
-            has_excluded: false,
-            excluded_vals: [],
-        }
+            clone_bindings(outer_bindings),
+            outer_slots.to_vec(),
+            sess_info,
+        )
         let vals: Vec<DynVal> = Vec.with_capacity(out_cols.len())
         for ii in 0..plan.items.len() {
             let it: SelectItem = plan.items[ii]

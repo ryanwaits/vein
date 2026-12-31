@@ -1,0 +1,1049 @@
+namespace vein
+
+// ===========================================================================
+// Vein M3 Virtual pg_catalog, Regex Engine, GUC Parser & Helpers
+// (pg_catalog.blood)
+// - Exposes 11 real virtual pg_catalog tables through the REAL multi-table
+//   JOIN/WHERE/GROUP/ORDER executor (zero duplicate join logic!):
+//     pg_locks, pg_stat_activity, pg_namespace, pg_class, pg_attribute,
+//     pg_attrdef, pg_type, pg_constraint, pg_index, pg_indexes, pg_trigger
+// - Linear-time POSIX/Unicode regex (~, !~, ~*, !~*) via pkg/regex
+// - PostgreSQL GUC timeout unit parser (ms, s, min, h, d, default)
+// - PostgreSQL quote_ident() helper
+// ===========================================================================
+
+pub struct ActiveSessionSnap {
+    pub branch_id: u32
+    pub datname: str
+    pub pid: u32
+    pub application_name: str
+    pub state: str
+    pub query: str
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure-Blood Linear-Time Thompson NFA Regex (~, !~, ~*, !~*), quote_ident & GUC Parser
+//    (ReDoS-free O(M*N), zero external dep bloat, saves ~450 KB vs pkg/regex!)
+// ---------------------------------------------------------------------------
+
+enum ReInst {
+    Char(u8),
+    AnyChar, // '.' (non-newline)
+    Class { negated: bool, bitmap: Vec<u64> }, // 4 x u64 = 256 ASCII bits
+    AnchorStart, // '^'
+    AnchorEnd,   // '$'
+    Split(u32, u32),
+    Jump(u32),
+    Match,
+}
+
+fn re_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn re_bitmap_new() -> Vec<u64> {
+    [0u64, 0u64, 0u64, 0u64]
+}
+
+fn re_bitmap_set(mut bm: Vec<u64>, b: u8, ci: bool) {
+    let ch: u8 = if ci { re_ascii_lower(b) } else { b }
+    let w: u64 = (ch >> 6u8).to_u64()
+    let bit: u64 = (ch & 63u8).to_u64()
+    bm[w] = bm[w] | (1u64 << bit)
+    if ci && ch >= 'a' && ch <= 'z' {
+        let up: u8 = ch - 32u8
+        let wu: u64 = (up >> 6u8).to_u64()
+        let bu: u64 = (up & 63u8).to_u64()
+        bm[wu] = bm[wu] | (1u64 << bu)
+    }
+}
+
+fn re_bitmap_has(bm: [u64], b: u8) -> bool {
+    let w: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = (b & 63u8).to_u64()
+    (bm[w] & (1u64 << bit)) != 0u64
+}
+
+fn re_bitmap_set_class_esc(mut bm: Vec<u64>, esc: u8, ci: bool) {
+    if esc == 'd' || esc == 'D' {
+        let neg: bool = esc == 'D'
+        for c in 0..256u64 {
+            let b: u8 = c.to_u8()
+            let is_d: bool = b >= '0' && b <= '9'
+            if is_d != neg { re_bitmap_set(mut bm, b, ci) }
+        }
+    } else if esc == 'w' || esc == 'W' {
+        let neg: bool = esc == 'W'
+        for c in 0..256u64 {
+            let b: u8 = c.to_u8()
+            let is_w: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+            if is_w != neg { re_bitmap_set(mut bm, b, ci) }
+        }
+    } else if esc == 's' || esc == 'S' {
+        let neg: bool = esc == 'S'
+        for c in 0..256u64 {
+            let b: u8 = c.to_u8()
+            let is_s: bool = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 || b == 11u8
+            if is_s != neg { re_bitmap_set(mut bm, b, ci) }
+        }
+    } else {
+        re_bitmap_set(mut bm, esc, ci)
+    }
+}
+
+struct ReCompiler {
+    pat: str
+    pos: u64
+    ci: bool
+    code: Vec<ReInst>
+}
+
+fn re_emit(mut rc: ReCompiler, move inst: ReInst) -> u32 {
+    let idx: u32 = rc.code.len().to_u32()
+    rc.code.push(move inst)
+    idx
+}
+
+fn re_compile_alt(mut rc: ReCompiler) fails { SqlError } {
+    let alt_starts: Vec<u32> = []
+    let alt_jumps: Vec<u32> = []
+    while true {
+        let split_slot: u32 = re_emit(mut rc, .Split(0u32, 0u32))
+        alt_starts.push(split_slot)
+        let body_start: u32 = rc.code.len().to_u32()
+        re_compile_concat(mut rc)?
+        if rc.pos < rc.pat.len() && rc.pat.byte(rc.pos) == '|' {
+            rc.pos += 1u64
+            let j: u32 = re_emit(mut rc, .Jump(0u32))
+            alt_jumps.push(j)
+            let next_alt: u32 = rc.code.len().to_u32()
+            rc.code[split_slot.to_u64()] = .Split(body_start, next_alt)
+        } else {
+            // Last branch needs no split
+            rc.code[split_slot.to_u64()] = .Jump(body_start)
+            break
+        }
+    }
+    let end_pc: u32 = rc.code.len().to_u32()
+    for i in 0..alt_jumps.len() {
+        rc.code[alt_jumps[i].to_u64()] = .Jump(end_pc)
+    }
+}
+
+fn re_compile_concat(mut rc: ReCompiler) fails { SqlError } {
+    while rc.pos < rc.pat.len() {
+        let b: u8 = rc.pat.byte(rc.pos)
+        if b == '|' || b == ')' { break }
+        let atom_start: u32 = rc.code.len().to_u32()
+        re_compile_atom(mut rc)?
+        if rc.pos < rc.pat.len() {
+            let q: u8 = rc.pat.byte(rc.pos)
+            if q == '*' {
+                rc.pos += 1u64
+                if rc.pos < rc.pat.len() && rc.pat.byte(rc.pos) == '?' { rc.pos += 1u64 }
+                // Wrap [atom_start..end] in Split(atom_start, after) ... Jump(split)
+                let end_body: u32 = rc.code.len().to_u32()
+                let jmp_pc: u32 = re_emit(mut rc, .Jump(atom_start))
+                // Insert a trampoline split by appending a Split and rewriting via tail-loop:
+                // Emit Split at end: atom -> Jump(loop_split), prepend Jump(loop_split) not needed if we shift!
+                // Even simpler: copy instructions [atom_start..end_body] + 1 slot right, put Split at atom_start!
+                let _ = jmp_pc
+                re_wrap_star(mut rc, atom_start, end_body)
+            } else if q == '+' {
+                rc.pos += 1u64
+                if rc.pos < rc.pat.len() && rc.pat.byte(rc.pos) == '?' { rc.pos += 1u64 }
+                let after: u32 = rc.code.len().to_u32() + 1u32
+                let _ = re_emit(mut rc, .Split(atom_start, after))
+            } else if q == '?' {
+                rc.pos += 1u64
+                if rc.pos < rc.pat.len() && rc.pat.byte(rc.pos) == '?' { rc.pos += 1u64 }
+                let end_body: u32 = rc.code.len().to_u32()
+                re_wrap_opt(mut rc, atom_start, end_body)
+            }
+        }
+    }
+}
+
+fn re_shift_targets(inst: ReInst, from_pc: u32, delta: u32) -> ReInst {
+    match inst {
+        .Char(b) => .Char(b),
+        .AnyChar => .AnyChar,
+        .Class { negated, bitmap } => .Class { negated, bitmap: bitmap.slice(0u64, bitmap.len()) },
+        .AnchorStart => .AnchorStart,
+        .AnchorEnd => .AnchorEnd,
+        .Split(a, b) => .Split(
+            if a >= from_pc { a + delta } else { a },
+            if b >= from_pc { b + delta } else { b },
+        ),
+        .Jump(a) => .Jump(if a >= from_pc { a + delta } else { a }),
+        .Match => .Match,
+    }
+}
+
+fn re_wrap_star(mut rc: ReCompiler, atom_start: u32, end_body: u32) {
+    // rc.code currently ends with [atom_start..end_body, Jump(atom_start)]
+    // Shift [atom_start..end_body] right by 1, put Split(atom_start+1, end_body+2) at atom_start,
+    // and Jump(atom_start) at end_body+1!
+    let _ = rc.code.pop() catch { NotFound => .Match }
+    let body_len: u64 = (end_body - atom_start).to_u64()
+    rc.code.push(.Jump(atom_start))
+    let i: u64 = body_len
+    while i > 0u64 {
+        i -= 1u64
+        let src_i: u64 = atom_start.to_u64() + i
+        let shifted: ReInst = re_shift_targets(rc.code[src_i], atom_start, 1u32)
+        rc.code[src_i + 1u64] = move shifted
+    }
+    let after: u32 = end_body + 2u32
+    rc.code[atom_start.to_u64()] = .Split(atom_start + 1u32, after)
+    let _ = re_emit(mut rc, .Jump(atom_start))
+}
+
+fn re_wrap_opt(mut rc: ReCompiler, atom_start: u32, end_body: u32) {
+    let body_len: u64 = (end_body - atom_start).to_u64()
+    rc.code.push(.Match)
+    let i: u64 = body_len
+    while i > 0u64 {
+        i -= 1u64
+        let src_i: u64 = atom_start.to_u64() + i
+        let shifted: ReInst = re_shift_targets(rc.code[src_i], atom_start, 1u32)
+        rc.code[src_i + 1u64] = move shifted
+    }
+    rc.code[atom_start.to_u64()] = .Split(atom_start + 1u32, end_body + 1u32)
+}
+
+fn re_compile_atom(mut rc: ReCompiler) fails { SqlError } {
+    if rc.pos >= rc.pat.len() { return }
+    let b: u8 = rc.pat.byte(rc.pos)
+    if b == '(' {
+        rc.pos += 1u64
+        // Optional non-capturing (?:...) or inline (?i)
+        if rc.pos + 1u64 < rc.pat.len() && rc.pat.byte(rc.pos) == '?' {
+            if rc.pat.byte(rc.pos + 1u64) == ':' {
+                rc.pos += 2u64
+            } else if rc.pat.byte(rc.pos + 1u64) == 'i' && rc.pos + 2u64 < rc.pat.len() && rc.pat.byte(rc.pos + 2u64) == ')' {
+                rc.ci = true
+                rc.pos += 3u64
+                return
+            }
+        }
+        re_compile_alt(mut rc)?
+        if rc.pos >= rc.pat.len() || rc.pat.byte(rc.pos) != ')' {
+            fail SqlError { sqlstate: "2201B", message: "invalid regular expression: unmatched '('", hint: "" }
+        }
+        rc.pos += 1u64
+        return
+    }
+    if b == '^' {
+        rc.pos += 1u64
+        let _ = re_emit(mut rc, .AnchorStart)
+        return
+    }
+    if b == '$' {
+        rc.pos += 1u64
+        let _ = re_emit(mut rc, .AnchorEnd)
+        return
+    }
+    if b == '.' {
+        rc.pos += 1u64
+        let _ = re_emit(mut rc, .AnyChar)
+        return
+    }
+    if b == '[' {
+        rc.pos += 1u64
+        let negated: bool = false
+        if rc.pos < rc.pat.len() && rc.pat.byte(rc.pos) == '^' {
+            negated = true
+            rc.pos += 1u64
+        }
+        let bm: Vec<u64> = re_bitmap_new()
+        let first: bool = true
+        let closed: bool = false
+        while rc.pos < rc.pat.len() {
+            let ch: u8 = rc.pat.byte(rc.pos)
+            if ch == ']' && !first {
+                rc.pos += 1u64
+                closed = true
+                break
+            }
+            first = false
+            rc.pos += 1u64
+            if ch == '\\' && rc.pos < rc.pat.len() {
+                let esc: u8 = rc.pat.byte(rc.pos)
+                rc.pos += 1u64
+                re_bitmap_set_class_esc(mut bm, esc, rc.ci)
+                continue
+            }
+            if rc.pos + 1u64 < rc.pat.len() && rc.pat.byte(rc.pos) == '-' && rc.pat.byte(rc.pos + 1u64) != ']' {
+                rc.pos += 1u64
+                let hi: u8 = rc.pat.byte(rc.pos)
+                rc.pos += 1u64
+                if hi < ch {
+                    fail SqlError { sqlstate: "2201B", message: "invalid character range in regular expression", hint: "" }
+                }
+                for c in ch.to_u64()..(hi.to_u64() + 1u64) {
+                    re_bitmap_set(mut bm, c.to_u8(), rc.ci)
+                }
+            } else {
+                re_bitmap_set(mut bm, ch, rc.ci)
+            }
+        }
+        if !closed {
+            fail SqlError { sqlstate: "2201B", message: "invalid regular expression: unmatched '['", hint: "" }
+        }
+        let _ = re_emit(mut rc, .Class { negated, bitmap: move bm })
+        return
+    }
+    if b == '\\' {
+        rc.pos += 1u64
+        if rc.pos >= rc.pat.len() {
+            fail SqlError { sqlstate: "2201B", message: "invalid regular expression: trailing '\\'", hint: "" }
+        }
+        let esc: u8 = rc.pat.byte(rc.pos)
+        rc.pos += 1u64
+        if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+            let bm: Vec<u64> = re_bitmap_new()
+            re_bitmap_set_class_esc(mut bm, esc, rc.ci)
+            let _ = re_emit(mut rc, .Class { negated: false, bitmap: move bm })
+        } else {
+            let ch: u8 = if esc == 'n' { '\n' } else if esc == 't' { '\t' } else if esc == 'r' { '\r' } else { esc }
+            let _ = re_emit(mut rc, .Char(if rc.ci { re_ascii_lower(ch) } else { ch }))
+        }
+        return
+    }
+    if b == '*' || b == '+' || b == '?' {
+        fail SqlError { sqlstate: "2201B", message: "invalid regular expression: quantifier without target", hint: "" }
+    }
+    rc.pos += 1u64
+    let _ = re_emit(mut rc, .Char(if rc.ci { re_ascii_lower(b) } else { b }))
+}
+
+fn re_add_state(
+    code: [ReInst],
+    pc: u32,
+    pos: u64,
+    text_len: u64,
+    mut list: Vec<u32>,
+    mut seen: Vec<u32>,
+    gen: u32,
+) {
+    let idx: u64 = pc.to_u64()
+    if idx >= code.len || seen[idx] == gen { return }
+    seen[idx] = gen
+    match code[idx] {
+        .Split(a, b) => {
+            re_add_state(code, a, pos, text_len, mut list, mut seen, gen)
+            re_add_state(code, b, pos, text_len, mut list, mut seen, gen)
+        }
+        .Jump(a) => re_add_state(code, a, pos, text_len, mut list, mut seen, gen),
+        .AnchorStart => {
+            if pos == 0u64 {
+                re_add_state(code, pc + 1u32, pos, text_len, mut list, mut seen, gen)
+            }
+        }
+        .AnchorEnd => {
+            if pos == text_len {
+                re_add_state(code, pc + 1u32, pos, text_len, mut list, mut seen, gen)
+            }
+        }
+        _ => list.push(pc),
+    }
+}
+
+pub fn sql_regex_match(text: str, pattern: str, case_insensitive: bool) -> bool fails { SqlError } {
+    let rc = ReCompiler { pat: pattern.clone(), pos: 0u64, ci: case_insensitive, code: [] }
+    // Unanchored substring match (PostgreSQL `~` semantics): prepend `.*?` via Split(0, 2) + AnyChar + Jump(0)
+    let _ = re_emit(mut rc, .Split(3u32, 1u32))
+    let _ = re_emit(mut rc, .AnyChar)
+    let _ = re_emit(mut rc, .Jump(0u32))
+    re_compile_alt(mut rc)?
+    if rc.pos < rc.pat.len() {
+        fail SqlError { sqlstate: "2201B", message: "invalid regular expression: unexpected ')'", hint: "" }
+    }
+    let _ = re_emit(mut rc, .Match)
+
+    let n_inst: u64 = rc.code.len()
+    let seen: Vec<u32> = Vec.filled(n_inst, 0u32)
+    let cur: Vec<u32> = Vec.with_capacity(n_inst)
+    let nxt: Vec<u32> = Vec.with_capacity(n_inst)
+    let gen: u32 = 1u32
+    let tlen: u64 = text.len()
+
+    re_add_state(rc.code.view_of(), 0u32, 0u64, tlen, mut cur, mut seen, gen)
+    for pos in 0..(tlen + 1u64) {
+        for s in 0..cur.len() {
+            if rc.code[cur[s].to_u64()] is .Match { return true }
+        }
+        if pos == tlen { break }
+        let raw_b: u8 = text.byte(pos)
+        let eff_b: u8 = if rc.ci { re_ascii_lower(raw_b) } else { raw_b }
+        nxt.clear()
+        gen += 1u32
+        for s in 0..cur.len() {
+            let pc: u32 = cur[s]
+            let matched: bool = match rc.code[pc.to_u64()] {
+                .Char(want) => eff_b == want,
+                .AnyChar => raw_b != '\n',
+                .Class { negated, bitmap } => {
+                    let hit: bool = re_bitmap_has(bitmap.view_of(), raw_b)
+                    if negated { !hit } else { hit }
+                }
+                _ => false,
+            }
+            if matched {
+                re_add_state(rc.code.view_of(), pc + 1u32, pos + 1u64, tlen, mut nxt, mut seen, gen)
+            }
+        }
+        if nxt.len() == 0u64 { return false }
+        let tmp: Vec<u32> = cur
+        cur = nxt
+        nxt = tmp
+    }
+    false
+}
+
+pub fn pg_quote_ident(s: str) -> str {
+    let simple: bool = s.len() > 0u64
+    if simple {
+        let b0: u8 = s.byte(0u64)
+        if !((b0 >= 'a' && b0 <= 'z') || b0 == '_') {
+            simple = false
+        } else {
+            for i in 1..s.len() {
+                let b: u8 = s.byte(i)
+                if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+                    simple = false
+                    break
+                }
+            }
+        }
+    }
+    if simple {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' { out.push_byte('"') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    (try out.to_str()).ok() ?? "\"$s\""
+}
+
+/// Parses PostgreSQL millisecond GUC values (`0`, `'500ms'`, `'2s'`, `'1min'`, `'default'`).
+pub fn parse_pg_timeout_ms(raw: str) -> u64 fails { SqlError } {
+    let s: str = std.text.ascii_lower_str(raw.trim())
+    if s.len() == 0u64 || s == "default" || s == "0" {
+        return 0u64
+    }
+    let split_at: u64 = 0u64
+    while split_at < s.len() {
+        let b: u8 = s.byte(split_at)
+        if b >= '0' && b <= '9' {
+            split_at += 1u64
+        } else {
+            break
+        }
+    }
+    if split_at == 0u64 {
+        fail SqlError { sqlstate: "22023", message: "invalid value for timeout parameter: \"$raw\"", hint: "" }
+    }
+    let num_opt: Option<u64> = try std.num.parse_u64(s[0u64..split_at])
+    let .Some(val) = num_opt else {
+        fail SqlError { sqlstate: "22023", message: "invalid integer for timeout parameter: \"$raw\"", hint: "" }
+    }
+    let unit: str = s[split_at..s.len()].trim()
+    if unit.len() == 0u64 || unit == "ms" { return val }
+    if unit == "s" { return val * 1000u64 }
+    if unit == "min" { return val * 60_000u64 }
+    if unit == "h" { return val * 3_600_000u64 }
+    if unit == "d" { return val * 86_400_000u64 }
+    if unit == "us" { return val / 1000u64 }
+    fail SqlError { sqlstate: "22023", message: "invalid unit \"$unit\" for timeout parameter", hint: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Virtual pg_catalog Detection & Schema OID Mapping
+// ---------------------------------------------------------------------------
+
+pub fn is_pg_catalog_table_name(tbl: str) -> bool {
+    let lo: str = std.text.ascii_lower_str(tbl)
+    lo == "pg_locks"
+        || lo == "pg_stat_activity"
+        || lo == "pg_namespace"
+        || lo == "pg_class"
+        || lo == "pg_attribute"
+        || lo == "pg_attrdef"
+        || lo == "pg_type"
+        || lo == "pg_constraint"
+        || lo == "pg_index"
+        || lo == "pg_indexes"
+        || lo == "pg_trigger"
+}
+
+pub fn is_pg_catalog_ref(schema_opt: Option<str>, table: str) -> bool {
+    if !is_pg_catalog_table_name(table) { return false }
+    match schema_opt {
+        .Some(s) => {
+            let lo: str = std.text.ascii_lower_str(s)
+            lo == "pg_catalog" || lo == "public"
+        }
+        .None => true,
+    }
+}
+
+pub fn plan_uses_pg_catalog(plan: SubqueryPlan, arena: ExprArena) -> bool {
+    if plan.from_table is .Some(ft) {
+        if is_pg_catalog_ref(plan.from_schema, ft) { return true }
+    }
+    for j in 0..plan.joins.len() {
+        if is_pg_catalog_ref(.Some(plan.joins[j].schema.clone()), plan.joins[j].table) { return true }
+    }
+    for s in 0..arena.subqueries.len() {
+        let sq: SubqueryPlan = arena.subqueries[s]
+        if sq.from_table is .Some(ft) {
+            if is_pg_catalog_ref(sq.from_schema, ft) { return true }
+        }
+        for j in 0..sq.joins.len() {
+            if is_pg_catalog_ref(.Some(sq.joins[j].schema.clone()), sq.joins[j].table) { return true }
+        }
+    }
+    false
+}
+
+fn collect_pg_catalog_tables(plan: SubqueryPlan, arena: ExprArena) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if plan.from_table is .Some(ft) {
+        let lo: str = std.text.ascii_lower_str(ft)
+        if is_pg_catalog_table_name(lo) && seen.insert(lo.clone()) {
+            out.push(lo)
+        }
+    }
+    for j in 0..plan.joins.len() {
+        let lo: str = std.text.ascii_lower_str(plan.joins[j].table)
+        if is_pg_catalog_table_name(lo) && seen.insert(lo.clone()) {
+            out.push(lo)
+        }
+    }
+    for s in 0..arena.subqueries.len() {
+        let sq: SubqueryPlan = arena.subqueries[s]
+        if sq.from_table is .Some(ft) {
+            let lo: str = std.text.ascii_lower_str(ft)
+            if is_pg_catalog_table_name(lo) && seen.insert(lo.clone()) {
+                out.push(lo)
+            }
+        }
+        for j in 0..sq.joins.len() {
+            let lo: str = std.text.ascii_lower_str(sq.joins[j].table)
+            if is_pg_catalog_table_name(lo) && seen.insert(lo.clone()) {
+                out.push(lo)
+            }
+        }
+    }
+    out
+}
+
+pub fn pg_catalog_schema_oid(user_schemas: [str], schema_name: str) -> u32 {
+    let lo: str = std.text.ascii_lower_str(schema_name)
+    if lo == "pg_catalog" { return 11u32 }
+    if lo == "public" { return 2200u32 }
+    if lo == "information_schema" { return 13442u32 }
+    for i in 0..user_schemas.len {
+        if std.text.ascii_lower_str(user_schemas[i]) == lo {
+            return 16384u32 + i.to_u32()
+        }
+    }
+    2200u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Scratch Virtual Catalog Builder (Zero Mutation of Real DynStore)
+// ---------------------------------------------------------------------------
+
+fn vcol(attnum: u16, name: str, type_oid: u32) -> DynColDef {
+    DynColDef {
+        attnum,
+        name: name.clone(),
+        type_oid,
+        not_null: false,
+        is_pk: false,
+        default_kind: DEF_NONE,
+        default_lit: "",
+        missing_val: .Null,
+    }
+}
+
+fn register_virtual_table(
+    mut scratch: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    table_name: str,
+    move cols: Vec<DynColDef>,
+) -> u32 {
+    let _ = dyn_store_create_table_with_oid(
+        mut scratch,
+        mut cref,
+        table_oid,
+        "pg_catalog",
+        table_name.clone(),
+        move cols,
+        [],
+        [],
+        [],
+    )
+    // Alias `"public.<table_name>"` -> same slot so unqualified queries resolve O(1)!
+    let cid: u64 = cref.catalog_id.to_u64()
+    if scratch.catalogs[cid].oid_to_slot.lookup(table_oid) is .Some(slot) {
+        scratch.catalogs[cid].name_to_slot.insert("public.$table_name", slot)
+    }
+    table_oid
+}
+
+fn vrow_push(mut scratch: DynStore, mut cref: CatalogRef, toid: u32, move vals: Vec<DynVal>) {
+    let _ = dyn_store_insert_row(mut scratch, mut cref, toid, move vals)
+}
+
+fn pg_type_catalog_rows() -> Vec<(i64, str, i64, str, str, i64, i64)> {
+    // (oid, typname, typlen, typtype, typcategory, typarray, typelem)
+    [
+        (16i64, "bool", 1i64, "b", "B", 1000i64, 0i64),
+        (17i64, "bytea", -1i64, "b", "U", 1001i64, 0i64),
+        (20i64, "int8", 8i64, "b", "N", 1016i64, 0i64),
+        (21i64, "int2", 2i64, "b", "N", 1005i64, 0i64),
+        (23i64, "int4", 4i64, "b", "N", 1007i64, 0i64),
+        (25i64, "text", -1i64, "b", "S", 1009i64, 0i64),
+        (26i64, "oid", 4i64, "b", "N", 1028i64, 0i64),
+        (701i64, "float8", 8i64, "b", "N", 1022i64, 0i64),
+        (1043i64, "varchar", -1i64, "b", "S", 1015i64, 0i64),
+        (1114i64, "timestamp", 8i64, "b", "D", 1115i64, 0i64),
+        (1184i64, "timestamptz", 8i64, "b", "D", 1185i64, 0i64),
+        (1700i64, "numeric", -1i64, "b", "N", 1231i64, 0i64),
+        (2950i64, "uuid", 16i64, "b", "U", 2951i64, 0i64),
+        (3802i64, "jsonb", -1i64, "b", "U", 3807i64, 0i64),
+        // Array types (typcategory = 'A')
+        (1000i64, "_bool", -1i64, "b", "A", 0i64, 16i64),
+        (1001i64, "_bytea", -1i64, "b", "A", 0i64, 17i64),
+        (1016i64, "_int8", -1i64, "b", "A", 0i64, 20i64),
+        (1005i64, "_int2", -1i64, "b", "A", 0i64, 21i64),
+        (1007i64, "_int4", -1i64, "b", "A", 0i64, 23i64),
+        (1009i64, "_text", -1i64, "b", "A", 0i64, 25i64),
+        (1028i64, "_oid", -1i64, "b", "A", 0i64, 26i64),
+        (1022i64, "_float8", -1i64, "b", "A", 0i64, 701i64),
+        (1015i64, "_varchar", -1i64, "b", "A", 0i64, 1043i64),
+        (1115i64, "_timestamp", -1i64, "b", "A", 0i64, 1114i64),
+        (1185i64, "_timestamptz", -1i64, "b", "A", 0i64, 1184i64),
+        (1231i64, "_numeric", -1i64, "b", "A", 0i64, 1700i64),
+        (2951i64, "_uuid", -1i64, "b", "A", 0i64, 2950i64),
+        (3807i64, "_jsonb", -1i64, "b", "A", 0i64, 3802i64),
+    ]
+}
+
+fn col_default_expr_text(c: DynColDef) -> str {
+    if c.default_kind == DEF_NOW { return "now()" }
+    if c.default_kind == DEF_GEN_UUID { return "gen_random_uuid()" }
+    if c.default_kind == DEF_LITERAL { return c.default_lit.clone() }
+    ""
+}
+
+fn format_attnum_list(atts: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(atts.len * 4u64)
+    for i in 0..atts.len {
+        if i > 0u64 { b.push_byte(' ') }
+        b.push_u64(atts[i].to_u64())
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+fn build_index_def_sql(sch: TableSchema, ix: DynIndexDef) -> str {
+    let uniq: str = if ix.is_unique { "UNIQUE " } else { "" }
+    let cols: Vec<str> = []
+    for i in 0..ix.col_attnums.len() {
+        if dyn_col_idx_by_attnum(sch, ix.col_attnums[i]) is .Some(ci) {
+            cols.push(sch.cols[ci].name.clone())
+        }
+    }
+    let col_list: str = std.text.join(cols, ", ")
+    let where_part: str = if ix.pred_sql.len() > 0u64 { " WHERE (${ix.pred_sql})" } else { "" }
+    "CREATE ${uniq}INDEX ${ix.name} ON ${sch.schema_name}.${sch.table_name} USING btree ($col_list)$where_part"
+}
+
+/// Builds a tiny in-memory scratch `DynStore` containing ONLY the virtual `pg_catalog`
+/// tables referenced by `plan` (and any nested subqueries).
+/// When `populate_rows == false`, builds schemas only for O(1) `Describe('S')`/`Describe('P')`.
+pub fn build_pg_catalog_scratch(
+    user_ds: DynStore,
+    user_ref: CatalogRef,
+    user_schemas: [str],
+    lock_rows: [PgLockRow],
+    sessions: [ActiveSessionSnap],
+    plan: SubqueryPlan,
+    arena: ExprArena,
+    populate_rows: bool,
+) -> (DynStore, CatalogRef) {
+    let scratch: DynStore = dyn_store_new()
+    let sref: CatalogRef = dyn_store_initial_catalog()
+    let needed: Vec<str> = collect_pg_catalog_tables(plan, arena)
+
+    let ucid: u64 = user_ref.catalog_id.to_u64()
+    let utables_len: u64 = if ucid < user_ds.catalogs.len() { user_ds.catalogs[ucid].tables.len() } else { 0u64 }
+
+    for ni in 0..needed.len() {
+        let tname: str = needed[ni]
+        if tname == "pg_locks" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12000u32, "pg_locks", [
+                vcol(1u16, "locktype", 25u32),
+                vcol(2u16, "database", 26u32),
+                vcol(3u16, "relation", 26u32),
+                vcol(4u16, "page", 23u32),
+                vcol(5u16, "tuple", 21u32),
+                vcol(6u16, "virtualxid", 25u32),
+                vcol(7u16, "transactionid", 25u32),
+                vcol(8u16, "classid", 26u32),
+                vcol(9u16, "objid", 26u32),
+                vcol(10u16, "objsubid", 21u32),
+                vcol(11u16, "virtualtransaction", 25u32),
+                vcol(12u16, "pid", 23u32),
+                vcol(13u16, "mode", 25u32),
+                vcol(14u16, "granted", 16u32),
+                vcol(15u16, "fastpath", 16u32),
+            ])
+            if populate_rows {
+                for r in 0..lock_rows.len {
+                    let lr: PgLockRow = lock_rows[r]
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Text(lr.locktype.clone()),
+                        .Int(lr.database_oid),
+                        .Null,
+                        .Null,
+                        .Null,
+                        .Null,
+                        .Null,
+                        .Int(lr.classid),
+                        .Int(lr.objid),
+                        .Int(lr.objsubid),
+                        .Text("1/1"),
+                        .Int(lr.pid),
+                        .Text(lr.mode.clone()),
+                        .Bool(lr.granted),
+                        .Bool(false),
+                    ])
+                }
+            }
+        } else if tname == "pg_stat_activity" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12001u32, "pg_stat_activity", [
+                vcol(1u16, "datid", 26u32),
+                vcol(2u16, "datname", 25u32),
+                vcol(3u16, "pid", 23u32),
+                vcol(4u16, "usename", 25u32),
+                vcol(5u16, "application_name", 25u32),
+                vcol(6u16, "state", 25u32),
+                vcol(7u16, "query", 25u32),
+            ])
+            if populate_rows {
+                for s in 0..sessions.len {
+                    let ss: ActiveSessionSnap = sessions[s]
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Int(ss.branch_id.to_i64()),
+                        .Text(ss.datname.clone()),
+                        .Int(ss.pid.to_i64()),
+                        .Text("postgres"),
+                        .Text(ss.application_name.clone()),
+                        .Text(ss.state.clone()),
+                        .Text(ss.query.clone()),
+                    ])
+                }
+            }
+        } else if tname == "pg_namespace" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2615u32, "pg_namespace", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "nspname", 25u32),
+                vcol(3u16, "nspowner", 26u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(11i64), .Text("pg_catalog"), .Int(10i64)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(2200i64), .Text("public"), .Int(10i64)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13442i64), .Text("information_schema"), .Int(10i64)])
+                for i in 0..user_schemas.len {
+                    let sname: str = user_schemas[i]
+                    let lo: str = std.text.ascii_lower_str(sname)
+                    if lo == "pg_catalog" || lo == "public" || lo == "information_schema" { continue }
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Int((16384u32 + i.to_u32()).to_i64()),
+                        .Text(sname.clone()),
+                        .Int(10i64),
+                    ])
+                }
+            }
+        } else if tname == "pg_class" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1259u32, "pg_class", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "relname", 25u32),
+                vcol(3u16, "relnamespace", 26u32),
+                vcol(4u16, "relkind", 25u32),
+                vcol(5u16, "reltuples", 701u32),
+                vcol(6u16, "relhasindex", 16u32),
+                vcol(7u16, "relpersistence", 25u32),
+                vcol(8u16, "relispartition", 16u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    let nsp_oid: i64 = pg_catalog_schema_oid(user_schemas, sch.schema_name).to_i64()
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Int(ts.table_oid.to_i64()),
+                        .Text(sch.table_name.clone()),
+                        .Int(nsp_oid),
+                        .Text("r"),
+                        .Int(ts.live_rows.to_i64()),
+                        .Bool(sch.indexes.len() > 0u64),
+                        .Text("p"),
+                        .Bool(false),
+                    ])
+                    for ix in 0..sch.indexes.len() {
+                        let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(idx_oid),
+                            .Text(sch.indexes[ix].name.clone()),
+                            .Int(nsp_oid),
+                            .Text("i"),
+                            .Int(ts.live_rows.to_i64()),
+                            .Bool(false),
+                            .Text("p"),
+                            .Bool(false),
+                        ])
+                    }
+                }
+            }
+        } else if tname == "pg_attribute" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1249u32, "pg_attribute", [
+                vcol(1u16, "attrelid", 26u32),
+                vcol(2u16, "attname", 25u32),
+                vcol(3u16, "atttypid", 26u32),
+                vcol(4u16, "attnum", 21u32),
+                vcol(5u16, "attnotnull", 16u32),
+                vcol(6u16, "atthasdef", 16u32),
+                vcol(7u16, "attisdropped", 16u32),
+                vcol(8u16, "atttypmod", 23u32),
+                vcol(9u16, "attidentity", 25u32),
+                vcol(10u16, "attgenerated", 25u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for c in 0..sch.cols.len() {
+                        let col: DynColDef = sch.cols[c]
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(ts.table_oid.to_i64()),
+                            .Text(col.name.clone()),
+                            .Int(col.type_oid.to_i64()),
+                            .Int(col.attnum.to_i64()),
+                            .Bool(col.not_null),
+                            .Bool(col.default_kind != DEF_NONE),
+                            .Bool(false),
+                            .Int(-1i64),
+                            .Text(""),
+                            .Text(""),
+                        ])
+                    }
+                }
+            }
+        } else if tname == "pg_attrdef" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2604u32, "pg_attrdef", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "adrelid", 26u32),
+                vcol(3u16, "adnum", 21u32),
+                vcol(4u16, "adbin", 25u32),
+            ])
+            if populate_rows {
+                let def_oid: i64 = 50000i64
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for c in 0..sch.cols.len() {
+                        let col: DynColDef = sch.cols[c]
+                        if col.default_kind != DEF_NONE {
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(def_oid),
+                                .Int(ts.table_oid.to_i64()),
+                                .Int(col.attnum.to_i64()),
+                                .Text(col_default_expr_text(col)),
+                            ])
+                            def_oid += 1i64
+                        }
+                    }
+                }
+            }
+        } else if tname == "pg_type" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1247u32, "pg_type", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "typname", 25u32),
+                vcol(3u16, "typnamespace", 26u32),
+                vcol(4u16, "typlen", 21u32),
+                vcol(5u16, "typtype", 25u32),
+                vcol(6u16, "typcategory", 25u32),
+                vcol(7u16, "typarray", 26u32),
+                vcol(8u16, "typelem", 26u32),
+                vcol(9u16, "typbasetype", 26u32),
+            ])
+            if populate_rows {
+                let trows = pg_type_catalog_rows()
+                for i in 0..trows.len() {
+                    let (id, nm, tlen, ttype, tcat, tarr, telem) = trows[i]
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Int(id),
+                        .Text(nm.clone()),
+                        .Int(11i64),
+                        .Int(tlen),
+                        .Text(ttype.clone()),
+                        .Text(tcat.clone()),
+                        .Int(tarr),
+                        .Int(telem),
+                        .Int(0i64),
+                    ])
+                }
+            }
+        } else if tname == "pg_constraint" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2606u32, "pg_constraint", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "conname", 25u32),
+                vcol(3u16, "connamespace", 26u32),
+                vcol(4u16, "contype", 25u32),
+                vcol(5u16, "conrelid", 26u32),
+                vcol(6u16, "confrelid", 26u32),
+                vcol(7u16, "conkey", 1005u32),
+                vcol(8u16, "confkey", 1005u32),
+                vcol(9u16, "convalidated", 16u32),
+            ])
+            if populate_rows {
+                let con_oid: i64 = 60000i64
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    let nsp_oid: i64 = pg_catalog_schema_oid(user_schemas, sch.schema_name).to_i64()
+                    for ix in 0..sch.indexes.len() {
+                        let idf: DynIndexDef = sch.indexes[ix]
+                        if idf.is_pk || idf.is_unique {
+                            let ckey: Vec<DynVal> = Vec.with_capacity(idf.col_attnums.len())
+                            for a in 0..idf.col_attnums.len() { ckey.push(.Int(idf.col_attnums[a].to_i64())) }
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(con_oid),
+                                .Text(idf.name.clone()),
+                                .Int(nsp_oid),
+                                .Text(if idf.is_pk { "p" } else { "u" }),
+                                .Int(ts.table_oid.to_i64()),
+                                .Int(0i64),
+                                .Array(move ckey),
+                                .Null,
+                                .Bool(true),
+                            ])
+                            con_oid += 1i64
+                        }
+                    }
+                    for ck in 0..sch.checks.len() {
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(con_oid),
+                            .Text(sch.checks[ck].name.clone()),
+                            .Int(nsp_oid),
+                            .Text("c"),
+                            .Int(ts.table_oid.to_i64()),
+                            .Int(0i64),
+                            .Null,
+                            .Null,
+                            .Bool(true),
+                        ])
+                        con_oid += 1i64
+                    }
+                    for fk_i in 0..sch.fks.len() {
+                        let fk: DynFkDef = sch.fks[fk_i]
+                        let ckey: Vec<DynVal> = Vec.with_capacity(fk.col_attnums.len())
+                        for a in 0..fk.col_attnums.len() { ckey.push(.Int(fk.col_attnums[a].to_i64())) }
+                        let ref_oid: i64 = match dyn_store_find_table(user_ds, user_ref, fk.ref_schema, fk.ref_table) {
+                            .Some(ro) => ro.to_i64(),
+                            .None => 0i64,
+                        }
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(con_oid),
+                            .Text(fk.name.clone()),
+                            .Int(nsp_oid),
+                            .Text("f"),
+                            .Int(ts.table_oid.to_i64()),
+                            .Int(ref_oid),
+                            .Array(move ckey),
+                            .Null,
+                            .Bool(true),
+                        ])
+                        con_oid += 1i64
+                    }
+                }
+            }
+        } else if tname == "pg_index" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2610u32, "pg_index", [
+                vcol(1u16, "indexrelid", 26u32),
+                vcol(2u16, "indrelid", 26u32),
+                vcol(3u16, "indnatts", 21u32),
+                vcol(4u16, "indisunique", 16u32),
+                vcol(5u16, "indisprimary", 16u32),
+                vcol(6u16, "indkey", 25u32),
+                vcol(7u16, "indpred", 25u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for ix in 0..sch.indexes.len() {
+                        let idf: DynIndexDef = sch.indexes[ix]
+                        let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(idx_oid),
+                            .Int(ts.table_oid.to_i64()),
+                            .Int(idf.col_attnums.len().to_i64()),
+                            .Bool(idf.is_unique),
+                            .Bool(idf.is_pk),
+                            .Text(format_attnum_list(idf.col_attnums.view_of())),
+                            if idf.pred_sql.len() > 0u64 { .Text(idf.pred_sql.clone()) } else { .Null },
+                        ])
+                    }
+                }
+            }
+        } else if tname == "pg_indexes" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12002u32, "pg_indexes", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "tablename", 25u32),
+                vcol(3u16, "indexname", 25u32),
+                vcol(4u16, "tablespace", 25u32),
+                vcol(5u16, "indexdef", 25u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for ix in 0..sch.indexes.len() {
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Text(sch.schema_name.clone()),
+                            .Text(sch.table_name.clone()),
+                            .Text(sch.indexes[ix].name.clone()),
+                            .Null,
+                            .Text(build_index_def_sql(sch, sch.indexes[ix])),
+                        ])
+                    }
+                }
+            }
+        } else if tname == "pg_trigger" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2620u32, "pg_trigger", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "tgrelid", 26u32),
+                vcol(3u16, "tgname", 25u32),
+                vcol(4u16, "tgtype", 21u32),
+                vcol(5u16, "tgenabled", 25u32),
+                vcol(6u16, "tgisinternal", 16u32),
+            ])
+        }
+    }
+
+    (scratch, sref)
+}

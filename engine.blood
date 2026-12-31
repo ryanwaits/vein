@@ -119,6 +119,9 @@ pub linear struct VeinEngine {
     pub branches_created: u64
     pub durability: DurabilityMode
     pub last_now_us: i64
+    pub user_schemas: Vec<str>
+    pub group_commit_active: bool
+    pub group_sync_needed: bool
 }
 
 fn new_main_branch() -> Branch {
@@ -502,6 +505,9 @@ pub fn engine_open_mode(
             branches_created,
             durability,
             last_now_us: max_ts_us,
+            user_schemas: [],
+            group_commit_active: false,
+            group_sync_needed: false,
         }
     }
 
@@ -567,6 +573,9 @@ pub fn engine_open_mode(
         branches_created,
         durability,
         last_now_us: max_ts_us,
+        user_schemas: [],
+        group_commit_active: false,
+        group_sync_needed: false,
     }
 }
 
@@ -579,6 +588,61 @@ pub fn engine_open(wal_path: str, durable_wal: bool) -> VeinEngine needs { std.s
 pub fn engine_close(move eng: VeinEngine) needs { std.sys.Fs } fails { std.sys.IoError } {
     let VeinEngine { wal, .. } = move eng
     wal_close(move wal)?
+}
+
+priv fn engine_effective_durability(mut eng: VeinEngine) -> DurabilityMode {
+    if eng.group_commit_active && eng.durability == .Sync {
+        eng.group_sync_needed = true
+        return .Batch
+    }
+    eng.durability
+}
+
+/// Poll-tick WAL group commit: issues ONE `Fs.sync(fd, .Stable)` for all commits written
+/// during the current reactor tick BEFORE any client ack bytes are flushed to TCP.
+pub fn engine_flush_group_sync(mut eng: VeinEngine) needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    if !eng.group_sync_needed { return }
+    eng.group_sync_needed = false
+    wal_sync(eng.wal) catch {
+        WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+        WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+        WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+        WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+        WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+        std.sys.IoError { kind, path } => {
+            eng.wal.state = .Poisoned
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+pub fn engine_create_schema(mut eng: VeinEngine, name: str, if_not_exists: bool) -> bool {
+    let lo: str = std.text.ascii_lower_str(name)
+    if lo == "public" || lo == "pg_catalog" || lo == "information_schema" {
+        return if_not_exists
+    }
+    for i in 0..eng.user_schemas.len() {
+        if std.text.ascii_lower_str(eng.user_schemas[i]) == lo {
+            return if_not_exists
+        }
+    }
+    eng.user_schemas.push(lo)
+    true
+}
+
+pub fn engine_drop_schema(mut eng: VeinEngine, name: str, if_exists: bool) -> bool {
+    let lo: str = std.text.ascii_lower_str(name)
+    let kept: Vec<str> = []
+    let found: bool = false
+    for i in 0..eng.user_schemas.len() {
+        if std.text.ascii_lower_str(eng.user_schemas[i]) == lo {
+            found = true
+        } else {
+            kept.push(eng.user_schemas[i].clone())
+        }
+    }
+    eng.user_schemas = move kept
+    found || if_exists
 }
 
 priv fn engine_sync(eng: VeinEngine) needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
@@ -778,13 +842,14 @@ pub fn engine_tx_commit(
     // Write + sync WAL FIRST; on failure, writer is poisoned and branch stays untouched!
     let ov_ref: CatalogRef = ov.dyn_ref
     errdefer dyn_catalog_release(mut eng.dyn_store, ov_ref)
+    let eff_dur: DurabilityMode = engine_effective_durability(mut eng)
     let new_next_lsn: u64 = wal_append_tx(
         mut eng.wal,
         tx_id,
         ov.branch_id,
         eng.next_lsn,
         ov.wal_buf.view_of(),
-        eng.durability,
+        eff_dur,
     ) catch {
         WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
         WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
@@ -864,7 +929,8 @@ pub fn engine_apply_dyn_ops(
         let lsn: u64 = eng.next_lsn
         let op0: WalOp = ops.pop() catch { NotFound => .DropBranch }
         let rec = WalRecord { lsn, branch_id, op: move op0 }
-        wal_append(mut eng.wal, rec, eng.durability) catch {
+        let eff_dur: DurabilityMode = engine_effective_durability(mut eng)
+        wal_append(mut eng.wal, rec, eff_dur) catch {
             WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
             WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
             WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
@@ -885,13 +951,14 @@ pub fn engine_apply_dyn_ops(
 
     let tx_id: u64 = eng.next_tx_id
     eng.next_tx_id += 1u64
+    let eff_dur: DurabilityMode = engine_effective_durability(mut eng)
     let new_next_lsn: u64 = wal_append_tx_ops(
         mut eng.wal,
         tx_id,
         branch_id,
         eng.next_lsn,
         ops.view_of(),
-        eng.durability,
+        eff_dur,
     ) catch {
         WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
         WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },

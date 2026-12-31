@@ -724,11 +724,18 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
             },
             .None => 0u32,
         },
-        .FuncCall { name, .. } => {
+        .FuncCall { name, args, .. } => {
             if name == "now" || name == "current_timestamp" { return 1184u32 }
             if name == "gen_random_uuid" { return 2950u32 }
             if name == "length" || name == "char_length" { return 20u32 }
-            0u32
+            if name == "pg_backend_pid" { return 23u32 }
+            if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" || name == "pg_advisory_unlock" {
+                return 16u32
+            }
+            if (name == "least" || name == "greatest" || name == "coalesce") && args.len() > 0u64 {
+                return infer_expr_type_oid(arena, args[0u64], ds, schema_id)
+            }
+            25u32
         }
         _ => 0u32,
     }
@@ -757,7 +764,9 @@ pub fn infer_params_in_expr(
             if op == .And || op == .Or {
                 infer_params_in_expr(arena, left, ds, schema_id, 16u32, mut oids)
                 infer_params_in_expr(arena, right, ds, schema_id, 16u32, mut oids)
-            } else if op == .Like || op == .ILike || op == .NotLike || op == .NotILike {
+            } else if op == .Like || op == .ILike || op == .NotLike || op == .NotILike
+                || op == .RegexMatch || op == .RegexIMatch || op == .RegexNotMatch || op == .RegexNotIMatch
+            {
                 infer_params_in_expr(arena, left, ds, schema_id, 25u32, mut oids)
                 infer_params_in_expr(arena, right, ds, schema_id, 25u32, mut oids)
             } else {
@@ -786,9 +795,29 @@ pub fn infer_params_in_expr(
             infer_params_in_expr(arena, low, ds, schema_id, l_oid, mut oids)
             infer_params_in_expr(arena, high, ds, schema_id, l_oid, mut oids)
         }
-        .FuncCall { args, .. } => {
-            for i in 0..args.len() {
-                infer_params_in_expr(arena, args[i], ds, schema_id, 0u32, mut oids)
+        .ArrayLit { elems } => {
+            let elem_oid: u32 = if is_array_oid(expected_oid) { array_to_scalar_oid(expected_oid) } else { 0u32 }
+            for i in 0..elems.len() {
+                infer_params_in_expr(arena, elems[i], ds, schema_id, elem_oid, mut oids)
+            }
+        }
+        .FuncCall { name, args, .. } => {
+            let lo: str = std.text.ascii_lower_str(name)
+            let is_adv: bool = lo == "pg_advisory_lock" || lo == "pg_try_advisory_lock"
+                || lo == "pg_advisory_unlock" || lo == "pg_advisory_xact_lock" || lo == "pg_try_advisory_xact_lock"
+            if is_adv {
+                let a_oid: u32 = if args.len() == 2u64 { 23u32 } else { 20u32 }
+                for i in 0..args.len() {
+                    infer_params_in_expr(arena, args[i], ds, schema_id, a_oid, mut oids)
+                }
+            } else if lo == "pg_notify" {
+                for i in 0..args.len() {
+                    infer_params_in_expr(arena, args[i], ds, schema_id, 25u32, mut oids)
+                }
+            } else {
+                for i in 0..args.len() {
+                    infer_params_in_expr(arena, args[i], ds, schema_id, 0u32, mut oids)
+                }
             }
         }
         .Case { operand, whens, else_expr } => {
@@ -885,7 +914,7 @@ fn clone_joins(joins: [JoinClause]) -> Vec<JoinClause> {
     out
 }
 
-fn make_subquery_plan(
+pub fn make_subquery_plan(
     items: [SelectItem],
     from_schema: Option<str>,
     from_table: Option<str>,
@@ -1938,6 +1967,12 @@ pub fn dyn_exec_stmt(
                 limit,
                 offset,
             )
+            let si = EvalSessionInfo {
+                pid: sess.pid,
+                branch_name: sess.branch_name.clone(),
+                current_schema: sess.current_schema.clone(),
+                deadline_ns: sess.query_deadline_ns,
+            }
             let res: QueryResult = exec_subquery_plan(
                 eng.dyn_store,
                 vis_ref,
@@ -1949,6 +1984,7 @@ pub fn dyn_exec_stmt(
                 now_us,
                 mut uuid_nonce,
                 params,
+                si,
             )?
             return .Some(res)
         }

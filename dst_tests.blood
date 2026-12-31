@@ -1241,13 +1241,9 @@ test "m2c: 1,000 branch create/write/drop cycles keep all stores strictly bounde
         for i in 0..1000u64 {
             let bname: str = "ephem_$i"
             let bid: u32 = engine_create_branch(mut eng, bname, "main")?
-            let bs: SessionState = SessionState {
-                branch_name: bname.clone(),
-                branch_id: bid,
-                tx_status: .Idle,
-                active_tx_id: .None,
-                tx_now_us: 0i64,
-            }
+            let bs: SessionState = session_new()
+            bs.branch_name = bname.clone()
+            bs.branch_id = bid
             let _ = sql_exec_params(mut eng, mut bs, "INSERT INTO items VALUES (99, 'ephem')", [])?
             let _ = engine_insert(mut eng, bid, EventRow { tenant_id: 1u64, seq: 2u64, account_id: 1u64, delta: 50i64 })?
             engine_flush_ivm(mut eng, bid)
@@ -1420,5 +1416,433 @@ test "m2c: SimFs 512B torn-write checkpoint sweep with concurrent commits + corr
             _ => ?,
         }
         assert rejected
+    }
+}
+
+// ===========================================================================
+// M3 Deterministic Reactor (`std.sim.NetEnv`), Advisory Locks, LISTEN/NOTIFY
+// & `pg_catalog` / Regex Tests
+// ===========================================================================
+
+fn sim_pg_build_startup(user: str, db: str, app_name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_be(0u32)
+    b.push_u32_be(196608u32)
+    b.push_str("user")
+    b.push_byte(0u8)
+    b.push_str(user)
+    b.push_byte(0u8)
+    b.push_str("database")
+    b.push_byte(0u8)
+    b.push_str(db)
+    b.push_byte(0u8)
+    b.push_str("application_name")
+    b.push_byte(0u8)
+    b.push_str(app_name)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    let total: u32 = b.len().to_u32()
+    let s: [u8] = b.slice_mut(0u64, 4u64)
+    s[0u64] = ((total >> 24u32) & 0xFFu32).to_u8()
+    s[1u64] = ((total >> 16u32) & 0xFFu32).to_u8()
+    s[2u64] = ((total >> 8u32) & 0xFFu32).to_u8()
+    s[3u64] = (total & 0xFFu32).to_u8()
+    b
+}
+
+fn sim_pg_build_query(sql: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(sql.len() + 8u64)
+    b.push_byte('Q')
+    b.push_u32_be((4u64 + sql.len() + 1u64).to_u32())
+    b.push_str(sql)
+    b.push_byte(0u8)
+    b
+}
+
+fn sim_pg_build_cancel(pid: u32, secret: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u32_be(16u32)
+    b.push_u32_be(80877102u32)
+    b.push_u32_be(pid)
+    b.push_u32_be(secret)
+    b
+}
+
+fn sim_recv_all(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net } {
+    for _ in 0..32u64 {
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut out, 65536u64)
+        match rr {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+fn sim_drive_reactor(mut r: PgReactor, steps: u64, tick_ns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    for _ in 0..steps {
+        let _ = reactor_step(mut r, .Some(tick_ns))?
+    }
+}
+
+/// Scans PG Wire frames in `data` for BackendKeyData ('K') returning `(pid, secret)`.
+fn sim_extract_bkd(data: [u8]) -> Option<(u32, u32)> {
+    let pos: u64 = 0u64
+    while pos + 5u64 <= data.len {
+        let tag: u8 = data[pos]
+        let flen: u64 = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+        if flen < 4u64 || pos + 1u64 + flen > data.len { break }
+        if tag == 'K' && flen == 12u64 {
+            let pid: u32 = std.bytes.load_u32_be(data, pos + 5u64)
+            let sec: u32 = std.bytes.load_u32_be(data, pos + 9u64)
+            return .Some((pid, sec))
+        }
+        pos += 1u64 + flen
+    }
+    .None
+}
+
+/// Checks if any PG Wire frame in `data` has `want_tag` and contains ASCII substring `needle`.
+fn sim_has_frame_containing(data: [u8], want_tag: u8, needle: str) -> bool {
+    let pos: u64 = 0u64
+    while pos + 5u64 <= data.len {
+        let tag: u8 = data[pos]
+        let flen: u64 = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+        if flen < 4u64 || pos + 1u64 + flen > data.len { break }
+        if tag == want_tag {
+            if needle.len() == 0u64 { return true }
+            let body: [u8] = data[(pos + 5u64)..(pos + 1u64 + flen)]
+            let nlen: u64 = needle.len()
+            if body.len >= nlen {
+                for start in 0..(body.len - nlen + 1u64) {
+                    let hit: bool = for k in 0..nlen {
+                        if body[start + k] != needle.byte(k) { break false }
+                    } else { true }
+                    if hit { return true }
+                }
+            }
+        }
+        pos += 1u64 + flen
+    }
+    false
+}
+
+test "m3: std.sim.NetEnv deterministic Poll reactor — locks, deadlock 40P01, lock_timeout 55P03, cancel, LISTEN/NOTIFY" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.Random.Fixed,
+    } {
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: std.sim.SIMNET_LOOPBACK },
+            port: 0u16,
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        let port: u16 = std.sys.Net.local_port(listener) catch {
+            ioe => {
+                std.sys.Net.close_quiet(move listener)
+                fail ioe
+            }
+        }
+        let eng: VeinEngine = engine_open_mode("m3_reactor.wal", .Sync) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let reactor: PgReactor = reactor_open(move listener, move eng)?
+        defer reactor_close(move reactor)
+
+        let srv_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: std.sim.SIMNET_LOOPBACK },
+            port,
+        }
+
+        // Connect 2 non-blocking clients
+        let c1: std.os.Fd = std.sys.Net.connect(srv_addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.set_nonblocking(c1, true)?
+
+        let c2: std.os.Fd = std.sys.Net.connect(srv_addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.set_nonblocking(c2, true)?
+
+        let s1 = sim_pg_build_startup("postgres", "main", "client_one")
+        let s2 = sim_pg_build_startup("postgres", "main", "client_two")
+        std.sys.Net.send(c1, s1.view_of())?
+        std.sys.Net.send(c2, s2.view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+
+        let rx1 = std.bytes.Bytes.with_capacity(4096u64)
+        let rx2 = std.bytes.Bytes.with_capacity(4096u64)
+        sim_recv_all(c1, mut rx1)
+        sim_recv_all(c2, mut rx2)
+
+        let .Some((pid1, sec1)) = sim_extract_bkd(rx1.view_of()) else { assert false; return }
+        let .Some((pid2, sec2)) = sim_extract_bkd(rx2.view_of()) else { assert false; return }
+        assert pid1 != pid2
+        assert sec1 != 0u32 && sec2 != 0u32
+        assert sim_has_frame_containing(rx1.view_of(), 'Z', "I")
+        assert sim_has_frame_containing(rx2.view_of(), 'Z', "I")
+
+        // 1. Advisory lock contention + pg_locks heartbeat + FIFO wakeup
+        rx1.clear()
+        rx2.clear()
+        let q_lock1 = sim_pg_build_query("SELECT pg_advisory_lock(7702026)")
+        std.sys.Net.send(c1, q_lock1.view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'C', "SELECT 1")
+
+        // c2 blocks on same lock -> must park without response yet!
+        let q_lock2 = sim_pg_build_query("SELECT pg_advisory_lock(7702026)")
+        std.sys.Net.send(c2, q_lock2.view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c2, mut rx2)
+        assert rx2.len() == 0u64
+
+        // While c2 is parked, c1 queries pg_locks heartbeat -> sees 1 held lock!
+        rx1.clear()
+        let q_hb = sim_pg_build_query("SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted = true")
+        std.sys.Net.send(c1, q_hb.view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'D', "1")
+
+        // c1 unlocks -> c2 wakes immediately with SELECT 1!
+        rx1.clear()
+        let q_un1 = sim_pg_build_query("SELECT pg_advisory_unlock(7702026)")
+        std.sys.Net.send(c1, q_un1.view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        sim_recv_all(c2, mut rx2)
+        assert sim_has_frame_containing(rx1.view_of(), 'D', "t")
+        assert sim_has_frame_containing(rx2.view_of(), 'C', "SELECT 1")
+        assert sim_has_frame_containing(rx2.view_of(), 'Z', "I")
+
+        // Clean unlock by c2
+        rx2.clear()
+        let q_un2 = sim_pg_build_query("SELECT pg_advisory_unlock(7702026)")
+        std.sys.Net.send(c2, q_un2.view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c2, mut rx2)
+
+        // 2. Wait-for graph deadlock detection (40P01)!
+        rx1.clear()
+        rx2.clear()
+        std.sys.Net.send(c1, sim_pg_build_query("SELECT pg_advisory_lock(10)").view_of())?
+        std.sys.Net.send(c2, sim_pg_build_query("SELECT pg_advisory_lock(20)").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        sim_recv_all(c2, mut rx2)
+
+        // c1 waits on 20 (held by c2) -> parks
+        rx1.clear()
+        std.sys.Net.send(c1, sim_pg_build_query("SELECT pg_advisory_lock(20)").view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        assert rx1.len() == 0u64
+
+        // c2 waits on 10 (held by c1) -> CYCLE! Immediately aborted with 40P01!
+        rx2.clear()
+        std.sys.Net.send(c2, sim_pg_build_query("SELECT pg_advisory_lock(10)").view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c2, mut rx2)
+        assert sim_has_frame_containing(rx2.view_of(), 'E', "40P01")
+
+        // 3. CancelRequest secret validation (invalid secret ignored; valid secret -> 57014!)
+        {
+            let c_bad: std.os.Fd = std.sys.Net.connect(srv_addr, .None)?
+            defer std.sys.Net.close_quiet(move c_bad)
+            std.sys.Net.send(c_bad, sim_pg_build_cancel(pid1, sec1 ^ 0x1234u32).view_of())?
+            sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        }
+        sim_recv_all(c1, mut rx1)
+        assert rx1.len() == 0u64 // wrong secret MUST NOT cancel c1!
+
+        {
+            let c_good: std.os.Fd = std.sys.Net.connect(srv_addr, .None)?
+            defer std.sys.Net.close_quiet(move c_good)
+            std.sys.Net.send(c_good, sim_pg_build_cancel(pid1, sec1).view_of())?
+            sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        }
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'E', "57014")
+
+        // 4. lock_timeout via TimerHeap + virtual SimClock -> 55P03!
+        rx1.clear()
+        std.sys.Net.send(c1, sim_pg_build_query("SET lock_timeout = '50ms'").view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'C', "SET")
+
+        rx1.clear()
+        std.sys.Net.send(c1, sim_pg_build_query("SELECT pg_advisory_lock(20)").view_of())?
+        sim_drive_reactor(mut reactor, 2u64, 10_000_000u64)? // 20ms elapsed: still waiting
+        sim_recv_all(c1, mut rx1)
+        assert rx1.len() == 0u64
+
+        sim_drive_reactor(mut reactor, 3u64, 40_000_000u64)? // >50ms elapsed: timer fires!
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'E', "55P03")
+
+        // Release remaining advisory locks
+        std.sys.Net.send(c1, sim_pg_build_query("SELECT pg_advisory_unlock_all()").view_of())?
+        std.sys.Net.send(c2, sim_pg_build_query("SELECT pg_advisory_unlock_all()").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        rx1.clear()
+        rx2.clear()
+        sim_recv_all(c1, mut rx1)
+        sim_recv_all(c2, mut rx2)
+
+        // 5. Transactional LISTEN / NOTIFY: rollback discards LISTEN & NOTIFY; deferred delivery to tx listener!
+        rx2.clear()
+        std.sys.Net.send(c2, sim_pg_build_query("BEGIN; LISTEN \"index:tip\"; ROLLBACK").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        sim_recv_all(c2, mut rx2)
+
+        rx2.clear()
+        std.sys.Net.send(c1, sim_pg_build_query("SELECT pg_notify('index:tip', 'ghost')").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        sim_recv_all(c2, mut rx2)
+        assert !sim_has_frame_containing(rx2.view_of(), 'A', "ghost")
+
+        // Now c2 commits LISTEN "index:tip", then enters BEGIN (open tx!)
+        std.sys.Net.send(c2, sim_pg_build_query("LISTEN \"index:tip\"").view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        rx2.clear()
+        sim_recv_all(c2, mut rx2)
+        assert sim_has_frame_containing(rx2.view_of(), 'C', "LISTEN")
+
+        std.sys.Net.send(c2, sim_pg_build_query("BEGIN").view_of())?
+        sim_drive_reactor(mut reactor, 3u64, 1_000_000u64)?
+        rx2.clear()
+        sim_recv_all(c2, mut rx2)
+
+        // c1 notifies inside rolled-back tx -> must NOT deliver!
+        std.sys.Net.send(c1, sim_pg_build_query("BEGIN; SELECT pg_notify('index:tip', 'aborted_msg'); ROLLBACK").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+
+        // c1 notifies inside committed tx -> MUST defer while c2 is in BEGIN!
+        std.sys.Net.send(c1, sim_pg_build_query("BEGIN; SELECT pg_notify('index:tip', 'block_42'); COMMIT").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        rx2.clear()
+        sim_recv_all(c2, mut rx2)
+        assert !sim_has_frame_containing(rx2.view_of(), 'A', "block_42") // still inside BEGIN!
+
+        // c2 commits -> deferred NotificationResponse ('A') arrives immediately (and NO aborted_msg)!
+        std.sys.Net.send(c2, sim_pg_build_query("COMMIT").view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        rx2.clear()
+        sim_recv_all(c2, mut rx2)
+        assert sim_has_frame_containing(rx2.view_of(), 'A', "index:tip")
+        assert sim_has_frame_containing(rx2.view_of(), 'A', "block_42")
+        assert !sim_has_frame_containing(rx2.view_of(), 'A', "aborted_msg")
+
+        // 6. Pipelined Simple Queries + pg_stat_activity visibility
+        rx1.clear()
+        let pipe = std.bytes.Bytes.with_capacity(256u64)
+        let q_p1 = sim_pg_build_query("SELECT count(*)::int AS active_conns FROM pg_stat_activity")
+        let q_p2 = sim_pg_build_query("SELECT pg_backend_pid()")
+        pipe.push_bytes(q_p1.view_of())
+        pipe.push_bytes(q_p2.view_of())
+        std.sys.Net.send(c1, pipe.view_of())?
+        sim_drive_reactor(mut reactor, 4u64, 1_000_000u64)?
+        sim_recv_all(c1, mut rx1)
+        assert sim_has_frame_containing(rx1.view_of(), 'D', "2")
+        assert sim_has_frame_containing(rx1.view_of(), 'C', "SELECT 1")
+    }
+}
+
+test "m3: pg_catalog 5-way JOIN, regex ~ / !~ / ~* / !~*, array @>, schemas, extensions & SET LOCAL" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("m3_cat.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        // 1. CREATE SCHEMA + CREATE EXTENSION (supported vs explicit 0A000!)
+        let _ = sql_exec(mut eng, mut s, "CREATE SCHEMA IF NOT EXISTS analytics")?
+        let _ = sql_exec(mut eng, mut s, "CREATE EXTENSION IF NOT EXISTS pgcrypto")?
+        let unsup_ext: bool = try {
+            let _ = sql_exec(mut eng, mut s, "CREATE EXTENSION postgis")?
+            false
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate == "0A000",
+            _ => ?,
+        }
+        assert unsup_ext
+
+        // 2. Create tables in public & analytics schemas + indexes + constraints
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE public.contracts (contract_id text PRIMARY KEY, declared_traits text[] NOT NULL DEFAULT '{}'::text[], abi_status text NOT NULL DEFAULT 'pending')")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE analytics.metrics (id bigint PRIMARY KEY, name text NOT NULL)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO public.contracts (contract_id, declared_traits, abi_status) VALUES ('SP1.token', ARRAY['sip-010', 'ownable'], 'fetched'), ('SP2.nft', ARRAY['sip-009'], 'pending')")?
+
+        // 3. Array containment @> + ORDER BY expression (contracts.ts pattern!)
+        let arr_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT contract_id FROM public.contracts WHERE declared_traits @> ARRAY['sip-010'] ORDER BY (abi_status = 'pending') DESC, contract_id ASC",
+        )?
+        assert arr_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(arr_q[0u64], 0u64, 0u64) == "SP1.token"
+
+        // 4. Kysely-style 5-way pg_catalog JOIN + regex ~ / !~ / ~* / !~* + has_schema_privilege!
+        let k_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT n.nspname, c.relname, a.attname, t.typname, d.adbin
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+             JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+             LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+             WHERE c.relkind = 'r'
+               AND n.nspname !~ '^pg_'
+               AND n.nspname ~* '^PUBLIC|ANALYTICS$'
+               AND has_schema_privilege(n.nspname, 'USAGE')
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY n.nspname ASC, c.relname ASC, a.attnum ASC",
+        )?
+        assert k_q[0u64].rows.len() == 5u64 // 2 cols in analytics.metrics + 3 cols in public.contracts
+        assert query_result_cell_text(k_q[0u64], 0u64, 0u64) == "analytics"
+        assert query_result_cell_text(k_q[0u64], 0u64, 1u64) == "metrics"
+        assert query_result_cell_text(k_q[0u64], 2u64, 0u64) == "public"
+        assert query_result_cell_text(k_q[0u64], 2u64, 1u64) == "contracts"
+        assert query_result_cell_text(k_q[0u64], 4u64, 4u64) == "pending"
+
+        // 5. Built-in helpers: quote_ident, to_regclass, col_description, pg_get_serial_sequence, current_schema
+        let h_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT quote_ident('simple'), quote_ident('My\"Col'), to_regclass('public.contracts'), to_regclass('public.nope'), col_description(123, 1), pg_get_serial_sequence('contracts', 'id'), current_schema()",
+        )?
+        assert query_result_cell_text(h_q[0u64], 0u64, 0u64) == "simple"
+        assert query_result_cell_text(h_q[0u64], 0u64, 1u64) == "\"My\"\"Col\""
+        assert query_result_cell_text(h_q[0u64], 0u64, 2u64) == "public.contracts"
+        assert query_result_is_null(h_q[0u64], 0u64, 3u64)
+        assert query_result_is_null(h_q[0u64], 0u64, 4u64)
+        assert query_result_is_null(h_q[0u64], 0u64, 5u64)
+        assert query_result_cell_text(h_q[0u64], 0u64, 6u64) == "public"
+
+        // 6. SET / SET LOCAL / SHOW GUC restoration on transaction end
+        let _ = sql_exec(mut eng, mut s, "SET lock_timeout = '250ms'")?
+        let sh1: Vec<QueryResult> = sql_exec(mut eng, mut s, "SHOW lock_timeout")?
+        assert query_result_cell_text(sh1[0u64], 0u64, 0u64) == "250ms"
+        let _ = sql_exec(mut eng, mut s, "BEGIN")?
+        let _ = sql_exec(mut eng, mut s, "SET LOCAL lock_timeout = '10ms'")?
+        let sh2: Vec<QueryResult> = sql_exec(mut eng, mut s, "SHOW lock_timeout")?
+        assert query_result_cell_text(sh2[0u64], 0u64, 0u64) == "10ms"
+        let _ = sql_exec(mut eng, mut s, "COMMIT")?
+        let sh3: Vec<QueryResult> = sql_exec(mut eng, mut s, "SHOW lock_timeout")?
+        assert query_result_cell_text(sh3[0u64], 0u64, 0u64) == "250ms"
+
+        // 7. ReDoS linear-time proof on pathological regex `(a+)+b` against 40 'a's
+        assert !sql_regex_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "(a+)+b", false)?
+        assert sql_regex_match("Hello_World_123", "^[a-z]+_[a-z]+_\\d+$", true)?
+        assert !sql_regex_match("Hello_World_123", "^[a-z]+_[a-z]+_\\d+$", false)?
     }
 }

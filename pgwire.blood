@@ -1,14 +1,19 @@
 namespace vein
 
 // ===========================================================================
-// Vein M2a PostgreSQL Wire v3 Server (pgwire.blood)
-// - Zero-temp-alloc framing directly into `out` (4-byte BE length patching)
-// - Smart Describe('S')/'P': ParameterDescription + RowDescription OR NoData
-// - Extended Execute NEVER emits RowDescription (only Simple Query & Describe)
-// - Binary & text Bind parameter decoding by OID (08P01 on malformed Bind)
-// - Binary & text DataRow encoding honoring Bind result_formats
-// - Named & unnamed portals, max_rows PortalSuspended ('s'), Close('S'/'P')
-// - Structured ErrorResponse (S/V/C/M/D/H/t/c/n) & skip_until_sync
+// Vein M3 Non-Blocking std.sys.Poll Reactor & PostgreSQL Wire v3 Server
+// (pgwire.blood)
+// - Single-owner non-blocking Poll + TimerHeap + send_from reactor (zero Mutex!)
+// - Linear connection slab (`Vec.new_linear<Option<Conn>>`, O(1) dispatch,
+//   slot_gen check, max_conns = 1024 -> 53300 too_many_connections)
+// - Exact accept sequence: set_nonblocking(listener, true) -> accept_nonblocking
+// - Incremental framing with 4 KiB initial rx/tx buffers, shrink-on-drain (>64 KiB),
+//   16 MiB slow-reader disconnect cap, never reaps idle LISTEN/leader sockets
+// - Poll-tick WAL group commit: ONE Fs.sync per tick BEFORE any client ack flush
+// - Unpredictable random secret_key per connection; CancelRequest validates (pid, secret)
+// - Non-blocking advisory lock parking, deadlock 40P01, lock_timeout 55P03,
+//   and transactional LISTEN/NOTIFY ('A') push with deferred tx-boundary delivery
+// - Factorable `PgReactor` runs identically under live OS Poll AND `std.sim.NetEnv`!
 // ===========================================================================
 
 const PG_SSL_REQUEST: u32 = 80877103u32
@@ -16,6 +21,17 @@ const PG_CANCEL_REQUEST: u32 = 80877102u32
 const PG_PROTO_V3: u32 = 196608u32
 const PG_MAX_PREPARED_STMTS: u64 = 1024u64
 const PG_EPOCH_DIFF_US: i64 = 946_684_800_000_000i64 // 2000-01-01 - 1970-01-01 in us
+
+pub const PG_MAX_CONNS: u64 = 1024u64
+const PG_INIT_BUF_CAP: u64 = 4096u64
+const PG_SHRINK_THRESHOLD: u64 = 65536u64
+const PG_MAX_FRAME_BYTES: u64 = 16_777_216u64
+const PG_MAX_TX_BACKPRESSURE: u64 = 16_777_216u64
+
+const TIMER_KIND_LOCK: u64 = 0u64
+const TIMER_KIND_STMT: u64 = 1u64
+const TIMER_KIND_IDLE_TX: u64 = 2u64
+const TIMERS_PER_CONN: u64 = 3u64
 
 // ---------------------------------------------------------------------------
 // 1. Zero-Temp-Alloc Frame Builders (Patch Length In-Place Into `out`)
@@ -62,6 +78,14 @@ fn write_ready(mut out: std.bytes.Bytes, status: TxStatus) {
         .Aborted => 'E',
     }
     out.push_byte(code)
+    end_pg_frame(mut out, lo)
+}
+
+fn write_notification_response(mut out: std.bytes.Bytes, sender_pid: u32, channel: str, payload: str) {
+    let lo: u64 = begin_pg_frame(mut out, 'A')
+    out.push_u32_be(sender_pid)
+    push_cstr(mut out, channel)
+    push_cstr(mut out, payload)
     end_pg_frame(mut out, lo)
 }
 
@@ -119,7 +143,6 @@ fn col_result_fmt(fmts: [u16], col_idx: u64) -> u16 {
     0u16
 }
 
-/// Writes `RowDescription ('T')` directly into `out` honoring result format codes.
 fn write_row_description(mut out: std.bytes.Bytes, cols: [QueryColumn], result_fmts: [u16]) {
     let lo: u64 = begin_pg_frame(mut out, 'T')
     out.push_u16_be(cols.len.to_u16())
@@ -135,8 +158,6 @@ fn write_row_description(mut out: std.bytes.Bytes, cols: [QueryColumn], result_f
     end_pg_frame(mut out, lo)
 }
 
-/// Writes one `DataRow ('D')` directly into `out` (zero temporary `Bytes` allocation!),
-/// supporting both PG text (`fmt == 0`) and PG binary (`fmt == 1`) encodings from `DynVal`.
 pub fn write_data_row(mut out: std.bytes.Bytes, cols: [QueryColumn], row: [DynVal], result_fmts: [u16]) {
     let lo: u64 = begin_pg_frame(mut out, 'D')
     let ncols: u64 = row.len
@@ -199,7 +220,7 @@ fn write_dyn_val_binary(mut out: std.bytes.Bytes, v: DynVal, type_oid: i32) {
         }
         .Jsonb(s) => {
             out.push_u32_be((1u64 + s.len()).to_u32())
-            out.push_byte(1u8) // PG jsonb binary format version 1
+            out.push_byte(1u8)
             out.push_str(s)
         }
         other => {
@@ -220,7 +241,6 @@ fn write_command_complete(mut out: std.bytes.Bytes, tag: str) {
     }
 }
 
-/// Simple Query ('Q') result writer: emits RowDescription ('T') + DataRows ('D') + CommandComplete ('C').
 fn write_simple_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
     let empty_fmts: Vec<u16> = []
     if res.columns.len() > 0u64 {
@@ -233,21 +253,8 @@ fn write_simple_query_result(mut out: std.bytes.Bytes, res: QueryResult) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Wire Message Readers & Strict Binary/Text Parameter Decoders
+// 2. Wire Message Decoders (Parse / Bind / Binary Params)
 // ---------------------------------------------------------------------------
-
-fn recv_exact(fd: std.os.Fd, want: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    buf.clear()
-    let got: u64 = 0u64
-    while got < want {
-        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, want - got)?
-        if n == 0u64 {
-            return false
-        }
-        got += n
-    }
-    true
-}
 
 fn cstr_from_slice(data: [u8]) -> str {
     let end: u64 = data.len
@@ -270,7 +277,6 @@ fn load_u64_be(data: [u8], off: u64) -> u64 {
     (hi << 32u64) | lo
 }
 
-/// Parses PG Wire v3 `Parse ('P')` into `(stmt_name, sql, client_param_oids)`.
 pub fn parse_parse_message(raw: [u8]) -> (str, str, Vec<u32>) fails { SqlError } {
     let sname: str = cstr_from_slice(raw)
     let pos: u64 = sname.len() + 1u64
@@ -294,7 +300,6 @@ pub fn parse_parse_message(raw: [u8]) -> (str, str, Vec<u32>) fails { SqlError }
     (sname, qstr, oids)
 }
 
-/// Decodes one binary PG parameter strictly according to its resolved OID (fails `08P01` on invalid width).
 pub fn decode_binary_param(slice: [u8], oid: u32) -> DynVal fails { SqlError } {
     if oid == 16u32 {
         if slice.len != 1u64 { fail SqlError { sqlstate: "08P01", message: "invalid binary bool length", hint: "" } }
@@ -365,7 +370,6 @@ pub fn decode_binary_param(slice: [u8], oid: u32) -> DynVal fails { SqlError } {
         }
         return .Array(out)
     }
-    // Text / fallback binary UTF-8
     let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
     let .Ok(s) = s_res else { return .Bytes(slice.to_vec()) }
     .Text(s)
@@ -379,7 +383,6 @@ pub struct ParsedBind {
     pub result_fmts: Vec<u16>
 }
 
-/// Strictly parses PG Wire v3 `Bind ('B')` message (returns `08P01` on any truncation/invalid format code).
 pub fn parse_bind_strict(raw: [u8]) -> ParsedBind fails { SqlError } {
     let portal: str = cstr_from_slice(raw)
     let pos: u64 = portal.len() + 1u64
@@ -456,7 +459,6 @@ pub fn parse_bind_strict(raw: [u8]) -> ParsedBind fails { SqlError } {
     ParsedBind { portal_name: portal, stmt_name, param_fmts, raw_params, result_fmts }
 }
 
-/// Decodes parsed Bind parameters into typed `DynVal`s using the statement's resolved OIDs.
 pub fn decode_bind_params(pb: ParsedBind, resolved_oids: [u32]) -> Vec<DynVal> fails { SqlError } {
     let n: u64 = pb.raw_params.len()
     let out: Vec<DynVal> = Vec.with_capacity(n)
@@ -485,7 +487,7 @@ pub fn decode_bind_params(pb: ParsedBind, resolved_oids: [u32]) -> Vec<DynVal> f
 }
 
 // ---------------------------------------------------------------------------
-// 3. Prepared Statement & Portal Entries + Connection Loop
+// 3. Linear Connection State & Reactor Types
 // ---------------------------------------------------------------------------
 
 struct PreparedEntry {
@@ -503,515 +505,1209 @@ struct PortalEntry {
     next_row: u64
 }
 
-fn describe_under_lock(
-    shared_eng: std.sync.Mutex<VeinEngine>,
-    sess: SessionState,
-    entry: PreparedEntry,
-) -> (Vec<u32>, Vec<QueryColumn>) {
-    shared_eng.with { eng =>
-        sql_describe_stmt(eng, sess, entry.stmts, entry.arena, entry.client_oids, entry.max_param)
-    }
+@derive(std.Eq)
+enum ConnPhase {
+    Startup,
+    Ready,
+    WaitingForLock {
+        is_simple: bool,
+        col_name: str,
+        col_oid: i32,
+        result_fmts: Vec<u16>,
+    },
+    Closing,
 }
 
-fn exec_parsed_under_lock(
-    shared_eng: std.sync.Mutex<VeinEngine>,
-    mut sess: SessionState,
-    stmts: Vec<Stmt>,
-    arena: ExprArena,
-    params: Vec<DynVal>,
-    allow_implicit_tx: bool,
-) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    shared_eng.with { mut eng =>
-        let r: Result<Vec<QueryResult>, SqlError> = try {
-            let v: Vec<QueryResult> = sql_exec_parsed(mut eng, mut sess, stmts, arena, params, allow_implicit_tx)?
-            Result.Ok(v)
-        } catch {
-            SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
-                Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
-            }
-            _ => ?,
-        }
-        r
-    }
+linear struct Conn {
+    fd: std.os.Fd
+    conn_idx: u32
+    slot_gen: u32
+    phase: ConnPhase
+    rx_buf: std.bytes.Bytes
+    rx_off: u64
+    rx_peak: u64
+    tx_buf: std.bytes.Bytes
+    tx_off: u64
+    tx_peak: u64
+    want_writable: bool
+    close_after_flush: bool
+    sess: SessionState
+    prepared: std.SecureMap<str, PreparedEntry>
+    portals: std.SecureMap<str, PortalEntry>
+    scratch_arena: ExprArena
+    skip_until_sync: bool
+    deferred_notifies: Vec<PendingNotify>
+    last_query: str
 }
 
-fn exec_simple_under_lock(
-    shared_eng: std.sync.Mutex<VeinEngine>,
-    mut sess: SessionState,
-    query: str,
-    mut scratch_arena: ExprArena,
-) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    shared_eng.with { mut eng =>
-        let r: Result<Vec<QueryResult>, SqlError> = try {
-            let v: Vec<QueryResult> = sql_exec_with_arena(mut eng, mut sess, query, [], mut scratch_arena, true)?
-            Result.Ok(v)
-        } catch {
-            SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
-                Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
-            }
-            _ => ?,
-        }
-        r
-    }
+fn conn_close_raw(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
 }
 
-fn handle_pg_connection(
-    fd: std.os.Fd,
-    shared_eng: std.sync.Mutex<VeinEngine>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    let hdr = std.bytes.Bytes.with_capacity(16u64)
-    let body = std.bytes.Bytes.with_capacity(4096u64)
-    let out = std.bytes.Bytes.with_capacity(4096u64)
+fn conn_token(conn_idx: u32, slot_gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: (slot_gen.to_u64() << 32u64) | (conn_idx.to_u64() + 1u64) }
+}
 
-    let sess: SessionState = session_new()
-    defer {
-        if sess.active_tx_id is .Some(tid) {
-            shared_eng.with { mut eng =>
-                engine_tx_rollback(mut eng, tid)
-            }
-        }
-    }
+fn timer_slot_of(conn_idx: u32, kind: u64) -> u64 {
+    conn_idx.to_u64() * TIMERS_PER_CONN + kind
+}
 
-    // 1. Handshake
-    let startup_err: Option<str> = .None
-    loop (attempts: u64 = 0u64) {
-        if attempts >= 2u64 { return }
-        if !recv_exact(fd, 8u64, mut hdr)? { return }
-        let msg_len: u64 = std.bytes.load_u32_be(hdr.view_of(), 0u64).to_u64()
-        let code: u32 = std.bytes.load_u32_be(hdr.view_of(), 4u64)
+fn gen_secret_key() -> u32 needs { std.sys.Random } {
+    let bs: Vec<u8> = (try std.sys.Random.bytes(4u64)).ok() ?? [0x56u8, 0x45u8, 0x49u8, 0x4Eu8]
+    let k: u32 = (bs[0u64].to_u32() << 24u32)
+        | (bs[1u64].to_u32() << 16u32)
+        | (bs[2u64].to_u32() << 8u32)
+        | bs[3u64].to_u32()
+    if k == 0u32 { 0x5645_494Eu32 } else { k }
+}
 
-        if code == PG_SSL_REQUEST {
-            let no_ssl = std.bytes.Bytes.with_capacity(1u64)
-            no_ssl.push_byte('N')
-            std.sys.Net.send(fd, no_ssl.view_of())?
-            continue(attempts + 1u64)
-        }
-        if code == PG_CANCEL_REQUEST {
-            return
-        }
-        if code != PG_PROTO_V3 || msg_len < 8u64 || msg_len > 65536u64 {
-            return
-        }
-        let rem: u64 = msg_len - 8u64
-        if rem > 0u64 {
-            if !recv_exact(fd, rem, mut body)? { return }
-            let raw: [u8] = body.view_of()
-            let pos: u64 = 0u64
-            while pos < raw.len {
-                if raw[pos] == 0u8 { break }
-                let k: str = cstr_from_slice(raw[pos..raw.len])
-                pos += k.len() + 1u64
-                if pos >= raw.len { break }
-                let v: str = cstr_from_slice(raw[pos..raw.len])
-                pos += v.len() + 1u64
-                if k == "database" && v != "postgres" && v != "main" {
-                    let resolved: Option<u32> = shared_eng.with { mut eng =>
-                        (try engine_resolve_branch(eng, v)).ok()
-                    }
-                    if resolved is .Some(bid) {
-                        sess.branch_name = v
-                        sess.branch_id = bid
-                    } else {
-                        startup_err = .Some("database \"$v\" does not exist")
-                    }
-                }
-            }
-        }
-        break
-    }
-
-    if startup_err is .Some(msg) {
-        out.clear()
-        write_error(mut out, "3D000", msg, "")
-        std.sys.Net.send(fd, out.view_of())?
-        return
-    }
-
-    // Send AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery
-    out.clear()
-    let auth_lo: u64 = begin_pg_frame(mut out, 'R')
-    out.push_u32_be(0u32)
-    end_pg_frame(mut out, auth_lo)
-    write_param_status(mut out, "server_version", "18.0 (vein 0.3.0)")
-    write_param_status(mut out, "client_encoding", "UTF8")
-    write_param_status(mut out, "server_encoding", "UTF8")
-    write_param_status(mut out, "standard_conforming_strings", "on")
-    write_param_status(mut out, "integer_datetimes", "on")
-    write_param_status(mut out, "TimeZone", "UTC")
-    write_param_status(mut out, "DateStyle", "ISO, MDY")
-    let bkd_lo: u64 = begin_pg_frame(mut out, 'K')
-    out.push_u32_be(1u32)
-    out.push_u32_be(0x5645_494Eu32)
-    end_pg_frame(mut out, bkd_lo)
-    write_ready(mut out, sess.tx_status)
-    std.sys.Net.send(fd, out.view_of())?
-
-    // 2. Main PG Wire v3 Query Loop
+fn conn_new(
+    move fd: std.os.Fd,
+    conn_idx: u32,
+    slot_gen: u32,
+    pid: u32,
+    secret_key: u32,
+) -> Conn needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
     let prepared: std.SecureMap<str, PreparedEntry> = std.SecureMap.new()?
     let portals: std.SecureMap<str, PortalEntry> = std.SecureMap.new()?
-    let scratch_arena: ExprArena = expr_arena_with_capacity(64u64)
-    let skip_until_sync: bool = false
-    out.clear()
+    Conn {
+        fd: move fd,
+        conn_idx,
+        slot_gen,
+        phase: .Startup,
+        rx_buf: std.bytes.Bytes.with_capacity(PG_INIT_BUF_CAP),
+        rx_off: 0u64,
+        rx_peak: PG_INIT_BUF_CAP,
+        tx_buf: std.bytes.Bytes.with_capacity(PG_INIT_BUF_CAP),
+        tx_off: 0u64,
+        tx_peak: PG_INIT_BUF_CAP,
+        want_writable: false,
+        close_after_flush: false,
+        sess: session_new_with_id(conn_idx, pid, secret_key),
+        prepared,
+        portals,
+        scratch_arena: expr_arena_with_capacity(64u64),
+        skip_until_sync: false,
+        deferred_notifies: [],
+        last_query: "",
+    }
+}
 
-    while true {
-        if !recv_exact(fd, 5u64, mut hdr)? { break }
-        let tag: u8 = hdr.view_of()[0u64]
-        let msg_len: u64 = std.bytes.load_u32_be(hdr.view_of(), 1u64).to_u64()
-        if msg_len < 4u64 || msg_len > 16_777_216u64 {
-            write_error(mut out, "08P01", "invalid PG wire message length", "")
-            std.sys.Net.send(fd, out.view_of())?
-            break
+fn compact_rx_buf(mut c: Conn) {
+    let len: u64 = c.rx_buf.len()
+    if len > c.rx_peak { c.rx_peak = len }
+    if c.rx_off >= len {
+        c.rx_off = 0u64
+        if c.rx_peak > PG_SHRINK_THRESHOLD {
+            c.rx_buf = std.bytes.Bytes.with_capacity(PG_INIT_BUF_CAP)
+            c.rx_peak = PG_INIT_BUF_CAP
+        } else {
+            c.rx_buf.clear()
         }
-        let payload_len: u64 = msg_len - 4u64
-        body.clear()
-        if payload_len > 0u64 {
-            if !recv_exact(fd, payload_len, mut body)? { break }
-        }
+        return
+    }
+    if c.rx_off > 4096u64 && c.rx_off >= len / 2u64 {
+        let rem: u64 = len - c.rx_off
+        let cap: u64 = if rem < PG_INIT_BUF_CAP { PG_INIT_BUF_CAP } else { rem }
+        let fresh = std.bytes.Bytes.with_capacity(cap)
+        fresh.push_bytes(c.rx_buf.view_of()[c.rx_off..len])
+        c.rx_buf = move fresh
+        c.rx_off = 0u64
+        c.rx_peak = cap
+    }
+}
 
-        if tag == 'X' {
-            break
-        } else if tag == 'S' {
-            skip_until_sync = false
-            write_ready(mut out, sess.tx_status)
-            std.sys.Net.send(fd, out.view_of())?
-            out.clear()
-        } else if tag == 'H' {
-            if !out.is_empty() {
-                std.sys.Net.send(fd, out.view_of())?
-                out.clear()
-            }
-        } else if skip_until_sync && (tag == 'P' || tag == 'B' || tag == 'D' || tag == 'E' || tag == 'C') {
-            continue
-        } else if tag == 'Q' {
-            skip_until_sync = false
-            let query: str = cstr_from_slice(body.view_of())
-            let exec_res: Result<Vec<QueryResult>, SqlError> = exec_simple_under_lock(shared_eng, mut sess, query, mut scratch_arena)?
-            match exec_res {
-                .Ok(list) => {
-                    if list.len() == 0u64 {
-                        write_empty_frame(mut out, 'I')
-                    } else {
-                        for i in 0..list.len() {
-                            write_simple_query_result(mut out, list[i])
-                        }
-                    }
-                }
-                .Err(se) => {
-                    write_sql_error(mut out, se)
-                }
-            }
-            write_ready(mut out, sess.tx_status)
-            std.sys.Net.send(fd, out.view_of())?
-            out.clear()
-        } else if tag == 'P' {
-            let p_res: Result<(str, str, Vec<u32>), SqlError> = try parse_parse_message(body.view_of())
-            match p_res {
-                .Err(se) => {
-                    skip_until_sync = true
-                    write_sql_error(mut out, se)
-                }
-                .Ok((sname, qstr, client_oids)) => {
-                    if prepared.len() >= PG_MAX_PREPARED_STMTS && !prepared.contains(sname) {
-                        skip_until_sync = true
-                        write_error(mut out, "53200", "prepared statement cache limit (1024) exceeded", "close unused statements")
-                        continue
-                    }
-                    let parsed_res: Result<ParsedScript, SqlError> = try parse_sql(qstr)
-                    match parsed_res {
-                        .Ok(ps) => {
-                            let mp: u16 = lex_max_param(qstr)
-                            prepared.insert(sname, PreparedEntry {
-                                stmts: ps.stmts,
-                                arena: ps.arena,
-                                client_oids,
-                                max_param: mp,
-                            })
-                            write_empty_frame(mut out, '1')
-                        }
-                        .Err(se) => {
-                            skip_until_sync = true
-                            if sess.tx_status == .Active { sess.tx_status = .Aborted }
-                            write_sql_error(mut out, se)
-                        }
-                    }
-                }
-            }
-        } else if tag == 'B' {
-            let pb_res: Result<ParsedBind, SqlError> = try parse_bind_strict(body.view_of())
-            match pb_res {
-                .Err(se) => {
-                    skip_until_sync = true
-                    write_sql_error(mut out, se)
-                }
-                .Ok(pb) => {
-                    match prepared.get_view(pb.stmt_name) {
-                        .None => {
-                            skip_until_sync = true
-                            write_error(mut out, "26000", "prepared statement '${pb.stmt_name}' does not exist", "")
-                        }
-                        .Some(entry) => {
-                            let (resolved_oids, _) = describe_under_lock(shared_eng, sess, entry)
-                            let dec_res: Result<Vec<DynVal>, SqlError> = try decode_bind_params(pb, resolved_oids.view_of())
-                            match dec_res {
-                                .Err(se) => {
-                                    skip_until_sync = true
-                                    write_sql_error(mut out, se)
-                                }
-                                .Ok(params) => {
-                                    portals.insert(pb.portal_name.clone(), PortalEntry {
-                                        stmt_name: pb.stmt_name.clone(),
-                                        params,
-                                        result_fmts: pb.result_fmts,
-                                        cached_res: .None,
-                                        next_row: 0u64,
-                                    })
-                                    write_empty_frame(mut out, '2')
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if tag == 'D' {
-            let raw: [u8] = body.view_of()
-            if raw.len < 1u64 {
-                skip_until_sync = true
-                write_error(mut out, "08P01", "malformed Describe message", "")
-                continue
-            }
-            let kind: u8 = raw[0u64]
-            let target_name: str = if raw.len > 1u64 { cstr_from_slice(raw[1u64..raw.len]) } else { "" }
-            if kind == 'S' {
-                match prepared.get_view(target_name) {
-                    .None => {
-                        skip_until_sync = true
-                        write_error(mut out, "26000", "prepared statement '$target_name' does not exist", "")
-                    }
-                    .Some(entry) => {
-                        let (p_oids, res_cols) = describe_under_lock(shared_eng, sess, entry)
-                        // ParameterDescription ('t')
-                        let pd_lo: u64 = begin_pg_frame(mut out, 't')
-                        out.push_u16_be(p_oids.len().to_u16())
-                        for i in 0..p_oids.len() {
-                            out.push_u32_be(p_oids[i])
-                        }
-                        end_pg_frame(mut out, pd_lo)
-
-                        // RowDescription ('T') OR NoData ('n')
-                        if res_cols.len() > 0u64 {
-                            let empty_fmts: Vec<u16> = []
-                            write_row_description(mut out, res_cols.view_of(), empty_fmts.view_of())
-                        } else {
-                            write_empty_frame(mut out, 'n')
-                        }
-                    }
-                }
-            } else if kind == 'P' {
-                match portals.get_view(target_name) {
-                    .None => {
-                        skip_until_sync = true
-                        write_error(mut out, "34000", "portal '$target_name' does not exist", "")
-                    }
-                    .Some(portal) => match prepared.get_view(portal.stmt_name) {
-                        .None => {
-                            skip_until_sync = true
-                            write_error(mut out, "26000", "prepared statement '${portal.stmt_name}' does not exist", "")
-                        }
-                        .Some(entry) => {
-                            let (_, res_cols) = describe_under_lock(shared_eng, sess, entry)
-                            if res_cols.len() > 0u64 {
-                                write_row_description(mut out, res_cols.view_of(), portal.result_fmts.view_of())
-                            } else {
-                                write_empty_frame(mut out, 'n')
-                            }
-                        }
-                    },
-                }
-            } else {
-                skip_until_sync = true
-                write_error(mut out, "08P01", "invalid Describe target kind", "")
-            }
-        } else if tag == 'E' {
-            let raw: [u8] = body.view_of()
-            let portal_name: str = cstr_from_slice(raw)
-            let mpos: u64 = portal_name.len() + 1u64
-            let max_rows: u64 = if mpos + 4u64 <= raw.len {
-                std.bytes.load_u32_be(raw, mpos).to_u64()
-            } else {
-                0u64
-            }
-            let .Some(portal) = portals.remove(portal_name) else {
-                skip_until_sync = true
-                write_error(mut out, "34000", "portal '$portal_name' does not exist", "")
-                continue
-            }
-            // Execute statement once on first Execute, or resume suspended portal!
-            let res_opt: Option<QueryResult> = match portal.cached_res {
-                .Some(cr) => .Some(cr),
-                .None => match prepared.get_view(portal.stmt_name) {
-                    .None => {
-                        skip_until_sync = true
-                        write_error(mut out, "26000", "prepared statement '${portal.stmt_name}' does not exist", "")
-                        .None
-                    }
-                    .Some(entry) => {
-                        let exec_res: Result<Vec<QueryResult>, SqlError> = exec_parsed_under_lock(
-                            shared_eng,
-                            mut sess,
-                            entry.stmts,
-                            entry.arena,
-                            portal.params,
-                            false,
-                        )?
-                        match exec_res {
-                            .Ok(list) => {
-                                if list.len() == 0u64 {
-                                    .Some(QueryResult { tag: "", columns: [], rows: [] })
-                                } else {
-                                    // Emit any intermediate non-final statements, keep last for streaming
-                                    for k in 0..(list.len() - 1u64) {
-                                        for r in 0..list[k].rows.len() {
-                                            write_data_row(mut out, list[k].columns.view_of(), list[k].rows[r].view_of(), portal.result_fmts.view_of())
-                                        }
-                                        write_command_complete(mut out, list[k].tag)
-                                    }
-                                    let last_r: QueryResult = list.pop() catch {
-                                        NotFound => QueryResult { tag: "", columns: [], rows: [] },
-                                    }
-                                    .Some(move last_r)
-                                }
-                            }
-                            .Err(se) => {
-                                skip_until_sync = true
-                                write_sql_error(mut out, se)
-                                .None
-                            }
-                        }
-                    }
-                },
-            }
-
-            if res_opt is .Some(qres) {
-                // Extended Execute NEVER emits RowDescription ('T') — only DataRow ('D') + ('s' | 'C')!
-                let total_rows: u64 = qres.rows.len()
-                let start_r: u64 = portal.next_row
-                let end_r: u64 = if max_rows > 0u64 && start_r + max_rows < total_rows {
-                    start_r + max_rows
-                } else {
-                    total_rows
-                }
-                for r in start_r..end_r {
-                    write_data_row(mut out, qres.columns.view_of(), qres.rows[r].view_of(), portal.result_fmts.view_of())
-                }
-                if end_r < total_rows {
-                    write_empty_frame(mut out, 's') // PortalSuspended
-                    portals.insert(portal_name, PortalEntry {
-                        stmt_name: portal.stmt_name,
-                        params: portal.params,
-                        result_fmts: portal.result_fmts,
-                        cached_res: .Some(qres),
-                        next_row: end_r,
-                    })
-                } else {
-                    write_command_complete(mut out, qres.tag)
-                    portals.insert(portal_name, PortalEntry {
-                        stmt_name: portal.stmt_name,
-                        params: portal.params,
-                        result_fmts: portal.result_fmts,
-                        cached_res: .None,
-                        next_row: total_rows,
-                    })
-                }
-            }
-        } else if tag == 'C' {
-            let raw: [u8] = body.view_of()
-            if raw.len > 1u64 {
-                let kind: u8 = raw[0u64]
-                let cname: str = cstr_from_slice(raw[1u64..raw.len])
-                if kind == 'S' {
-                    let _ = prepared.remove(cname)
-                } else if kind == 'P' {
-                    let _ = portals.remove(cname)
-                }
-            }
-            write_empty_frame(mut out, '3')
+fn drain_or_shrink_tx_buf(mut c: Conn) {
+    let len: u64 = c.tx_buf.len()
+    if len > c.tx_peak { c.tx_peak = len }
+    if c.tx_off >= len {
+        c.tx_off = 0u64
+        if c.tx_peak > PG_SHRINK_THRESHOLD {
+            c.tx_buf = std.bytes.Bytes.with_capacity(PG_INIT_BUF_CAP)
+            c.tx_peak = PG_INIT_BUF_CAP
+        } else {
+            c.tx_buf.clear()
         }
     }
 }
 
-fn pg_worker_loop(
-    ch: std.sync.Channel<std.os.Fd>,
-    shared_eng: std.sync.Mutex<VeinEngine>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+fn sync_conn_poll_interest(
+    mut poller: std.sys.Poller,
+    mut c: Conn,
+) needs { std.sys.Poll } {
+    let need_w: bool = c.tx_off < c.tx_buf.len()
+    if need_w == c.want_writable { return }
+    let interest: std.sys.Interest = if need_w {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let _ = try std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), conn_token(c.conn_idx, c.slot_gen), interest)
+    c.want_writable = need_w
+}
+
+fn flush_deferred_notifies_if_idle(mut c: Conn) {
+    if c.sess.tx_status != .Idle || c.deferred_notifies.len() == 0u64 { return }
+    let list: Vec<PendingNotify> = std.mem.take(mut c.deferred_notifies)
+    for i in 0..list.len() {
+        let pn: PendingNotify = list[i]
+        write_notification_response(mut c.tx_buf, pn.sender_pid, pn.channel, pn.payload)
+    }
+}
+
+fn sync_idle_tx_timer(mut timers: std.sys.TimerHeap, c: Conn) needs { std.sys.Clock } {
+    let slot: u64 = timer_slot_of(c.conn_idx, TIMER_KIND_IDLE_TX)
+    if c.sess.tx_status != .Idle && c.sess.idle_in_tx_timeout_ms > 0u64 {
+        let due: u64 = std.sys.Clock.now() + c.sess.idle_in_tx_timeout_ms * 1_000_000u64
+        timers.set(slot, .Some(due))
+    } else {
+        timers.set(slot, .None)
+    }
+}
+
+pub linear struct PgReactor {
+    pub listener: std.os.Fd
+    pub poller: std.sys.Poller
+    pub timers: std.sys.TimerHeap
+    pub eng: VeinEngine
+    pub locks: LockManager
+    pub notify: NotifyManager
+    pub conns: Vec<Option<Conn>>
+    pub free_slots: Vec<u32>
+    pub slot_gens: Vec<u32>
+    pub live_conns: u64
+    pub next_pid: u32
+    pub events: Vec<std.sys.PollEvent>
+}
+
+pub fn reactor_open(
+    move listener: std.os.Fd,
+    move eng: VeinEngine,
+) -> PgReactor needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    errdefer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try engine_close(move eng)
+    }
+    // Exact non-blocking accept order: set_nonblocking(listener, true) BEFORE Poll.register_fd!
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+    let notify: NotifyManager = notify_manager_new()?
+    eng.group_commit_active = eng.durability == .Sync
+    PgReactor {
+        listener: move listener,
+        poller,
+        timers: std.sys.TimerHeap.new(),
+        eng: move eng,
+        locks: lock_manager_new(),
+        notify,
+        conns: Vec.new_linear<Option<Conn>>(),
+        free_slots: [],
+        slot_gens: [],
+        live_conns: 0u64,
+        next_pid: 1u32,
+        events: Vec.with_capacity(128u64),
+    }
+}
+
+pub fn reactor_close(move r: PgReactor) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let PgReactor { listener, poller, eng, conns, .. } = move r
+    let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with(move conns) { move slot =>
+        match move slot {
+            .Some(c) => conn_close_raw(move c),
+            .None => (),
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    let _ = try engine_close(move eng)
+}
+
+fn reactor_put_slot(mut r: PgReactor, idx: u64, move val: Option<Conn>) needs { std.sys.Net } {
+    let old: Option<Conn> = std.mem.replace(mut r.conns[idx], move val)
+    match move old {
+        .Some(c) => conn_close_raw(move c),
+        .None => (),
+    }
+}
+
+fn reactor_snapshot_sessions(r: PgReactor, move cur_opt: Option<ActiveSessionSnap>) -> Vec<ActiveSessionSnap> {
+    let out: Vec<ActiveSessionSnap> = Vec.with_capacity(r.live_conns)
+    if move cur_opt is .Some(cs) {
+        out.push(move cs)
+    }
+    for i in 0..r.conns.len() {
+        if r.conns[i] is .Some(c) {
+            let st_s: str = match c.sess.tx_status {
+                .Idle => "idle",
+                .Active => "idle in transaction",
+                .Aborted => "idle in transaction (aborted)",
+            }
+            out.push(ActiveSessionSnap {
+                branch_id: c.sess.branch_id,
+                datname: c.sess.branch_name.clone(),
+                pid: c.sess.pid,
+                application_name: c.sess.application_name.clone(),
+                state: st_s,
+                query: c.last_query.clone(),
+            })
+        }
+    }
+    out
+}
+
+fn reactor_apply_cancel_request(
+    mut r: PgReactor,
+    target_pid: u32,
+    target_secret: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..r.conns.len() {
+        let matches_target: bool = match r.conns[i] {
+            .Some(c) => c.sess.pid == target_pid && c.sess.secret_key == target_secret,
+            .None => false,
+        }
+        if !matches_target { continue }
+        let slot: Option<Conn> = std.mem.replace(mut r.conns[i], .None)
+        let .Some(c) = move slot else { return }
+        if c.phase is .WaitingForLock { is_simple, .. } {
+            lock_cancel_waiter(mut r.locks, c.sess.pid)
+            r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .None)
+            if c.sess.tx_status == .Active {
+                c.sess.tx_status = .Aborted
+            }
+            write_error(mut c.tx_buf, "57014", "canceling statement due to user request", "")
+            if is_simple {
+                flush_deferred_notifies_if_idle(mut c)
+                write_ready(mut c.tx_buf, c.sess.tx_status)
+            } else {
+                c.skip_until_sync = true
+            }
+            c.phase = .Ready
+            sync_idle_tx_timer(mut r.timers, c)
+            sync_conn_poll_interest(mut r.poller, mut c)
+        }
+        reactor_put_slot(mut r, i, .Some(move c))
+        return
+    }
+}
+
+fn reactor_wake_conn(mut r: PgReactor, conn_idx: u32) needs { std.sys.Poll, std.sys.Clock, std.sys.Net } {
+    let idx: u64 = conn_idx.to_u64()
+    if idx >= r.conns.len() { return }
+    let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
+    let .Some(c) = move slot else { return }
+    if c.phase is .WaitingForLock { is_simple, col_name, col_oid, result_fmts } {
+        r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .None)
+        let cols: Vec<QueryColumn> = [QueryColumn { name: col_name.clone(), type_oid: col_oid }]
+        let row: Vec<DynVal> = [.Text("")]
+        if is_simple {
+            let empty_fmts: Vec<u16> = []
+            write_row_description(mut c.tx_buf, cols.view_of(), empty_fmts.view_of())
+            write_data_row(mut c.tx_buf, cols.view_of(), row.view_of(), empty_fmts.view_of())
+            write_command_complete(mut c.tx_buf, "SELECT 1")
+            flush_deferred_notifies_if_idle(mut c)
+            write_ready(mut c.tx_buf, c.sess.tx_status)
+        } else {
+            write_data_row(mut c.tx_buf, cols.view_of(), row.view_of(), result_fmts.view_of())
+            write_command_complete(mut c.tx_buf, "SELECT 1")
+        }
+        c.phase = .Ready
+        sync_idle_tx_timer(mut r.timers, c)
+        sync_conn_poll_interest(mut r.poller, mut c)
+    }
+    reactor_put_slot(mut r, idx, .Some(move c))
+}
+
+fn reactor_dispatch_notifies(
+    mut r: PgReactor,
+    mut cur_conn: Conn,
+    notifies: Vec<PendingNotify>,
+) needs { std.sys.Poll, std.sys.Net } {
+    for ni in 0..notifies.len() {
+        let pn: PendingNotify = notifies[ni]
+        let subs: Vec<u32> = notify_subscribers(r.notify, pn.branch_id, pn.channel)
+        for si in 0..subs.len() {
+            let sub_idx: u32 = subs[si]
+            if sub_idx == cur_conn.conn_idx {
+                if cur_conn.deferred_notifies.len() < MAX_DEFERRED_NOTIFIES {
+                    cur_conn.deferred_notifies.push(PendingNotify {
+                        branch_id: pn.branch_id,
+                        channel: pn.channel.clone(),
+                        payload: pn.payload.clone(),
+                        sender_pid: pn.sender_pid,
+                    })
+                }
+                continue
+            }
+            let sidx: u64 = sub_idx.to_u64()
+            if sidx >= r.conns.len() { continue }
+            let slot: Option<Conn> = std.mem.replace(mut r.conns[sidx], .None)
+            let .Some(sc) = move slot else { continue }
+            if sc.sess.tx_status == .Idle {
+                write_notification_response(mut sc.tx_buf, pn.sender_pid, pn.channel, pn.payload)
+                sync_conn_poll_interest(mut r.poller, mut sc)
+            } else if sc.deferred_notifies.len() < MAX_DEFERRED_NOTIFIES {
+                sc.deferred_notifies.push(PendingNotify {
+                    branch_id: pn.branch_id,
+                    channel: pn.channel.clone(),
+                    payload: pn.payload.clone(),
+                    sender_pid: pn.sender_pid,
+                })
+            }
+            reactor_put_slot(mut r, sidx, .Some(move sc))
+        }
+    }
+}
+
+fn reactor_apply_rt_effects(
+    mut r: PgReactor,
+    mut c: Conn,
+    move rt: ExecRuntime,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Net } {
+    for i in 0..rt.applied_listen_ops.len() {
+        match rt.applied_listen_ops[i] {
+            .Listen(ch) => notify_listen(mut r.notify, c.conn_idx, c.sess.branch_id, ch),
+            .Unlisten(ch) => notify_unlisten(mut r.notify, c.conn_idx, c.sess.branch_id, ch),
+            .UnlistenAll => notify_unlisten_all(mut r.notify, c.conn_idx),
+        }
+    }
+    if rt.emitted_notifies.len() > 0u64 {
+        reactor_dispatch_notifies(mut r, mut c, rt.emitted_notifies)
+    }
+    for i in 0..rt.woken_conns.len() {
+        let wc: u32 = rt.woken_conns[i]
+        if wc != c.conn_idx {
+            reactor_wake_conn(mut r, wc)
+        }
+    }
+}
+
+fn reactor_cleanup_conn(mut r: PgReactor, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idx: u32 = c.conn_idx
+    let pid: u32 = c.sess.pid
+    let _ = try std.sys.Poll.deregister_fd(mut r.poller, c.fd.borrow())
+    r.timers.set(timer_slot_of(idx, TIMER_KIND_LOCK), .None)
+    r.timers.set(timer_slot_of(idx, TIMER_KIND_STMT), .None)
+    r.timers.set(timer_slot_of(idx, TIMER_KIND_IDLE_TX), .None)
+    if c.sess.active_tx_id is .Some(tid) {
+        engine_tx_rollback(mut r.eng, tid)
+    }
+    notify_unlisten_all(mut r.notify, idx)
+    let woken: Vec<u32> = lock_release_all_for_pid(mut r.locks, pid)
+    conn_close_raw(move c)
+    if r.live_conns > 0u64 { r.live_conns -= 1u64 }
+    let idx_u: u64 = idx.to_u64()
+    if idx_u < r.slot_gens.len() {
+        r.slot_gens[idx_u] += 1u32
+    }
+    r.free_slots.push(idx)
+    for i in 0..woken.len() {
+        reactor_wake_conn(mut r, woken[i])
+    }
+}
+
+fn reactor_accept_ready(mut r: PgReactor) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     while true {
-        let recv_r = try ch.recv()
-        let .Ok(cfd) = recv_r else { break }
-        let _handled: bool = try {
-            handle_pg_connection(cfd, shared_eng)?
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(r.listener)
+        let .Ok(cfd) = move acc_res else {
+            break
+        }
+        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+        if r.live_conns >= PG_MAX_CONNS {
+            let rej = std.bytes.Bytes.with_capacity(128u64)
+            write_error(mut rej, "53300", "sorry, too many clients already (max 1024)", "")
+            let _ = try std.sys.Net.send_from(cfd, rej, 0u64)
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        let pid: u32 = r.next_pid
+        r.next_pid += 1u32
+        let secret: u32 = gen_secret_key()
+
+        let slot_idx: u32 = if r.free_slots.len() > 0u64 {
+            r.free_slots.pop() catch { NotFound => 0u32 }
+        } else {
+            let fresh: u32 = r.conns.len().to_u32()
+            Vec.push_linear(mut r.conns, .None)
+            r.slot_gens.push(1u32)
+            fresh
+        }
+        let sgen: u32 = r.slot_gens[slot_idx.to_u64()]
+        let reg_ok: bool = try {
+            std.sys.Poll.register_fd(mut r.poller, cfd.borrow(), conn_token(slot_idx, sgen), std.sys.Interest.of(.Readable))?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        std.sys.Net.close_quiet(move cfd)
+        if !reg_ok {
+            std.sys.Net.close_quiet(move cfd)
+            r.free_slots.push(slot_idx)
+            continue
+        }
+        let conn_res: Result<Conn, std.sys.IoError> = try conn_new(move cfd, slot_idx, sgen, pid, secret)
+        match move conn_res {
+            .Ok(c) => {
+                reactor_put_slot(mut r, slot_idx.to_u64(), .Some(move c))
+                r.live_conns += 1u64
+            }
+            .Err(_) => {
+                r.free_slots.push(slot_idx)
+            }
+        }
     }
+}
+
+fn process_startup_frame(
+    mut r: PgReactor,
+    mut c: Conn,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let avail: u64 = c.rx_buf.len() - c.rx_off
+    if avail < 8u64 { return false }
+    let raw_all: [u8] = c.rx_buf.view_of()
+    let msg_len: u64 = std.bytes.load_u32_be(raw_all, c.rx_off).to_u64()
+    let code: u32 = std.bytes.load_u32_be(raw_all, c.rx_off + 4u64)
+
+    if code == PG_SSL_REQUEST {
+        if msg_len != 8u64 {
+            c.phase = .Closing
+            return false
+        }
+        c.rx_off += 8u64
+        c.tx_buf.push_byte('N')
+        return true
+    }
+
+    if code == PG_CANCEL_REQUEST {
+        if msg_len != 16u64 {
+            c.phase = .Closing
+            return false
+        }
+        if avail < 16u64 { return false }
+        let target_pid: u32 = std.bytes.load_u32_be(raw_all, c.rx_off + 8u64)
+        let target_secret: u32 = std.bytes.load_u32_be(raw_all, c.rx_off + 12u64)
+        c.rx_off += 16u64
+        reactor_apply_cancel_request(mut r, target_pid, target_secret)
+        c.phase = .Closing
+        return false
+    }
+
+    if code != PG_PROTO_V3 || msg_len < 8u64 || msg_len > 65536u64 {
+        c.phase = .Closing
+        return false
+    }
+    if avail < msg_len { return false }
+
+    let startup_err: Option<str> = .None
+    let body_start: u64 = c.rx_off + 8u64
+    let body_end: u64 = c.rx_off + msg_len
+    let pos: u64 = body_start
+    while pos < body_end {
+        if raw_all[pos] == 0u8 { break }
+        let k: str = cstr_from_slice(raw_all[pos..body_end])
+        pos += k.len() + 1u64
+        if pos >= body_end { break }
+        let v: str = cstr_from_slice(raw_all[pos..body_end])
+        pos += v.len() + 1u64
+        if k == "database" && v != "postgres" && v != "main" {
+            let resolved: Option<u32> = (try engine_resolve_branch(r.eng, v)).ok()
+            if resolved is .Some(bid) {
+                c.sess.branch_name = v
+                c.sess.branch_id = bid
+            } else {
+                startup_err = .Some("database \"$v\" does not exist")
+            }
+        } else if k != "user" && k != "database" && k != "client_encoding" {
+            // Capture StartupMessage GUCs (application_name, lock_timeout, statement_timeout, search_path, TimeZone, ...)
+            let _ = try session_set_guc(mut c.sess, false, k, v)
+        }
+    }
+    c.rx_off = body_end
+
+    if startup_err is .Some(msg) {
+        write_error(mut c.tx_buf, "3D000", msg, "")
+        c.close_after_flush = true
+        return false
+    }
+
+    let auth_lo: u64 = begin_pg_frame(mut c.tx_buf, 'R')
+    c.tx_buf.push_u32_be(0u32)
+    end_pg_frame(mut c.tx_buf, auth_lo)
+    write_param_status(mut c.tx_buf, "server_version", "18.0 (vein 0.4.0)")
+    write_param_status(mut c.tx_buf, "client_encoding", "UTF8")
+    write_param_status(mut c.tx_buf, "server_encoding", "UTF8")
+    write_param_status(mut c.tx_buf, "standard_conforming_strings", "on")
+    write_param_status(mut c.tx_buf, "integer_datetimes", "on")
+    write_param_status(mut c.tx_buf, "TimeZone", c.sess.timezone)
+    write_param_status(mut c.tx_buf, "DateStyle", "ISO, MDY")
+    write_param_status(mut c.tx_buf, "application_name", c.sess.application_name)
+    let bkd_lo: u64 = begin_pg_frame(mut c.tx_buf, 'K')
+    c.tx_buf.push_u32_be(c.sess.pid)
+    c.tx_buf.push_u32_be(c.sess.secret_key)
+    end_pg_frame(mut c.tx_buf, bkd_lo)
+    write_ready(mut c.tx_buf, c.sess.tx_status)
+    c.phase = .Ready
+    true
+}
+
+fn process_ready_frame(
+    mut r: PgReactor,
+    mut c: Conn,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let avail: u64 = c.rx_buf.len() - c.rx_off
+    if avail < 5u64 { return false }
+    let raw_all: [u8] = c.rx_buf.view_of()
+    let tag: u8 = raw_all[c.rx_off]
+    let msg_len: u64 = std.bytes.load_u32_be(raw_all, c.rx_off + 1u64).to_u64()
+    if msg_len < 4u64 || msg_len > PG_MAX_FRAME_BYTES {
+        write_error(mut c.tx_buf, "08P01", "invalid PG wire message length", "")
+        c.close_after_flush = true
+        return false
+    }
+    let frame_total: u64 = 1u64 + msg_len
+    if avail < frame_total { return false }
+    let payload: Vec<u8> = raw_all[(c.rx_off + 5u64)..(c.rx_off + frame_total)].to_vec()
+    c.rx_off += frame_total
+    let raw: [u8] = payload.view_of()
+
+    if tag == 'X' {
+        c.phase = .Closing
+        return false
+    }
+    if tag == 'S' {
+        c.skip_until_sync = false
+        flush_deferred_notifies_if_idle(mut c)
+        write_ready(mut c.tx_buf, c.sess.tx_status)
+        sync_idle_tx_timer(mut r.timers, c)
+        return true
+    }
+    if tag == 'H' {
+        return true
+    }
+    if c.skip_until_sync && (tag == 'P' || tag == 'B' || tag == 'D' || tag == 'E' || tag == 'C') {
+        return true
+    }
+
+    if tag == 'Q' {
+        c.skip_until_sync = false
+        let query: str = cstr_from_slice(raw)
+        c.last_query = query.clone()
+        let cur_snap = ActiveSessionSnap {
+            branch_id: c.sess.branch_id,
+            datname: c.sess.branch_name.clone(),
+            pid: c.sess.pid,
+            application_name: c.sess.application_name.clone(),
+            state: "active",
+            query: query.clone(),
+        }
+        let snaps: Vec<ActiveSessionSnap> = reactor_snapshot_sessions(r, move .Some(move cur_snap))
+        let rt: ExecRuntime = exec_runtime_new()
+        let exec_res: Result<Vec<QueryResult>, SqlError> = try {
+            let v: Vec<QueryResult> = sql_exec_with_arena_rt(
+                mut r.eng,
+                mut c.sess,
+                mut r.locks,
+                snaps.view_of(),
+                query,
+                [],
+                mut c.scratch_arena,
+                true,
+                mut rt,
+            )?
+            Result.Ok(v)
+        } catch {
+            SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
+                Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
+            }
+            std.sys.IoError { .. } => {
+                Result.Err(SqlError { sqlstate: "58030", message: "WAL I/O error", hint: "" })
+            }
+        }
+        if rt.parked_on_lock {
+            c.phase = .WaitingForLock {
+                is_simple: true,
+                col_name: rt.parked_col_name.clone(),
+                col_oid: rt.parked_col_oid,
+                result_fmts: [],
+            }
+            if c.sess.lock_timeout_ms > 0u64 {
+                let due: u64 = std.sys.Clock.now() + c.sess.lock_timeout_ms * 1_000_000u64
+                r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .Some(due))
+            }
+            return false
+        }
+        reactor_apply_rt_effects(mut r, mut c, move rt)
+        match exec_res {
+            .Ok(list) => {
+                if list.len() == 0u64 {
+                    write_empty_frame(mut c.tx_buf, 'I')
+                } else {
+                    for i in 0..list.len() {
+                        write_simple_query_result(mut c.tx_buf, list[i])
+                    }
+                }
+            }
+            .Err(se) => write_sql_error(mut c.tx_buf, se),
+        }
+        flush_deferred_notifies_if_idle(mut c)
+        write_ready(mut c.tx_buf, c.sess.tx_status)
+        sync_idle_tx_timer(mut r.timers, c)
+        return true
+    }
+
+    if tag == 'P' {
+        let p_res: Result<(str, str, Vec<u32>), SqlError> = try parse_parse_message(raw)
+        match p_res {
+            .Err(se) => {
+                c.skip_until_sync = true
+                write_sql_error(mut c.tx_buf, se)
+            }
+            .Ok((sname, qstr, client_oids)) => {
+                if c.prepared.len() >= PG_MAX_PREPARED_STMTS && !c.prepared.contains(sname) {
+                    c.skip_until_sync = true
+                    write_error(mut c.tx_buf, "53200", "prepared statement cache limit (1024) exceeded", "close unused statements")
+                    return true
+                }
+                let parsed_res: Result<ParsedScript, SqlError> = try parse_sql(qstr)
+                match parsed_res {
+                    .Ok(ps) => {
+                        let mp: u16 = lex_max_param(qstr)
+                        c.prepared.insert(sname, PreparedEntry {
+                            stmts: ps.stmts,
+                            arena: ps.arena,
+                            client_oids,
+                            max_param: mp,
+                        })
+                        write_empty_frame(mut c.tx_buf, '1')
+                    }
+                    .Err(se) => {
+                        c.skip_until_sync = true
+                        if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
+                        write_sql_error(mut c.tx_buf, se)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    if tag == 'B' {
+        let pb_res: Result<ParsedBind, SqlError> = try parse_bind_strict(raw)
+        match pb_res {
+            .Err(se) => {
+                c.skip_until_sync = true
+                write_sql_error(mut c.tx_buf, se)
+            }
+            .Ok(pb) => {
+                match c.prepared.get_view(pb.stmt_name) {
+                    .None => {
+                        c.skip_until_sync = true
+                        write_error(mut c.tx_buf, "26000", "prepared statement '${pb.stmt_name}' does not exist", "")
+                    }
+                    .Some(entry) => {
+                        let (resolved_oids, _) = sql_describe_stmt(
+                            r.eng,
+                            c.sess,
+                            entry.stmts,
+                            entry.arena,
+                            entry.client_oids,
+                            entry.max_param,
+                        )
+                        let dec_res: Result<Vec<DynVal>, SqlError> = try decode_bind_params(pb, resolved_oids.view_of())
+                        match dec_res {
+                            .Err(se) => {
+                                c.skip_until_sync = true
+                                write_sql_error(mut c.tx_buf, se)
+                            }
+                            .Ok(params) => {
+                                c.portals.insert(pb.portal_name.clone(), PortalEntry {
+                                    stmt_name: pb.stmt_name.clone(),
+                                    params,
+                                    result_fmts: pb.result_fmts,
+                                    cached_res: .None,
+                                    next_row: 0u64,
+                                })
+                                write_empty_frame(mut c.tx_buf, '2')
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    if tag == 'D' {
+        if raw.len < 1u64 {
+            c.skip_until_sync = true
+            write_error(mut c.tx_buf, "08P01", "malformed Describe message", "")
+            return true
+        }
+        let kind: u8 = raw[0u64]
+        let target_name: str = if raw.len > 1u64 { cstr_from_slice(raw[1u64..raw.len]) } else { "" }
+        if kind == 'S' {
+            match c.prepared.get_view(target_name) {
+                .None => {
+                    c.skip_until_sync = true
+                    write_error(mut c.tx_buf, "26000", "prepared statement '$target_name' does not exist", "")
+                }
+                .Some(entry) => {
+                    let (p_oids, res_cols) = sql_describe_stmt(
+                        r.eng,
+                        c.sess,
+                        entry.stmts,
+                        entry.arena,
+                        entry.client_oids,
+                        entry.max_param,
+                    )
+                    let pd_lo: u64 = begin_pg_frame(mut c.tx_buf, 't')
+                    c.tx_buf.push_u16_be(p_oids.len().to_u16())
+                    for i in 0..p_oids.len() { c.tx_buf.push_u32_be(p_oids[i]) }
+                    end_pg_frame(mut c.tx_buf, pd_lo)
+                    if res_cols.len() > 0u64 {
+                        let empty_fmts: Vec<u16> = []
+                        write_row_description(mut c.tx_buf, res_cols.view_of(), empty_fmts.view_of())
+                    } else {
+                        write_empty_frame(mut c.tx_buf, 'n')
+                    }
+                }
+            }
+        } else if kind == 'P' {
+            match c.portals.get_view(target_name) {
+                .None => {
+                    c.skip_until_sync = true
+                    write_error(mut c.tx_buf, "34000", "portal '$target_name' does not exist", "")
+                }
+                .Some(portal) => match c.prepared.get_view(portal.stmt_name) {
+                    .None => {
+                        c.skip_until_sync = true
+                        write_error(mut c.tx_buf, "26000", "prepared statement '${portal.stmt_name}' does not exist", "")
+                    }
+                    .Some(entry) => {
+                        let (_, res_cols) = sql_describe_stmt(
+                            r.eng,
+                            c.sess,
+                            entry.stmts,
+                            entry.arena,
+                            entry.client_oids,
+                            entry.max_param,
+                        )
+                        if res_cols.len() > 0u64 {
+                            write_row_description(mut c.tx_buf, res_cols.view_of(), portal.result_fmts.view_of())
+                        } else {
+                            write_empty_frame(mut c.tx_buf, 'n')
+                        }
+                    }
+                },
+            }
+        } else {
+            c.skip_until_sync = true
+            write_error(mut c.tx_buf, "08P01", "invalid Describe target kind", "")
+        }
+        return true
+    }
+
+    if tag == 'E' {
+        let portal_name: str = cstr_from_slice(raw)
+        let mpos: u64 = portal_name.len() + 1u64
+        let max_rows: u64 = if mpos + 4u64 <= raw.len {
+            std.bytes.load_u32_be(raw, mpos).to_u64()
+        } else {
+            0u64
+        }
+        let .Some(portal) = c.portals.remove(portal_name) else {
+            c.skip_until_sync = true
+            write_error(mut c.tx_buf, "34000", "portal '$portal_name' does not exist", "")
+            return true
+        }
+        let res_opt: Option<QueryResult> = match portal.cached_res {
+            .Some(cr) => .Some(cr),
+            .None => match c.prepared.get_view(portal.stmt_name) {
+                .None => {
+                    c.skip_until_sync = true
+                    write_error(mut c.tx_buf, "26000", "prepared statement '${portal.stmt_name}' does not exist", "")
+                    .None
+                }
+                .Some(entry) => {
+                    let cur_snap = ActiveSessionSnap {
+                        branch_id: c.sess.branch_id,
+                        datname: c.sess.branch_name.clone(),
+                        pid: c.sess.pid,
+                        application_name: c.sess.application_name.clone(),
+                        state: "active",
+                        query: "<extended>",
+                    }
+                    let snaps: Vec<ActiveSessionSnap> = reactor_snapshot_sessions(r, move .Some(move cur_snap))
+                    let rt: ExecRuntime = exec_runtime_new()
+                    let exec_res: Result<Vec<QueryResult>, SqlError> = try {
+                        let v: Vec<QueryResult> = sql_exec_parsed_rt(
+                            mut r.eng,
+                            mut c.sess,
+                            mut r.locks,
+                            snaps.view_of(),
+                            entry.stmts,
+                            entry.arena,
+                            portal.params,
+                            false,
+                            mut rt,
+                        )?
+                        Result.Ok(v)
+                    } catch {
+                        SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
+                            Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
+                        }
+                        std.sys.IoError { .. } => {
+                            Result.Err(SqlError { sqlstate: "58030", message: "WAL I/O error", hint: "" })
+                        }
+                    }
+                    if rt.parked_on_lock {
+                        c.phase = .WaitingForLock {
+                            is_simple: false,
+                            col_name: rt.parked_col_name.clone(),
+                            col_oid: rt.parked_col_oid,
+                            result_fmts: portal.result_fmts.slice(0u64, portal.result_fmts.len()),
+                        }
+                        if c.sess.lock_timeout_ms > 0u64 {
+                            let due: u64 = std.sys.Clock.now() + c.sess.lock_timeout_ms * 1_000_000u64
+                            r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .Some(due))
+                        }
+                        return false
+                    }
+                    reactor_apply_rt_effects(mut r, mut c, move rt)
+                    match exec_res {
+                        .Ok(list) => {
+                            if list.len() == 0u64 {
+                                .Some(QueryResult { tag: "", columns: [], rows: [] })
+                            } else {
+                                for k in 0..(list.len() - 1u64) {
+                                    for ri in 0..list[k].rows.len() {
+                                        write_data_row(mut c.tx_buf, list[k].columns.view_of(), list[k].rows[ri].view_of(), portal.result_fmts.view_of())
+                                    }
+                                    write_command_complete(mut c.tx_buf, list[k].tag)
+                                }
+                                let last_r: QueryResult = list.pop() catch {
+                                    NotFound => QueryResult { tag: "", columns: [], rows: [] },
+                                }
+                                .Some(move last_r)
+                            }
+                        }
+                        .Err(se) => {
+                            c.skip_until_sync = true
+                            write_sql_error(mut c.tx_buf, se)
+                            .None
+                        }
+                    }
+                }
+            },
+        }
+
+        if res_opt is .Some(qres) {
+            let total_rows: u64 = qres.rows.len()
+            let start_r: u64 = portal.next_row
+            let end_r: u64 = if max_rows > 0u64 && start_r + max_rows < total_rows {
+                start_r + max_rows
+            } else {
+                total_rows
+            }
+            for ri in start_r..end_r {
+                write_data_row(mut c.tx_buf, qres.columns.view_of(), qres.rows[ri].view_of(), portal.result_fmts.view_of())
+            }
+            if end_r < total_rows {
+                write_empty_frame(mut c.tx_buf, 's')
+                c.portals.insert(portal_name, PortalEntry {
+                    stmt_name: portal.stmt_name,
+                    params: portal.params,
+                    result_fmts: portal.result_fmts,
+                    cached_res: .Some(qres),
+                    next_row: end_r,
+                })
+            } else {
+                write_command_complete(mut c.tx_buf, qres.tag)
+                c.portals.insert(portal_name, PortalEntry {
+                    stmt_name: portal.stmt_name,
+                    params: portal.params,
+                    result_fmts: portal.result_fmts,
+                    cached_res: .None,
+                    next_row: total_rows,
+                })
+            }
+        }
+        return true
+    }
+
+    if tag == 'C' {
+        if raw.len > 1u64 {
+            let kind: u8 = raw[0u64]
+            let cname: str = cstr_from_slice(raw[1u64..raw.len])
+            if kind == 'S' {
+                let _ = c.prepared.remove(cname)
+            } else if kind == 'P' {
+                let _ = c.portals.remove(cname)
+            }
+        }
+        write_empty_frame(mut c.tx_buf, '3')
+        return true
+    }
+
+    true
+}
+
+fn reactor_handle_readable(
+    mut r: PgReactor,
+    idx: u64,
+    want_gen: u32,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if idx >= r.conns.len() || r.slot_gens[idx] != want_gen { return }
+    let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
+    let .Some(c) = move slot else { return }
+
+    // Drain available socket bytes non-blockingly until WouldBlock or EOF
+    let peer_eof: bool = false
+    while c.rx_buf.len() - c.rx_off < PG_MAX_FRAME_BYTES + 64u64 {
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx_buf, 65536u64)
+        match rr {
+            .Ok(0u64) => {
+                peer_eof = true
+                break
+            }
+            .Ok(_) => (),
+            .Err(ioe) => {
+                if ioe.kind == .WouldBlock { break }
+                if ioe.is_interrupted() { continue }
+                peer_eof = true
+                break
+            }
+        }
+    }
+
+    // Parse & dispatch complete frames while connection is active and not parked
+    while true {
+        if c.phase is .Startup {
+            if !process_startup_frame(mut r, mut c) { break }
+        } else if c.phase is .Ready {
+            if !process_ready_frame(mut r, mut c) { break }
+        } else {
+            break
+        }
+    }
+    compact_rx_buf(mut c)
+
+    // Slow-reader backpressure cap (> 16 MiB queued outbound)
+    if c.tx_buf.len() - c.tx_off > PG_MAX_TX_BACKPRESSURE {
+        c.phase = .Closing
+    }
+
+    if (c.phase is .Closing) || (peer_eof && c.tx_off >= c.tx_buf.len()) {
+        reactor_cleanup_conn(mut r, move c)
+        return
+    }
+    if peer_eof {
+        c.close_after_flush = true
+    }
+    sync_conn_poll_interest(mut r.poller, mut c)
+    reactor_put_slot(mut r, idx, .Some(move c))
+}
+
+fn reactor_flush_conn_tx(
+    mut r: PgReactor,
+    idx: u64,
+    want_gen: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if idx >= r.conns.len() || r.slot_gens[idx] != want_gen { return }
+    let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
+    let .Some(c) = move slot else { return }
+
+    let broken: bool = false
+    while c.tx_off < c.tx_buf.len() {
+        let sr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(c.fd, c.tx_buf, c.tx_off)
+        match sr {
+            .Ok(0u64) => break,
+            .Ok(n) => c.tx_off += n,
+            .Err(ioe) => {
+                if ioe.kind == .WouldBlock { break }
+                if ioe.is_interrupted() { continue }
+                broken = true
+                break
+            }
+        }
+    }
+    drain_or_shrink_tx_buf(mut c)
+
+    if broken || (c.close_after_flush && c.tx_off >= c.tx_buf.len()) {
+        reactor_cleanup_conn(mut r, move c)
+        return
+    }
+    sync_conn_poll_interest(mut r.poller, mut c)
+    reactor_put_slot(mut r, idx, .Some(move c))
+}
+
+fn reactor_handle_timer(
+    mut r: PgReactor,
+    tslot: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !r.timers.take_fired(tslot) { return }
+    let idx: u64 = tslot / TIMERS_PER_CONN
+    let kind: u64 = tslot % TIMERS_PER_CONN
+    if idx >= r.conns.len() { return }
+    let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
+    let .Some(c) = move slot else { return }
+
+    if kind == TIMER_KIND_LOCK {
+        if c.phase is .WaitingForLock { is_simple, .. } {
+            lock_cancel_waiter(mut r.locks, c.sess.pid)
+            if c.sess.tx_status == .Active {
+                c.sess.tx_status = .Aborted
+            }
+            write_error(mut c.tx_buf, "55P03", "canceling statement due to lock timeout", "")
+            if is_simple {
+                flush_deferred_notifies_if_idle(mut c)
+                write_ready(mut c.tx_buf, c.sess.tx_status)
+            } else {
+                c.skip_until_sync = true
+            }
+            c.phase = .Ready
+            sync_idle_tx_timer(mut r.timers, c)
+            sync_conn_poll_interest(mut r.poller, mut c)
+        }
+    } else if kind == TIMER_KIND_IDLE_TX {
+        if c.sess.tx_status != .Idle {
+            if c.sess.active_tx_id is .Some(tid) {
+                engine_tx_rollback(mut r.eng, tid)
+                c.sess.active_tx_id = .None
+            }
+            c.sess.tx_status = .Idle
+            let woken: Vec<u32> = lock_release_xact(mut r.locks, c.sess.pid)
+            write_error(mut c.tx_buf, "25P03", "terminating connection due to idle-in-transaction timeout", "")
+            c.close_after_flush = true
+            sync_conn_poll_interest(mut r.poller, mut c)
+            reactor_put_slot(mut r, idx, .Some(move c))
+            for i in 0..woken.len() { reactor_wake_conn(mut r, woken[i]) }
+            return
+        }
+    }
+
+    reactor_put_slot(mut r, idx, .Some(move c))
+}
+
+/// Runs ONE poll tick of the non-blocking reactor:
+/// 1. `Poll.wait_timers`
+/// 2. Accept new connections & process all ready client frames / timers
+/// 3. Poll-tick WAL group commit: issue ONE `Fs.sync(fd, .Stable)` BEFORE flushing ANY ack bytes!
+/// 4. Flush outbound `tx_buf` via `Net.send_from` for all connections with queued bytes!
+pub fn reactor_step(
+    mut r: PgReactor,
+    timeout_ns: Option<u64>,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    r.events.clear()
+    let n_ev: u64 = std.sys.Poll.wait_timers(mut r.poller, mut r.timers, mut r.events, timeout_ns) catch {
+        ioe => {
+            if ioe.is_interrupted() { return 0u64 }
+            fail ioe
+        }
+    }
+
+    // Collect events locally so recursive helpers can't collide with `r.events`
+    let evs: Vec<std.sys.PollEvent> = r.events.slice(0u64, r.events.len())
+
+    // Phase A: Handle readable/accept/hangup events & timers (may write WAL into OS buffer)
+    for i in 0..evs.len() {
+        let ev: std.sys.PollEvent = evs[i]
+        if std.sys.Token.timer_slot(ev.token) is .Some(tslot) {
+            reactor_handle_timer(mut r, tslot)
+            continue
+        }
+        let raw: u64 = ev.token.raw
+        if raw == 0u64 {
+            reactor_accept_ready(mut r)
+            continue
+        }
+        let idx: u64 = (raw & 0xFFFF_FFFFu64) - 1u64
+        let gen: u32 = (raw >> 32u64).to_u32()
+        if ev.readable || ev.hangup || ev.error {
+            reactor_handle_readable(mut r, idx, gen)
+        }
+    }
+
+    // Phase B: Poll-tick WAL group commit — ONE Fs.sync BEFORE any client receives ack bytes!
+    let sync_ok: bool = try {
+        engine_flush_group_sync(mut r.eng)?
+        true
+    } catch {
+        EngineError.WalFailure { .. } => false,
+        EngineError.BranchExists { .. } => false,
+        EngineError.BranchNotFound { .. } => false,
+        EngineError.CannotDropMain => false,
+        EngineError.CapacityExceeded => false,
+        EngineError.LockNotAvailable { .. } => false,
+        EngineError.ActiveTransaction => false,
+        EngineError.PlanContractViolation { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !sync_ok {
+        // Group fsync failed: WAL is poisoned; replace pending outbound frames with 58030!
+        for i in 0..r.conns.len() {
+            if r.conns[i] is .Some(_) {
+                let slot: Option<Conn> = std.mem.replace(mut r.conns[i], .None)
+                let .Some(c) = move slot else { continue }
+                if c.tx_off < c.tx_buf.len() {
+                    c.tx_buf.clear()
+                    c.tx_off = 0u64
+                    write_error(mut c.tx_buf, "58030", "WAL group fsync failed; writer poisoned", "")
+                    write_ready(mut c.tx_buf, c.sess.tx_status)
+                }
+                reactor_put_slot(mut r, i, .Some(move c))
+            }
+        }
+    }
+
+    // Phase C: Flush outbound tx_bufs via Net.send_from (both newly produced & writable-ready)
+    for i in 0..r.conns.len() {
+        let has_tx: bool = match r.conns[i] {
+            .Some(c) => c.tx_off < c.tx_buf.len(),
+            .None => false,
+        }
+        if has_tx {
+            let gen: u32 = r.slot_gens[i]
+            reactor_flush_conn_tx(mut r, i, gen)
+        }
+    }
+
+    n_ev
 }
 
 pub fn serve_pgwire(
     port: u16,
     wal_path: str,
     durability: DurabilityMode,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, EngineError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError } {
     let eng: VeinEngine = engine_open_mode(wal_path, durability)?
-    let shared_eng: std.sync.Mutex<VeinEngine> = std.sync.Mutex.new(move eng)
-    defer {
-        let final_eng: VeinEngine = std.sync.Mutex.into_inner(move shared_eng)
-        let _ = try engine_close(move final_eng)
-    }
-
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port,
     }
-    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
-    defer std.sys.Net.close_quiet(move listener)
-
-    let bound_port: u16 = std.sys.Net.local_port(listener)?
-    std.sys.Stdio.write_out("vein 0.4.0 listening on 127.0.0.1:$bound_port (PG wire v3 binary/text, smart Describe, WAL v2, flat-SoA CoW)\n")?
-    std.sys.Stdio.write_out("connect: psql -h 127.0.0.1 -p $bound_port -d main\n")?
-
-    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64u64)
-    defer {
-        std.sync.Channel.close_drain(move ch) { move cfd =>
-            std.sys.Net.close_quiet(move cfd)
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        ioe => {
+            let _ = try engine_close(move eng)
+            fail ioe
+        }
+    }
+    let bound_port: u16 = std.sys.Net.local_port(listener) catch {
+        ioe => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = try engine_close(move eng)
+            fail ioe
         }
     }
 
-    scope {
-        let w0 = fork { pg_worker_loop(ch, shared_eng) }
-        let w1 = fork { pg_worker_loop(ch, shared_eng) }
-        let w2 = fork { pg_worker_loop(ch, shared_eng) }
-        let w3 = fork { pg_worker_loop(ch, shared_eng) }
-        let w4 = fork { pg_worker_loop(ch, shared_eng) }
-        let w5 = fork { pg_worker_loop(ch, shared_eng) }
-        let w6 = fork { pg_worker_loop(ch, shared_eng) }
-        let w7 = fork { pg_worker_loop(ch, shared_eng) }
-        while true {
-            let acc_r = try std.sys.Net.accept(listener)
-            let .Ok(client) = acc_r else { break }
-            match ch.try_send(move client) {
-                .Ok(()) => (),
-                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
-            }
-        }
-        std.sync.Channel.close(ch)
-        std.tasks.Task.join_ok(move w0)
-        std.tasks.Task.join_ok(move w1)
-        std.tasks.Task.join_ok(move w2)
-        std.tasks.Task.join_ok(move w3)
-        std.tasks.Task.join_ok(move w4)
-        std.tasks.Task.join_ok(move w5)
-        std.tasks.Task.join_ok(move w6)
-        std.tasks.Task.join_ok(move w7)
+    let reactor: PgReactor = reactor_open(move listener, move eng)?
+    defer reactor_close(move reactor)
+
+    std.sys.Stdio.write_out("vein 0.4.0 listening on 127.0.0.1:$bound_port (Poll reactor, advisory locks, LISTEN/NOTIFY, pg_catalog, WAL v2)\n")?
+    std.sys.Stdio.write_out("connect: psql -h 127.0.0.1 -p $bound_port -d main\n")?
+
+    while true {
+        let _ = reactor_step(mut reactor, .None)?
     }
 }

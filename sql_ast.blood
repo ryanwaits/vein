@@ -118,6 +118,10 @@ pub enum BinOp {
     ILike,
     NotLike,
     NotILike,
+    RegexMatch,    // ~
+    RegexIMatch,   // ~*
+    RegexNotMatch, // !~
+    RegexNotIMatch,// !~*
     JsonGet,      // ->
     JsonGetText,  // ->>
     JsonContains, // @>
@@ -291,10 +295,16 @@ pub enum Stmt {
     Begin,
     Commit,
     Rollback,
-    SetGuc { name: str, val: str },
+    SetGuc { local: bool, name: str, val: str },
     Deallocate,
     Discard,
     Checkpoint,
+    Listen { channel: str },
+    Unlisten { channel: Option<str> },
+    Notify { channel: str, payload: Option<str> },
+    CreateSchema { if_not_exists: bool, name: str },
+    DropSchema { if_exists: bool, name: str },
+    CreateExtension { if_not_exists: bool, name: str },
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
     DropBranch { name: str },

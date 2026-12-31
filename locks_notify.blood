@@ -1,0 +1,534 @@
+namespace vein
+
+// ===========================================================================
+// Vein M3 Advisory Lock Manager (Wait-For Deadlock Detection) &
+// Transactional LISTEN/NOTIFY Registry (locks_notify.blood)
+// - 100% pure state machine (needs { std.sys.Random } only for SecureMap seed)
+// - Disjoint 1-arg (objsubid=1) & 2-arg (objsubid=2) advisory lock spaces
+// - Separate (session_holds, xact_holds) re-entrancy counters
+// - Wait-for graph cycle detection -> PG 40P01 (deadlock_detected)
+// - FIFO lock handoff on unlock / COMMIT / ROLLBACK / disconnect
+// - O(subscribers) branch-scoped LISTEN/NOTIFY via std.SecureMap
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Advisory Lock Types & Key Encoding (Exact PG classid/objid/objsubid)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash)
+pub struct AdvisoryLockKey {
+    pub branch_id: u32
+    pub objsubid: u8 // 1 = single int8 key, 2 = pair (int4, int4)
+    pub key: i64
+}
+
+pub fn advisory_key_1(branch_id: u32, key: i64) -> AdvisoryLockKey {
+    AdvisoryLockKey { branch_id, objsubid: 1u8, key }
+}
+
+pub fn advisory_key_2(branch_id: u32, k1: i32, k2: i32) -> AdvisoryLockKey {
+    let packed: u64 = (k1.to_u32().to_u64() << 32u64) | k2.to_u32().to_u64()
+    AdvisoryLockKey { branch_id, objsubid: 2u8, key: packed.to_i64() }
+}
+
+@derive(Copy, std.Eq)
+pub struct LockWaiter {
+    pub conn_idx: u32
+    pub pid: u32
+    pub is_xact: bool
+}
+
+pub struct AdvisoryLockEntry {
+    pub key: AdvisoryLockKey
+    pub holder_pid: u32
+    pub holder_conn: u32
+    pub session_holds: u32
+    pub xact_holds: u32
+    pub waiters: Vec<LockWaiter>
+}
+
+@derive(Copy, std.Eq)
+pub enum WaitTarget {
+    Advisory(AdvisoryLockKey),
+    BranchWrite(u32),
+}
+
+@derive(Copy, std.Eq)
+pub enum LockAcquireOutcome {
+    Acquired,
+    Parked,
+    Deadlock,
+}
+
+@derive(std.Eq)
+pub struct PgLockRow {
+    pub locktype: str
+    pub database_oid: i64
+    pub classid: i64
+    pub objid: i64
+    pub objsubid: i64
+    pub pid: i64
+    pub mode: str
+    pub granted: bool
+}
+
+pub struct LockManager {
+    pub locks: Map<AdvisoryLockKey, AdvisoryLockEntry>
+    pub waiting_on: Map<u32, WaitTarget>        // waiter_pid -> target
+    pub branch_holders: Map<u32, u32>           // branch_id -> holder_pid
+    pub branch_waiters: Map<u32, Vec<(u32, u32)>> // branch_id -> [(conn_idx, pid)]
+}
+
+pub fn lock_manager_new() -> LockManager {
+    LockManager {
+        locks: Map.new(),
+        waiting_on: Map.new(),
+        branch_holders: Map.new(),
+        branch_waiters: Map.new(),
+    }
+}
+
+fn wait_target_holder_pid(lm: LockManager, target: WaitTarget) -> u32 {
+    match target {
+        .Advisory(k) => match lm.locks.get_view(k) {
+            .Some(e) => e.holder_pid,
+            .None => 0u32,
+        },
+        .BranchWrite(bid) => lm.branch_holders.lookup(bid) ?? 0u32,
+    }
+}
+
+/// Walks the wait-for graph starting from `target`'s current holder to detect
+/// whether parking `waiter_pid` on `target` would form a cycle (PG 40P01).
+pub fn lock_would_deadlock(lm: LockManager, waiter_pid: u32, target: WaitTarget) -> bool {
+    let cur: u32 = wait_target_holder_pid(lm, target)
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps < 2048u64 {
+        if cur == waiter_pid {
+            return true
+        }
+        let .Some(next_target) = lm.waiting_on.lookup(cur) else {
+            return false
+        }
+        cur = wait_target_holder_pid(lm, next_target)
+        steps += 1u64
+    }
+    false
+}
+
+/// Non-blocking `pg_try_advisory_lock` / `pg_try_advisory_xact_lock`.
+pub fn lock_try_acquire(
+    mut lm: LockManager,
+    key: AdvisoryLockKey,
+    conn_idx: u32,
+    pid: u32,
+    is_xact: bool,
+) -> bool {
+    match lm.locks.remove(key) {
+        .None => {
+            lm.locks.insert(key, AdvisoryLockEntry {
+                key,
+                holder_pid: pid,
+                holder_conn: conn_idx,
+                session_holds: if is_xact { 0u32 } else { 1u32 },
+                xact_holds: if is_xact { 1u32 } else { 0u32 },
+                waiters: [],
+            })
+            true
+        }
+        .Some(entry) => {
+            if entry.holder_pid == pid {
+                let sh: u32 = if is_xact { entry.session_holds } else { entry.session_holds + 1u32 }
+                let xh: u32 = if is_xact { entry.xact_holds + 1u32 } else { entry.xact_holds }
+                lm.locks.insert(key, AdvisoryLockEntry {
+                    key,
+                    holder_pid: entry.holder_pid,
+                    holder_conn: entry.holder_conn,
+                    session_holds: sh,
+                    xact_holds: xh,
+                    waiters: entry.waiters,
+                })
+                true
+            } else {
+                lm.locks.insert(key, move entry)
+                false
+            }
+        }
+    }
+}
+
+/// Blocking `pg_advisory_lock` / `pg_advisory_xact_lock` with wait-for deadlock check.
+/// If another PID holds the lock and parking doesn't create a cycle, appends to FIFO waiters
+/// and returns `.Parked`. If a cycle would form, returns `.Deadlock` (caller emits `40P01`).
+pub fn lock_acquire_or_park(
+    mut lm: LockManager,
+    key: AdvisoryLockKey,
+    conn_idx: u32,
+    pid: u32,
+    is_xact: bool,
+) -> LockAcquireOutcome {
+    if lock_try_acquire(mut lm, key, conn_idx, pid, is_xact) {
+        return .Acquired
+    }
+    if lock_would_deadlock(lm, pid, .Advisory(key)) {
+        return .Deadlock
+    }
+    let .Some(entry) = lm.locks.remove(key) else {
+        let _ = lock_try_acquire(mut lm, key, conn_idx, pid, is_xact)
+        return .Acquired
+    }
+    entry.waiters.push(LockWaiter { conn_idx, pid, is_xact })
+    lm.locks.insert(key, move entry)
+    lm.waiting_on.insert(pid, .Advisory(key))
+    .Parked
+}
+
+/// Grants `entry` to the first waiter in FIFO order (if any) and returns the woken `conn_idx`.
+fn handoff_or_drop_entry(mut lm: LockManager, move entry: AdvisoryLockEntry) -> Option<u32> {
+    if entry.waiters.len() == 0u64 {
+        return .None
+    }
+    let next_w: LockWaiter = entry.waiters[0u64]
+    let rem: Vec<LockWaiter> = Vec.with_capacity(entry.waiters.len() - 1u64)
+    for i in 1..entry.waiters.len() {
+        rem.push(entry.waiters[i])
+    }
+    let _ = lm.waiting_on.remove(next_w.pid)
+    lm.locks.insert(entry.key, AdvisoryLockEntry {
+        key: entry.key,
+        holder_pid: next_w.pid,
+        holder_conn: next_w.conn_idx,
+        session_holds: if next_w.is_xact { 0u32 } else { 1u32 },
+        xact_holds: if next_w.is_xact { 1u32 } else { 0u32 },
+        waiters: move rem,
+    })
+    .Some(next_w.conn_idx)
+}
+
+/// `pg_advisory_unlock(key)`: decrements session hold count; hands off to next waiter if count hits 0.
+pub fn lock_unlock_session(
+    mut lm: LockManager,
+    key: AdvisoryLockKey,
+    pid: u32,
+) -> (bool, Option<u32>) {
+    let .Some(entry) = lm.locks.remove(key) else {
+        return (false, .None)
+    }
+    if entry.holder_pid != pid || entry.session_holds == 0u32 {
+        lm.locks.insert(key, move entry)
+        return (false, .None)
+    }
+    let new_sh: u32 = entry.session_holds - 1u32
+    if new_sh == 0u32 && entry.xact_holds == 0u32 {
+        let woken: Option<u32> = handoff_or_drop_entry(mut lm, move entry)
+        return (true, woken)
+    }
+    lm.locks.insert(key, AdvisoryLockEntry {
+        key,
+        holder_pid: entry.holder_pid,
+        holder_conn: entry.holder_conn,
+        session_holds: new_sh,
+        xact_holds: entry.xact_holds,
+        waiters: entry.waiters,
+    })
+    (true, .None)
+}
+
+/// `pg_advisory_unlock_all()`: releases all session-level holds for `pid` (preserving xact holds).
+pub fn lock_unlock_all_session(mut lm: LockManager, pid: u32) -> Vec<u32> {
+    let keys: Vec<AdvisoryLockKey> = lm.locks.keys_view().to_vec()
+    let woken: Vec<u32> = []
+    for i in 0..keys.len() {
+        let k: AdvisoryLockKey = keys[i]
+        let .Some(entry) = lm.locks.remove(k) else { continue }
+        if entry.holder_pid != pid || entry.session_holds == 0u32 {
+            lm.locks.insert(k, move entry)
+            continue
+        }
+        if entry.xact_holds == 0u32 {
+            if handoff_or_drop_entry(mut lm, move entry) is .Some(wconn) {
+                woken.push(wconn)
+            }
+        } else {
+            lm.locks.insert(k, AdvisoryLockEntry {
+                key: k,
+                holder_pid: entry.holder_pid,
+                holder_conn: entry.holder_conn,
+                session_holds: 0u32,
+                xact_holds: entry.xact_holds,
+                waiters: entry.waiters,
+            })
+        }
+    }
+    woken
+}
+
+/// Releases all transaction-level advisory holds for `pid` (on `COMMIT` or `ROLLBACK`).
+pub fn lock_release_xact(mut lm: LockManager, pid: u32) -> Vec<u32> {
+    let keys: Vec<AdvisoryLockKey> = lm.locks.keys_view().to_vec()
+    let woken: Vec<u32> = []
+    for i in 0..keys.len() {
+        let k: AdvisoryLockKey = keys[i]
+        let .Some(entry) = lm.locks.remove(k) else { continue }
+        if entry.holder_pid != pid || entry.xact_holds == 0u32 {
+            lm.locks.insert(k, move entry)
+            continue
+        }
+        if entry.session_holds == 0u32 {
+            if handoff_or_drop_entry(mut lm, move entry) is .Some(wconn) {
+                woken.push(wconn)
+            }
+        } else {
+            lm.locks.insert(k, AdvisoryLockEntry {
+                key: k,
+                holder_pid: entry.holder_pid,
+                holder_conn: entry.holder_conn,
+                session_holds: entry.session_holds,
+                xact_holds: 0u32,
+                waiters: entry.waiters,
+            })
+        }
+    }
+    woken
+}
+
+/// Cancels a parked waiter (due to `lock_timeout`, `CancelRequest`, or disconnect).
+pub fn lock_cancel_waiter(mut lm: LockManager, pid: u32) {
+    let .Some(target) = lm.waiting_on.remove(pid) else { return }
+    match target {
+        .Advisory(k) => {
+            if lm.locks.remove(k) is .Some(entry) {
+                let kept: Vec<LockWaiter> = Vec.with_capacity(entry.waiters.len())
+                for i in 0..entry.waiters.len() {
+                    if entry.waiters[i].pid != pid {
+                        kept.push(entry.waiters[i])
+                    }
+                }
+                lm.locks.insert(k, AdvisoryLockEntry {
+                    key: k,
+                    holder_pid: entry.holder_pid,
+                    holder_conn: entry.holder_conn,
+                    session_holds: entry.session_holds,
+                    xact_holds: entry.xact_holds,
+                    waiters: move kept,
+                })
+            }
+        }
+        .BranchWrite(bid) => {
+            if lm.branch_waiters.remove(bid) is .Some(ws) {
+                let kept: Vec<(u32, u32)> = Vec.with_capacity(ws.len())
+                for i in 0..ws.len() {
+                    if ws[i].1 != pid { kept.push(ws[i]) }
+                }
+                if kept.len() > 0u64 {
+                    lm.branch_waiters.insert(bid, move kept)
+                }
+            }
+        }
+    }
+}
+
+/// Tracks branch write-lock ownership for wait-for deadlock detection & parking.
+pub fn lock_note_branch_write_holder(mut lm: LockManager, branch_id: u32, pid: u32) {
+    lm.branch_holders.insert(branch_id, pid)
+}
+
+/// Parks a connection waiting on a branch write lock (with wait-for deadlock check).
+pub fn lock_park_branch_write(
+    mut lm: LockManager,
+    branch_id: u32,
+    conn_idx: u32,
+    pid: u32,
+) -> LockAcquireOutcome {
+    if lock_would_deadlock(lm, pid, .BranchWrite(branch_id)) {
+        return .Deadlock
+    }
+    let ws: Vec<(u32, u32)> = lm.branch_waiters.remove(branch_id) ?? []
+    ws.push((conn_idx, pid))
+    lm.branch_waiters.insert(branch_id, move ws)
+    lm.waiting_on.insert(pid, .BranchWrite(branch_id))
+    .Parked
+}
+
+/// Releases branch write lock and wakes the next waiting connection (if any).
+pub fn lock_release_branch_write(mut lm: LockManager, branch_id: u32, pid: u32) -> Option<u32> {
+    if lm.branch_holders.lookup(branch_id) is .Some(hp) {
+        if hp == pid {
+            let _ = lm.branch_holders.remove(branch_id)
+        }
+    }
+    let .Some(ws) = lm.branch_waiters.remove(branch_id) else { return .None }
+    if ws.len() == 0u64 { return .None }
+    let (wconn, wpid) = ws[0u64]
+    let rem: Vec<(u32, u32)> = Vec.with_capacity(ws.len() - 1u64)
+    for i in 1..ws.len() { rem.push(ws[i]) }
+    if rem.len() > 0u64 {
+        lm.branch_waiters.insert(branch_id, move rem)
+    }
+    let _ = lm.waiting_on.remove(wpid)
+    .Some(wconn)
+}
+
+/// Disconnect cleanup: cancels any wait, releases ALL advisory + branch locks for `pid`,
+/// and returns every woken `conn_idx`.
+pub fn lock_release_all_for_pid(mut lm: LockManager, pid: u32) -> Vec<u32> {
+    lock_cancel_waiter(mut lm, pid)
+    let keys: Vec<AdvisoryLockKey> = lm.locks.keys_view().to_vec()
+    let woken: Vec<u32> = []
+    for i in 0..keys.len() {
+        let k: AdvisoryLockKey = keys[i]
+        let .Some(entry) = lm.locks.remove(k) else { continue }
+        if entry.holder_pid == pid {
+            if handoff_or_drop_entry(mut lm, move entry) is .Some(wconn) {
+                woken.push(wconn)
+            }
+        } else {
+            lm.locks.insert(k, move entry)
+        }
+    }
+    let bids: Vec<u32> = lm.branch_holders.keys_view().to_vec()
+    for i in 0..bids.len() {
+        if lm.branch_holders.lookup(bids[i]) is .Some(hp) {
+            if hp == pid {
+                if lock_release_branch_write(mut lm, bids[i], pid) is .Some(wconn) {
+                    woken.push(wconn)
+                }
+            }
+        }
+    }
+    woken
+}
+
+/// Produces exact PostgreSQL `pg_locks` rows (1 row per held `(key, pid)` + ungranted waiters).
+pub fn lock_snapshot_rows(lm: LockManager) -> Vec<PgLockRow> {
+    let keys: Vec<AdvisoryLockKey> = lm.locks.keys_view().to_vec()
+    let out: Vec<PgLockRow> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k: AdvisoryLockKey = keys[i]
+        let .Some(e) = lm.locks.get_view(k) else { continue }
+        let ku: u64 = k.key.to_u64()
+        let classid: i64 = ((ku >> 32u64) & 0xFFFF_FFFFu64).to_i64()
+        let objid: i64 = (ku & 0xFFFF_FFFFu64).to_i64()
+        out.push(PgLockRow {
+            locktype: "advisory",
+            database_oid: k.branch_id.to_i64(),
+            classid,
+            objid,
+            objsubid: k.objsubid.to_i64(),
+            pid: e.holder_pid.to_i64(),
+            mode: "ExclusiveLock",
+            granted: true,
+        })
+        for w in 0..e.waiters.len() {
+            out.push(PgLockRow {
+                locktype: "advisory",
+                database_oid: k.branch_id.to_i64(),
+                classid,
+                objid,
+                objsubid: k.objsubid.to_i64(),
+                pid: e.waiters[w].pid.to_i64(),
+                mode: "ExclusiveLock",
+                granted: false,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Transactional LISTEN / UNLISTEN / NOTIFY Registry (O(subscribers))
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub enum ListenOp {
+    Listen(str),
+    Unlisten(str),
+    UnlistenAll,
+}
+
+@derive(std.Eq)
+pub struct PendingNotify {
+    pub branch_id: u32
+    pub channel: str
+    pub payload: str
+    pub sender_pid: u32
+}
+
+pub const MAX_DEFERRED_NOTIFIES: u64 = 4096u64
+
+pub struct NotifyManager {
+    pub subs: std.SecureMap<str, Vec<u32>> // "${branch_id}:${channel}" -> [conn_idx]
+    pub conn_keys: Map<u32, Vec<str>>      // conn_idx -> ["${branch_id}:${channel}"]
+}
+
+pub fn notify_manager_new() -> NotifyManager needs { std.sys.Random } fails { std.sys.IoError } {
+    NotifyManager {
+        subs: std.SecureMap.new()?,
+        conn_keys: Map.new(),
+    }
+}
+
+fn notify_full_key(branch_id: u32, channel: str) -> str {
+    "$branch_id:$channel"
+}
+
+pub fn notify_listen(mut nm: NotifyManager, conn_idx: u32, branch_id: u32, channel: str) {
+    let fk: str = notify_full_key(branch_id, channel)
+    let slot_i: u64 = nm.subs.ensure_str(fk.clone(), [])
+    let already: bool = match nm.subs.get_view(fk) {
+        .Some(v) => v.contains(conn_idx),
+        .None => false,
+    }
+    if !already {
+        nm.subs.push_at(slot_i, conn_idx)
+        let ck: Vec<str> = nm.conn_keys.remove(conn_idx) ?? []
+        ck.push(fk)
+        nm.conn_keys.insert(conn_idx, move ck)
+    }
+}
+
+pub fn notify_unlisten(mut nm: NotifyManager, conn_idx: u32, branch_id: u32, channel: str) {
+    let fk: str = notify_full_key(branch_id, channel)
+    if nm.subs.remove(fk) is .Some(list) {
+        let kept: Vec<u32> = Vec.with_capacity(list.len())
+        for i in 0..list.len() {
+            if list[i] != conn_idx { kept.push(list[i]) }
+        }
+        if kept.len() > 0u64 {
+            nm.subs.insert(fk.clone(), move kept)
+        }
+    }
+    if nm.conn_keys.remove(conn_idx) is .Some(ck) {
+        let kept_k: Vec<str> = Vec.with_capacity(ck.len())
+        for i in 0..ck.len() {
+            if ck[i] != fk { kept_k.push(ck[i].clone()) }
+        }
+        if kept_k.len() > 0u64 {
+            nm.conn_keys.insert(conn_idx, move kept_k)
+        }
+    }
+}
+
+pub fn notify_unlisten_all(mut nm: NotifyManager, conn_idx: u32) {
+    let .Some(ck) = nm.conn_keys.remove(conn_idx) else { return }
+    for i in 0..ck.len() {
+        let fk: str = ck[i].clone()
+        if nm.subs.remove(fk) is .Some(list) {
+            let kept: Vec<u32> = Vec.with_capacity(list.len())
+            for j in 0..list.len() {
+                if list[j] != conn_idx { kept.push(list[j]) }
+            }
+            if kept.len() > 0u64 {
+                nm.subs.insert(fk, move kept)
+            }
+        }
+    }
+}
+
+pub fn notify_subscribers(nm: NotifyManager, branch_id: u32, channel: str) -> Vec<u32> {
+    let fk: str = notify_full_key(branch_id, channel)
+    match nm.subs.get_view(fk) {
+        .Some(v) => v.slice(0u64, v.len()),
+        .None => [],
+    }
+}

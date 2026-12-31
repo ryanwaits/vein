@@ -42,6 +42,10 @@ pub enum TokKind {
     ArrowText,   // ->>
     JsonAtGt,    // @>
     Question,    // ?
+    Tilde,       // ~
+    TildeStar,   // ~*
+    BangTilde,   // !~
+    BangTildeStar, // !~*
     Eof,
 }
 
@@ -263,6 +267,11 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
         }
 
         // Multi-char operators
+        if b == '!' && i + 2u64 < n && sql.byte(i + 1u64) == '~' && sql.byte(i + 2u64) == '*' {
+            out.push(Token { kind: .BangTildeStar, start: i.to_u32(), len: 3u32 })
+            i += 3u64
+            continue
+        }
         if b == '-' && i + 2u64 < n && sql.byte(i + 1u64) == '>' && sql.byte(i + 2u64) == '>' {
             out.push(Token { kind: .ArrowText, start: i.to_u32(), len: 3u32 })
             i += 3u64
@@ -270,6 +279,16 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
         }
         if i + 1u64 < n {
             let b2: u8 = sql.byte(i + 1u64)
+            if b == '~' && b2 == '*' {
+                out.push(Token { kind: .TildeStar, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == '!' && b2 == '~' {
+                out.push(Token { kind: .BangTilde, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
             if b == '-' && b2 == '>' {
                 out.push(Token { kind: .Arrow, start: i.to_u32(), len: 2u32 })
                 i += 2u64
@@ -324,6 +343,7 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
             else if b == '<' { .Some(.Lt) }
             else if b == '>' { .Some(.Gt) }
             else if b == '?' { .Some(.Question) }
+            else if b == '~' { .Some(.Tilde) }
             else { .None }
 
         let .Some(sk) = kind_opt else {
@@ -713,6 +733,10 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
             else if tk.kind == .Gte { .Some((.Gte, 40u8)) }
             else if tok_is_kw(p.sql, tk, "like") { .Some((.Like, 40u8)) }
             else if tok_is_kw(p.sql, tk, "ilike") { .Some((.ILike, 40u8)) }
+            else if tk.kind == .Tilde { .Some((.RegexMatch, 40u8)) }
+            else if tk.kind == .TildeStar { .Some((.RegexIMatch, 40u8)) }
+            else if tk.kind == .BangTilde { .Some((.RegexNotMatch, 40u8)) }
+            else if tk.kind == .BangTildeStar { .Some((.RegexNotIMatch, 40u8)) }
             else if tk.kind == .Concat { .Some((.Concat, 50u8)) }
             else if tk.kind == .Plus { .Some((.Add, 60u8)) }
             else if tk.kind == .Minus { .Some((.Sub, 60u8)) }
@@ -1266,16 +1290,60 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Rollback
     }
 
-    // Session GUCs / DEALLOCATE / DISCARD
+    // Session GUCs / LISTEN / UNLISTEN / NOTIFY / DEALLOCATE / DISCARD
     if p_eat_kw(mut p, "set") {
-        let _ = p_eat_kw(mut p, "local") || p_eat_kw(mut p, "session")
+        let local: bool = p_eat_kw(mut p, "local")
+        if !local { let _ = p_eat_kw(mut p, "session") }
         let name: str = if p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent {
-            p_expect_ident(mut p)?
+            if p_is_kw(p, "time") && p_is_kw_at(p, 1u64, "zone") {
+                p.pos += 2u64
+                "timezone"
+            } else {
+                p_expect_ident(mut p)?
+            }
         } else {
             ""
         }
-        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-        return .SetGuc { name, val: "" }
+        let _ = p_eat_kind(mut p, .Eq) || p_eat_kw(mut p, "to")
+        let val_parts: Vec<str> = []
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+            let vtk: Token = p_bump(mut p)
+            if vtk.kind == .StrLit {
+                val_parts.push(decode_str_lit(p.sql, vtk))
+            } else if vtk.kind == .QuotedIdent {
+                val_parts.push(decode_ident(p.sql, vtk))
+            } else if vtk.kind == .Comma {
+                val_parts.push(", ")
+            } else {
+                val_parts.push(tok_raw(p.sql, vtk))
+            }
+        }
+        let val: str = std.text.join(val_parts, "")
+        return .SetGuc { local, name, val }
+    }
+    if p_eat_kw(mut p, "listen") {
+        let channel: str = p_expect_ident(mut p)?
+        return .Listen { channel }
+    }
+    if p_eat_kw(mut p, "unlisten") {
+        if p_eat_kind(mut p, .Star) {
+            return .Unlisten { channel: .None }
+        }
+        let channel: str = p_expect_ident(mut p)?
+        return .Unlisten { channel: .Some(channel) }
+    }
+    if p_eat_kw(mut p, "notify") {
+        let channel: str = p_expect_ident(mut p)?
+        let payload: Option<str> = if p_eat_kind(mut p, .Comma) {
+            let ptk: Token = p_bump(mut p)
+            if ptk.kind != .StrLit {
+                fail syn_err("expected string literal payload in NOTIFY")
+            }
+            .Some(decode_str_lit(p.sql, ptk))
+        } else {
+            .None
+        }
+        return .Notify { channel, payload }
     }
     if p_eat_kw(mut p, "deallocate") {
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
@@ -1306,6 +1374,26 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
 
     // CREATE ...
     if p_eat_kw(mut p, "create") {
+        if p_eat_kw(mut p, "schema") {
+            let if_not_exists: bool = false
+            if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                if_not_exists = true
+                p.pos += 3u64
+            }
+            let name: str = p_expect_ident(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .CreateSchema { if_not_exists, name }
+        }
+        if p_eat_kw(mut p, "extension") {
+            let if_not_exists: bool = false
+            if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                if_not_exists = true
+                p.pos += 3u64
+            }
+            let name: str = p_expect_ident(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .CreateExtension { if_not_exists, name }
+        }
         if p_eat_kw(mut p, "branch") {
             let name: str = p_expect_ident(mut p)?
             let parent: Option<str> = if p_eat_kw(mut p, "from") {
@@ -1389,6 +1477,13 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
 
     // DROP ...
     if p_eat_kw(mut p, "drop") {
+        if p_eat_kw(mut p, "schema") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let name: str = p_expect_ident(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropSchema { if_exists, name }
+        }
         if p_eat_kw(mut p, "branch") {
             let name: str = p_expect_ident(mut p)?
             return .DropBranch { name }

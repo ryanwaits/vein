@@ -1,11 +1,15 @@
 namespace vein
 
 // ===========================================================================
-// Vein M2a Typed QueryResult, Smart Describe & Virtual pg_type (sql.blood)
-// - QueryResult stores typed `Vec<Vec<DynVal>>` (zero ASCII round-trip!)
-// - Smart `sql_describe_stmt` infers parameter OIDs + result columns / NoData
-// - Real virtual `pg_catalog.pg_type` supporting `postgres.js` `fetchArrayTypes()`
-// - Fails with 42P01 on unknown non-pg_catalog tables (no silent SELECT 0)
+// Vein M3 SQL Execution, Advisory Locks, Transactional LISTEN/NOTIFY,
+// Session GUCs & Real 11-Table pg_catalog Executor (sql.blood)
+// - Typed `QueryResult` (`Vec<Vec<DynVal>>`), exact PG OIDs (OID_INT4/OID_BOOL)
+// - Smart `sql_describe_stmt` covering user tables AND all 11 pg_catalog views
+// - Real multi-table JOIN/WHERE/GROUP/ORDER execution over pg_catalog
+// - All 6 pg_*advisory* functions (1-arg + 2-arg) with deadlock 40P01 & parking
+// - Transactional LISTEN / UNLISTEN / NOTIFY / pg_notify staging & commit hooks
+// - Session GUCs (`lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`,
+//   `application_name`, `search_path`, `TimeZone`) + `SET LOCAL` rollback
 // ===========================================================================
 
 @derive(std.Eq, std.Show)
@@ -39,21 +43,73 @@ pub enum TxStatus {
 }
 
 pub struct SessionState {
+    pub conn_idx: u32
+    pub pid: u32
+    pub secret_key: u32
     pub branch_name: str
     pub branch_id: u32
     pub tx_status: TxStatus
     pub active_tx_id: Option<u64>
     pub tx_now_us: i64
+    pub application_name: str
+    pub search_path: str
+    pub current_schema: str
+    pub timezone: str
+    pub lock_timeout_ms: u64
+    pub statement_timeout_ms: u64
+    pub idle_in_tx_timeout_ms: u64
+    pub query_deadline_ns: u64
+    pub local_guc_restore: Vec<(str, str)>
+    pub staged_listen_ops: Vec<ListenOp>
+    pub staged_notifies: Vec<PendingNotify>
 }
 
-pub fn session_new() -> SessionState {
+pub struct ExecRuntime {
+    pub parked_on_lock: bool
+    pub parked_col_name: str
+    pub parked_col_oid: i32
+    pub woken_conns: Vec<u32>
+    pub emitted_notifies: Vec<PendingNotify>
+    pub applied_listen_ops: Vec<ListenOp>
+}
+
+pub fn exec_runtime_new() -> ExecRuntime {
+    ExecRuntime {
+        parked_on_lock: false,
+        parked_col_name: "",
+        parked_col_oid: OID_TEXT,
+        woken_conns: [],
+        emitted_notifies: [],
+        applied_listen_ops: [],
+    }
+}
+
+pub fn session_new_with_id(conn_idx: u32, pid: u32, secret_key: u32) -> SessionState {
     SessionState {
+        conn_idx,
+        pid,
+        secret_key,
         branch_name: "main",
         branch_id: 0u32,
         tx_status: .Idle,
         active_tx_id: .None,
         tx_now_us: 0i64,
+        application_name: "",
+        search_path: "\"$$user\", public",
+        current_schema: "public",
+        timezone: "UTC",
+        lock_timeout_ms: 0u64,
+        statement_timeout_ms: 0u64,
+        idle_in_tx_timeout_ms: 0u64,
+        query_deadline_ns: 0u64,
+        local_guc_restore: [],
+        staged_listen_ops: [],
+        staged_notifies: [],
     }
+}
+
+priv fn session_new() -> SessionState {
+    session_new_with_id(0u32, 1u32, 0x5645_494Eu32)
 }
 
 priv fn query_result_cell_text(res: QueryResult, r: u64, c: u64) -> str {
@@ -129,85 +185,207 @@ fn ensure_session_branch(eng: VeinEngine, mut sess: SessionState) fails { SqlErr
 }
 
 // ---------------------------------------------------------------------------
-// 1. Virtual `pg_catalog.pg_type` (Enables `postgres.js` `fetchArrayTypes()`)
+// 1. Session GUC Read / Write (Including SET LOCAL Restore on TX End)
 // ---------------------------------------------------------------------------
 
-fn pg_type_pairs() -> Vec<(i64, i64, str)> {
-    [
-        (16i64, 1000i64, "bool"),
-        (17i64, 1001i64, "bytea"),
-        (20i64, 1016i64, "int8"),
-        (21i64, 1005i64, "int2"),
-        (23i64, 1007i64, "int4"),
-        (25i64, 1009i64, "text"),
-        (26i64, 1028i64, "oid"),
-        (701i64, 1022i64, "float8"),
-        (1043i64, 1015i64, "varchar"),
-        (1114i64, 1115i64, "timestamp"),
-        (1184i64, 1185i64, "timestamptz"),
-        (1700i64, 1231i64, "numeric"),
-        (2950i64, 2951i64, "uuid"),
-        (3802i64, 3807i64, "jsonb"),
-    ]
+pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
+    let lo: str = std.text.ascii_lower_str(raw_name.trim())
+    if lo == "lock_timeout" {
+        return if sess.lock_timeout_ms == 0u64 { "0" } else { "${sess.lock_timeout_ms}ms" }
+    }
+    if lo == "statement_timeout" {
+        return if sess.statement_timeout_ms == 0u64 { "0" } else { "${sess.statement_timeout_ms}ms" }
+    }
+    if lo == "idle_in_transaction_session_timeout" {
+        return if sess.idle_in_tx_timeout_ms == 0u64 { "0" } else { "${sess.idle_in_tx_timeout_ms}ms" }
+    }
+    if lo == "application_name" { return sess.application_name.clone() }
+    if lo == "search_path" { return sess.search_path.clone() }
+    if lo == "timezone" || lo == "time zone" { return sess.timezone.clone() }
+    if lo == "server_version" { return "18.0 (vein 0.4.0)" }
+    if lo == "standard_conforming_strings" { return "on" }
+    if lo == "client_encoding" || lo == "server_encoding" { return "UTF8" }
+    if lo == "transaction_isolation" || lo == "default_transaction_isolation" { return "read committed" }
+    "on"
 }
 
-fn describe_pg_type_items(items: Vec<SelectItem>, arena: ExprArena) -> Vec<QueryColumn> {
-    let out: Vec<QueryColumn> = []
-    for i in 0..items.len() {
-        let it: SelectItem = items[i]
-        if it.is_star {
-            out.push(QueryColumn { name: "oid", type_oid: OID_OID })
-            out.push(QueryColumn { name: "typname", type_oid: OID_TEXT })
-            out.push(QueryColumn { name: "typarray", type_oid: OID_OID })
-            out.push(QueryColumn { name: "typcategory", type_oid: OID_TEXT })
-        } else if it.expr is .Some(eid) {
-            match arena.nodes[eid.idx.to_u64()] {
-                .Column { name, .. } => {
-                    let lbl: str = match it.alias { .Some(a) => a.clone(), .None => name.clone() }
-                    let oid: i32 = if name == "oid" || name == "typarray" || name == "typelem" { OID_OID } else { OID_TEXT }
-                    out.push(QueryColumn { name: lbl, type_oid: oid })
+fn extract_first_schema_from_search_path(sp: str) -> str {
+    let parts: Vec<str> = sp.split(",")
+    for i in 0..parts.len() {
+        let p: str = parts[i].trim()
+        if p.len() == 0u64 || p == "\"$$user\"" || p == "$$user" { continue }
+        if p.starts_with("\"") && p.ends_with("\"") && p.len() >= 2u64 {
+            return p[1u64..(p.len() - 1u64)].clone()
+        }
+        return std.text.ascii_lower_str(p)
+    }
+    "public"
+}
+
+pub fn session_set_guc(mut sess: SessionState, local: bool, raw_name: str, val: str) fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(raw_name.trim())
+    if lo.len() == 0u64 { return }
+    if local && sess.tx_status == .Active {
+        let prev: str = session_get_guc(sess, lo)
+        sess.local_guc_restore.push((lo.clone(), prev))
+    }
+    if lo == "lock_timeout" {
+        sess.lock_timeout_ms = parse_pg_timeout_ms(val)?
+    } else if lo == "statement_timeout" {
+        sess.statement_timeout_ms = parse_pg_timeout_ms(val)?
+    } else if lo == "idle_in_transaction_session_timeout" {
+        sess.idle_in_tx_timeout_ms = parse_pg_timeout_ms(val)?
+    } else if lo == "application_name" {
+        sess.application_name = val.clone()
+    } else if lo == "search_path" {
+        let eff: str = if std.text.ascii_lower_str(val.trim()) == "default" { "\"$$user\", public" } else { val.clone() }
+        sess.search_path = eff.clone()
+        sess.current_schema = extract_first_schema_from_search_path(eff)
+    } else if lo == "timezone" || lo == "time zone" {
+        sess.timezone = if std.text.ascii_lower_str(val.trim()) == "default" { "UTC" } else { val.clone() }
+    }
+}
+
+fn session_restore_local_gucs(mut sess: SessionState) {
+    let saved: Vec<(str, str)> = std.mem.take(mut sess.local_guc_restore)
+    let i: u64 = saved.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (k, v) = saved[i]
+        let _ = try session_set_guc(mut sess, false, k, v)
+    }
+}
+
+fn push_woken_vec(mut dst: Vec<u32>, src: Vec<u32>) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+fn tx_finish_rollback_side_effects(
+    mut sess: SessionState,
+    mut locks: LockManager,
+    mut rt: ExecRuntime,
+) {
+    push_woken_vec(mut rt.woken_conns, lock_release_xact(mut locks, sess.pid))
+    if lock_release_branch_write(mut locks, sess.branch_id, sess.pid) is .Some(wc) {
+        rt.woken_conns.push(wc)
+    }
+    sess.staged_listen_ops.clear()
+    sess.staged_notifies.clear()
+    session_restore_local_gucs(mut sess)
+}
+
+fn tx_finish_commit_side_effects(
+    mut sess: SessionState,
+    mut locks: LockManager,
+    mut rt: ExecRuntime,
+) {
+    push_woken_vec(mut rt.woken_conns, lock_release_xact(mut locks, sess.pid))
+    if lock_release_branch_write(mut locks, sess.branch_id, sess.pid) is .Some(wc) {
+        rt.woken_conns.push(wc)
+    }
+    let lops: Vec<ListenOp> = std.mem.take(mut sess.staged_listen_ops)
+    for op in move lops {
+        rt.applied_listen_ops.push(move op)
+    }
+    let nots: Vec<PendingNotify> = std.mem.take(mut sess.staged_notifies)
+    for pn in move nots {
+        rt.emitted_notifies.push(move pn)
+    }
+    session_restore_local_gucs(mut sess)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Smart Statement Describe (User Tables + All 11 pg_catalog Views + Builtins)
+// ---------------------------------------------------------------------------
+
+fn make_select_plan_from_stmt(
+    items: Vec<SelectItem>,
+    from_schema: Option<str>,
+    from_table: Option<str>,
+    from_alias: Option<str>,
+    joins: Vec<JoinClause>,
+    where_expr: Option<ExprId>,
+    group_by: Vec<ExprId>,
+    having: Option<ExprId>,
+    order_by: Vec<OrderItem>,
+    limit: Option<ExprId>,
+    offset: Option<ExprId>,
+) -> SubqueryPlan {
+    make_subquery_plan(
+        items.view_of(),
+        from_schema,
+        from_table,
+        from_alias,
+        joins.view_of(),
+        where_expr,
+        group_by.view_of(),
+        having,
+        order_by.view_of(),
+        limit,
+        offset,
+    )
+}
+
+fn describe_pg_catalog_select(
+    eng: VeinEngine,
+    sess: SessionState,
+    plan: SubqueryPlan,
+    arena: ExprArena,
+    mut param_oids: Vec<u32>,
+) -> Option<Vec<QueryColumn>> {
+    if !plan_uses_pg_catalog(plan, arena) { return .None }
+    let vis_opt: Option<CatalogRef> = try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)
+    let vis_ref: CatalogRef = vis_opt ?? dyn_store_initial_catalog()
+    let empty_locks: Vec<PgLockRow> = []
+    let empty_sess: Vec<ActiveSessionSnap> = []
+    let (scratch_ds, scratch_ref) = build_pg_catalog_scratch(
+        eng.dyn_store,
+        vis_ref,
+        eng.user_schemas.view_of(),
+        empty_locks.view_of(),
+        empty_sess.view_of(),
+        plan,
+        arena,
+        false,
+    )
+    let bindings: Vec<JoinBinding> = []
+    if plan.from_table is .Some(ft) {
+        let fsch: str = plan.from_schema ?? "pg_catalog"
+        let toid_opt: Option<u32> = match dyn_store_find_table(scratch_ds, scratch_ref, fsch, ft) {
+            .Some(id) => .Some(id),
+            .None => dyn_store_find_table(scratch_ds, scratch_ref, "pg_catalog", ft),
+        }
+        if toid_opt is .Some(toid) {
+            if dyn_store_table_state(scratch_ds, scratch_ref, toid) is .Some(ts) {
+                let al: str = match plan.from_alias {
+                    .Some(a) => std.text.ascii_lower_str(a),
+                    .None => std.text.ascii_lower_str(ft),
                 }
-                _ => {
-                    let lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
-                    out.push(QueryColumn { name: lbl, type_oid: OID_TEXT })
-                }
+                bindings.push(JoinBinding { alias: al, table_name: std.text.ascii_lower_str(ft), schema_id: ts.schema_id, table_oid: toid, ts })
             }
         }
     }
-    out
-}
-
-fn exec_virtual_pg_type(items: Vec<SelectItem>, arena: ExprArena) -> QueryResult {
-    let cols: Vec<QueryColumn> = describe_pg_type_items(items, arena)
-    let pairs: Vec<(i64, i64, str)> = pg_type_pairs()
-    let rows: Vec<Vec<DynVal>> = Vec.with_capacity(pairs.len())
-    for p in 0..pairs.len() {
-        let (oid_v, arr_v, tname) = pairs[p]
-        let row: Vec<DynVal> = Vec.with_capacity(cols.len())
-        for c in 0..cols.len() {
-            let cn: str = cols[c].name
-            if cn == "oid" {
-                row.push(.Int(oid_v))
-            } else if cn == "typarray" {
-                row.push(.Int(arr_v))
-            } else if cn == "typelem" {
-                row.push(.Int(0i64))
-            } else if cn == "typname" {
-                row.push(.Text(tname.clone()))
-            } else if cn == "typcategory" {
-                row.push(.Text("S"))
-            } else {
-                row.push(.Null)
+    for j in 0..plan.joins.len() {
+        let jc: JoinClause = plan.joins[j]
+        let toid_opt: Option<u32> = match dyn_store_find_table(scratch_ds, scratch_ref, jc.schema, jc.table) {
+            .Some(id) => .Some(id),
+            .None => dyn_store_find_table(scratch_ds, scratch_ref, "pg_catalog", jc.table),
+        }
+        if toid_opt is .Some(toid) {
+            if dyn_store_table_state(scratch_ds, scratch_ref, toid) is .Some(ts) {
+                let al: str = match jc.alias {
+                    .Some(a) => std.text.ascii_lower_str(a),
+                    .None => std.text.ascii_lower_str(jc.table),
+                }
+                bindings.push(JoinBinding { alias: al, table_name: std.text.ascii_lower_str(jc.table), schema_id: ts.schema_id, table_oid: toid, ts })
             }
         }
-        rows.push(row)
     }
-    QueryResult { tag: "SELECT ${rows.len()}", columns: cols, rows }
+    describe_subquery_params(scratch_ds, scratch_ref, plan, arena, mut param_oids)
+    .Some(describe_select_items_multi(scratch_ds, bindings.view_of(), arena, plan.items.view_of()))
 }
-
-// ---------------------------------------------------------------------------
-// 2. Smart Statement Describe (Parameter OID Inference + Result Columns / NoData)
-// ---------------------------------------------------------------------------
 
 pub fn sql_describe_stmt(
     eng: VeinEngine,
@@ -240,64 +418,69 @@ pub fn sql_describe_stmt(
     }
 
     match stmt {
-        .Select { items, from_schema, from_table, where_expr, limit, offset, .. } => {
-            if where_expr is .Some(we) {
-                infer_params_in_expr(arena, we, eng.dyn_store, .None, 16u32, mut param_oids)
-            }
-            if limit is .Some(le) { infer_params_in_expr(arena, le, eng.dyn_store, .None, 20u32, mut param_oids) }
-            if offset is .Some(oe) { infer_params_in_expr(arena, oe, eng.dyn_store, .None, 20u32, mut param_oids) }
-
-            let .Some(tbl) = from_table else {
-                // Constant SELECT (e.g. SELECT $1::int, version(), current_database())
-                let cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
-                for i in 0..items.len() {
-                    let it: SelectItem = items[i]
-                    let .Some(eid) = it.expr else {
-                        cols.push(QueryColumn { name: "?column?", type_oid: OID_TEXT })
-                        continue
-                    }
-                    infer_params_in_expr(arena, eid, eng.dyn_store, .None, 0u32, mut param_oids)
-                    let mut_lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
-                    let oid: u32 = match arena.nodes[eid.idx.to_u64()] {
-                        .FuncCall { name, .. } => {
-                            if name == "version" {
-                                if it.alias.is_none() { mut_lbl = "version" }
-                                25u32
-                            } else if name == "current_database" || name == "current_branch" {
-                                if it.alias.is_none() { mut_lbl = "current_database" }
-                                25u32
-                            } else {
-                                infer_expr_type_oid(arena, eid, eng.dyn_store, .None)
-                            }
-                        }
-                        _ => infer_expr_type_oid(arena, eid, eng.dyn_store, .None),
-                    }
-                    cols.push(QueryColumn { name: mut_lbl, type_oid: if oid != 0u32 { oid.to_i32() } else { OID_TEXT } })
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, .. } => {
+            if from_table is .Some(tbl) {
+                let plan: SubqueryPlan = make_select_plan_from_stmt(
+                    items,
+                    from_schema,
+                    .Some(tbl.clone()),
+                    from_alias,
+                    joins,
+                    where_expr,
+                    group_by,
+                    having,
+                    order_by,
+                    limit,
+                    offset,
+                )
+                if describe_pg_catalog_select(eng, sess, plan, arena, mut param_oids) is .Some(pcols) {
+                    return (param_oids, pcols)
                 }
-                return (param_oids, cols)
+                if where_expr is .Some(we) {
+                    infer_params_in_expr(arena, we, eng.dyn_store, .None, 16u32, mut param_oids)
+                }
+                if limit is .Some(le) { infer_params_in_expr(arena, le, eng.dyn_store, .None, 20u32, mut param_oids) }
+                if offset is .Some(oe) { infer_params_in_expr(arena, oe, eng.dyn_store, .None, 20u32, mut param_oids) }
+                if tbl == "balance_rollup" {
+                    return (param_oids, [
+                        QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "balance", type_oid: OID_INT8 },
+                        QueryColumn { name: "tx_count", type_oid: OID_INT8 },
+                    ])
+                }
+                if tbl == "events" {
+                    return (param_oids, [
+                        QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "seq", type_oid: OID_INT8 },
+                        QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "delta", type_oid: OID_INT8 },
+                    ])
+                }
+                return (param_oids, [])
             }
 
-            let sch: str = from_schema ?? "public"
-            if (sch == "pg_catalog" || tbl == "pg_type") && tbl == "pg_type" {
-                return (param_oids, describe_pg_type_items(items, arena))
+            // Constant SELECT (no FROM): e.g. SELECT pg_try_advisory_lock($1) AS locked, SELECT pg_backend_pid()
+            let cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let it: SelectItem = items[i]
+                let .Some(eid) = it.expr else {
+                    cols.push(QueryColumn { name: "?column?", type_oid: OID_TEXT })
+                    continue
+                }
+                infer_params_in_expr(arena, eid, eng.dyn_store, .None, 0u32, mut param_oids)
+                let mut_lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
+                let oid: u32 = match arena.nodes[eid.idx.to_u64()] {
+                    .FuncCall { name, .. } => {
+                        let lo: str = std.text.ascii_lower_str(name)
+                        if it.alias.is_none() { mut_lbl = lo.clone() }
+                        infer_expr_type_oid(arena, eid, eng.dyn_store, .None)
+                    }
+                    _ => infer_expr_type_oid(arena, eid, eng.dyn_store, .None),
+                }
+                cols.push(QueryColumn { name: mut_lbl, type_oid: if oid != 0u32 { oid.to_i32() } else { OID_TEXT } })
             }
-            if tbl == "balance_rollup" {
-                return (param_oids, [
-                    QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
-                    QueryColumn { name: "account_id", type_oid: OID_INT8 },
-                    QueryColumn { name: "balance", type_oid: OID_INT8 },
-                    QueryColumn { name: "tx_count", type_oid: OID_INT8 },
-                ])
-            }
-            if tbl == "events" {
-                return (param_oids, [
-                    QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
-                    QueryColumn { name: "seq", type_oid: OID_INT8 },
-                    QueryColumn { name: "account_id", type_oid: OID_INT8 },
-                    QueryColumn { name: "delta", type_oid: OID_INT8 },
-                ])
-            }
-            (param_oids, [])
+            (param_oids, cols)
         }
         .ShowBranches => (param_oids, [
             QueryColumn { name: "id", type_oid: OID_INT8 },
@@ -322,7 +505,7 @@ pub fn sql_describe_stmt(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Built-in & Dynamic Execution Dispatch
+// 3. Built-in, Advisory Lock, pg_notify & Constant SELECT Evaluation
 // ---------------------------------------------------------------------------
 
 fn extract_builtin_filters(
@@ -380,16 +563,68 @@ fn eval_const_int_expr(arena: ExprArena, eid: ExprId, params: Vec<DynVal>) -> i6
     }
 }
 
+fn eval_advisory_key_args(
+    arena: ExprArena,
+    args: Vec<ExprId>,
+    ds: DynStore,
+    vis_ref: CatalogRef,
+    ctx: EvalRowCtx,
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynVal>,
+    branch_id: u32,
+) -> AdvisoryLockKey needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
+    let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
+    if args.len() == 1u64 {
+        let v: DynVal = eval_expr_ctx(arena, args[0u64], ds, vis_ref, ctx, empty_cache, now_us, mut uuid_nonce, params)?
+        let .Some(k) = dyn_val_as_i64(v) else {
+            fail SqlError { sqlstate: "22P02", message: "advisory lock key must be an integer", hint: "" }
+        }
+        return advisory_key_1(branch_id, k)
+    }
+    if args.len() == 2u64 {
+        let v1: DynVal = eval_expr_ctx(arena, args[0u64], ds, vis_ref, ctx, empty_cache, now_us, mut uuid_nonce, params)?
+        let v2: DynVal = eval_expr_ctx(arena, args[1u64], ds, vis_ref, ctx, empty_cache, now_us, mut uuid_nonce, params)?
+        let .Some(k1) = dyn_val_as_i64(v1) else {
+            fail SqlError { sqlstate: "22P02", message: "advisory lock key1 must be int4", hint: "" }
+        }
+        let .Some(k2) = dyn_val_as_i64(v2) else {
+            fail SqlError { sqlstate: "22P02", message: "advisory lock key2 must be int4", hint: "" }
+        }
+        return advisory_key_2(branch_id, k1.to_i32(), k2.to_i32())
+    }
+    fail SqlError { sqlstate: "42883", message: "advisory lock function expects 1 or 2 integer arguments", hint: "" }
+}
+
 fn exec_constant_select(
     mut eng: VeinEngine,
-    sess: SessionState,
+    mut sess: SessionState,
+    mut locks: LockManager,
     items: Vec<SelectItem>,
     arena: ExprArena,
     params: Vec<DynVal>,
+    mut rt: ExecRuntime,
 ) -> QueryResult needs { std.sys.Clock, std.sys.Random } fails { SqlError } {
     let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
     let uuid_nonce: u64 = eng.uuid_nonce
     defer { eng.uuid_nonce = uuid_nonce }
+
+    let vis_opt: Option<CatalogRef> = try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)
+    let vis_ref: CatalogRef = vis_opt ?? dyn_store_initial_catalog()
+    let base_ctx = EvalRowCtx {
+        bindings: [],
+        slots: [],
+        has_outer: false,
+        outer_bindings: [],
+        outer_slots: [],
+        has_excluded: false,
+        excluded_vals: [],
+        pid: sess.pid,
+        branch_name: sess.branch_name.clone(),
+        current_schema: sess.current_schema.clone(),
+        deadline_ns: sess.query_deadline_ns,
+    }
+    let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
 
     let out_cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
     let row_vals: Vec<DynVal> = Vec.with_capacity(items.len())
@@ -401,41 +636,112 @@ fn exec_constant_select(
             row_vals.push(.Null)
             continue
         }
-        let handled_builtin: bool = false
+        let handled: bool = false
         match arena.nodes[eid.idx.to_u64()] {
-            .FuncCall { name, .. } => {
-                if name == "version" {
-                    let cname: str = match it.alias { .Some(a) => a.clone(), .None => "version" }
+            .FuncCall { name, args, .. } => {
+                let lo: str = std.text.ascii_lower_str(name)
+                let cname: str = match it.alias { .Some(a) => a.clone(), .None => lo.clone() }
+                if lo == "pg_backend_pid" {
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_INT4 })
+                    row_vals.push(.Int(sess.pid.to_i64()))
+                    handled = true
+                } else if lo == "pg_try_advisory_lock" || lo == "pg_try_advisory_xact_lock" {
+                    let is_xact: bool = lo == "pg_try_advisory_xact_lock"
+                    let k: AdvisoryLockKey = eval_advisory_key_args(arena, args, eng.dyn_store, vis_ref, base_ctx, now_us, mut uuid_nonce, params, sess.branch_id)?
+                    let got: bool = lock_try_acquire(mut locks, k, sess.conn_idx, sess.pid, is_xact && sess.tx_status == .Active)
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_BOOL })
+                    row_vals.push(.Bool(got))
+                    handled = true
+                } else if lo == "pg_advisory_lock" || lo == "pg_advisory_xact_lock" {
+                    let is_xact: bool = lo == "pg_advisory_xact_lock"
+                    let k: AdvisoryLockKey = eval_advisory_key_args(arena, args, eng.dyn_store, vis_ref, base_ctx, now_us, mut uuid_nonce, params, sess.branch_id)?
+                    let outcome: LockAcquireOutcome = lock_acquire_or_park(mut locks, k, sess.conn_idx, sess.pid, is_xact && sess.tx_status == .Active)
+                    match outcome {
+                        .Acquired => {
+                            out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
+                            row_vals.push(.Text(""))
+                            handled = true
+                        }
+                        .Deadlock => {
+                            fail SqlError {
+                                sqlstate: "40P01",
+                                message: "deadlock detected while waiting for advisory lock",
+                                hint: "",
+                            }
+                        }
+                        .Parked => {
+                            rt.parked_on_lock = true
+                            rt.parked_col_name = cname
+                            rt.parked_col_oid = OID_TEXT
+                            fail SqlError { sqlstate: "__PARK__", message: "parked on advisory lock", hint: "" }
+                        }
+                    }
+                } else if lo == "pg_advisory_unlock" {
+                    let k: AdvisoryLockKey = eval_advisory_key_args(arena, args, eng.dyn_store, vis_ref, base_ctx, now_us, mut uuid_nonce, params, sess.branch_id)?
+                    let (was_held, woken) = lock_unlock_session(mut locks, k, sess.pid)
+                    if woken is .Some(wc) { rt.woken_conns.push(wc) }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_BOOL })
+                    row_vals.push(.Bool(was_held))
+                    handled = true
+                } else if lo == "pg_advisory_unlock_all" {
+                    push_woken_vec(mut rt.woken_conns, lock_unlock_all_session(mut locks, sess.pid))
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
-                    row_vals.push(.Text("vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)"))
-                    handled_builtin = true
-                } else if name == "current_database" || name == "current_branch" {
-                    let cname: str = match it.alias { .Some(a) => a.clone(), .None => "current_database" }
+                    row_vals.push(.Text(""))
+                    handled = true
+                } else if lo == "pg_notify" {
+                    if args.len() != 2u64 {
+                        fail SqlError { sqlstate: "42883", message: "pg_notify(channel, payload) expects 2 arguments", hint: "" }
+                    }
+                    let cv: DynVal = eval_expr_ctx(arena, args[0u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    let pv: DynVal = eval_expr_ctx(arena, args[1u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    if cv is .Null {
+                        fail SqlError { sqlstate: "22023", message: "channel name cannot be null", hint: "" }
+                    }
+                    let ch_str: str = dyn_val_to_cell(cv).text
+                    let pay_str: str = if pv is .Null { "" } else { dyn_val_to_cell(pv).text }
+                    let pn = PendingNotify {
+                        branch_id: sess.branch_id,
+                        channel: ch_str,
+                        payload: pay_str,
+                        sender_pid: sess.pid,
+                    }
+                    if sess.tx_status == .Active {
+                        sess.staged_notifies.push(move pn)
+                    } else {
+                        rt.emitted_notifies.push(move pn)
+                    }
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
-                    row_vals.push(.Text(sess.branch_name.clone()))
-                    handled_builtin = true
+                    row_vals.push(.Text(""))
+                    handled = true
                 }
             }
             _ => (),
         }
-        if handled_builtin { continue }
+        if handled { continue }
 
-        let vis_opt: Option<CatalogRef> = try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)
-        let vis_ref: CatalogRef = vis_opt ?? dyn_store_initial_catalog()
-        let empty_ctx: EvalRowCtx = eval_ctx_empty()
-        let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
-        let dv: DynVal = eval_expr_ctx(arena, eid, eng.dyn_store, vis_ref, empty_ctx, empty_cache, now_us, mut uuid_nonce, params)?
-        let oid: i32 = match dv {
-            .Bool(_) => OID_BOOL,
-            .Bytes(_) => OID_BYTEA,
-            .Int(_) => OID_INT8,
-            .FloatBits(_) => OID_FLOAT8,
-            .TimestampUs(_) => OID_TIMESTAMPTZ,
-            .Uuid(_, _) => OID_UUID,
-            .Jsonb(_) => OID_JSONB,
-            _ => OID_TEXT,
+        let dv: DynVal = eval_expr_ctx(arena, eid, eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+        let inf_oid: u32 = infer_expr_type_oid(arena, eid, eng.dyn_store, .None)
+        let oid: i32 = if inf_oid != 0u32 && !(dv is .Null) {
+            inf_oid.to_i32()
+        } else {
+            match dv {
+                .Bool(_) => OID_BOOL,
+                .Bytes(_) => OID_BYTEA,
+                .Int(_) => OID_INT8,
+                .FloatBits(_) => OID_FLOAT8,
+                .TimestampUs(_) => OID_TIMESTAMPTZ,
+                .Uuid(_, _) => OID_UUID,
+                .Jsonb(_) => OID_JSONB,
+                _ => OID_TEXT,
+            }
         }
-        let cname: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
+        let cname: str = match it.alias {
+            .Some(a) => a.clone(),
+            .None => match arena.nodes[eid.idx.to_u64()] {
+                .FuncCall { name, .. } => std.text.ascii_lower_str(name),
+                _ => "?column?",
+            },
+        }
         out_cols.push(QueryColumn { name: cname, type_oid: oid })
         row_vals.push(move dv)
     }
@@ -447,12 +753,20 @@ fn exec_constant_select(
     }
 }
 
+fn is_supported_extension(name: str) -> bool {
+    let lo: str = std.text.ascii_lower_str(name)
+    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext"
+}
+
 fn exec_single_stmt_raw(
     mut eng: VeinEngine,
     mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     stmt: Stmt,
     arena: ExprArena,
     params: Vec<DynVal>,
+    mut rt: ExecRuntime,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
     if stmt is .Empty {
         return QueryResult { tag: "", columns: [], rows: [] }
@@ -466,6 +780,7 @@ fn exec_single_stmt_raw(
                 }
                 sess.tx_status = .Idle
                 sess.active_tx_id = .None
+                tx_finish_rollback_side_effects(mut sess, mut locks, mut rt)
                 return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
             }
             _ => fail SqlError {
@@ -494,8 +809,10 @@ fn exec_single_stmt_raw(
                 sess.tx_status = .Idle
                 sess.active_tx_id = .None
                 engine_tx_commit(mut eng, tid)?
+                tx_finish_commit_side_effects(mut sess, mut locks, mut rt)
             } else {
                 sess.tx_status = .Idle
+                tx_finish_commit_side_effects(mut sess, mut locks, mut rt)
             }
             return QueryResult { tag: "COMMIT", columns: [], rows: [] }
         }
@@ -505,9 +822,21 @@ fn exec_single_stmt_raw(
             }
             sess.tx_status = .Idle
             sess.active_tx_id = .None
+            tx_finish_rollback_side_effects(mut sess, mut locks, mut rt)
             return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
         }
-        .SetGuc { .. } => return QueryResult { tag: "SET", columns: [], rows: [] },
+        .SetGuc { local, name, val } => {
+            session_set_guc(mut sess, local, name, val)?
+            return QueryResult { tag: "SET", columns: [], rows: [] }
+        }
+        .ShowGuc { name } => {
+            let v: str = session_get_guc(sess, name)
+            return QueryResult {
+                tag: "SHOW",
+                columns: [QueryColumn { name: name.clone(), type_oid: OID_TEXT }],
+                rows: [[.Text(v)]],
+            }
+        }
         .Deallocate => return QueryResult { tag: "DEALLOCATE", columns: [], rows: [] },
         .Discard => return QueryResult { tag: "DISCARD", columns: [], rows: [] },
         .Checkpoint => {
@@ -515,12 +844,83 @@ fn exec_single_stmt_raw(
             engine_checkpoint(mut eng)?
             return QueryResult { tag: "CHECKPOINT", columns: [], rows: [] }
         }
+        .Listen { channel } => {
+            if sess.tx_status == .Active {
+                sess.staged_listen_ops.push(.Listen(channel.clone()))
+            } else {
+                rt.applied_listen_ops.push(.Listen(channel.clone()))
+            }
+            return QueryResult { tag: "LISTEN", columns: [], rows: [] }
+        }
+        .Unlisten { channel } => {
+            let op: ListenOp = match channel {
+                .Some(c) => .Unlisten(c.clone()),
+                .None => .UnlistenAll,
+            }
+            if sess.tx_status == .Active {
+                sess.staged_listen_ops.push(move op)
+            } else {
+                rt.applied_listen_ops.push(move op)
+            }
+            return QueryResult { tag: "UNLISTEN", columns: [], rows: [] }
+        }
+        .Notify { channel, payload } => {
+            let pay: str = match payload { .Some(s) => s.clone(), .None => "" }
+            let pn = PendingNotify {
+                branch_id: sess.branch_id,
+                channel: channel.clone(),
+                payload: pay,
+                sender_pid: sess.pid,
+            }
+            if sess.tx_status == .Active {
+                sess.staged_notifies.push(move pn)
+            } else {
+                rt.emitted_notifies.push(move pn)
+            }
+            return QueryResult { tag: "NOTIFY", columns: [], rows: [] }
+        }
+        .CreateSchema { if_not_exists, name } => {
+            if !engine_create_schema(mut eng, name, if_not_exists) {
+                fail SqlError { sqlstate: "42P06", message: "schema \"$name\" already exists", hint: "" }
+            }
+            return QueryResult { tag: "CREATE SCHEMA", columns: [], rows: [] }
+        }
+        .DropSchema { if_exists, name } => {
+            if !engine_drop_schema(mut eng, name, if_exists) {
+                fail SqlError { sqlstate: "3F000", message: "schema \"$name\" does not exist", hint: "" }
+            }
+            return QueryResult { tag: "DROP SCHEMA", columns: [], rows: [] }
+        }
+        .CreateExtension { name, .. } => {
+            if !is_supported_extension(name) {
+                fail SqlError {
+                    sqlstate: "0A000",
+                    message: "extension \"$name\" is not supported by vein",
+                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext",
+                }
+            }
+            return QueryResult { tag: "CREATE EXTENSION", columns: [], rows: [] }
+        }
         _ => (),
     }
 
     ensure_session_branch(eng, mut sess)?
 
+    // Track branch write-lock owner PID when explicit tx acquires write lock
+    if sess.active_tx_id is .Some(_) {
+        if eng.branch_write_lock.contains(sess.branch_id) {
+            // already tracked
+        }
+    }
+
     if dyn_exec_stmt(mut eng, mut sess, stmt, arena, params)? is .Some(res) {
+        if sess.active_tx_id is .Some(tid) {
+            if eng.branch_write_lock.lookup(sess.branch_id) is .Some(holder_tid) {
+                if holder_tid == tid {
+                    lock_note_branch_write_holder(mut locks, sess.branch_id, sess.pid)
+                }
+            }
+        }
         return res
     }
 
@@ -594,11 +994,6 @@ fn exec_single_stmt_raw(
                 rows: [[.Text(j)]],
             }
         }
-        .ShowGuc { name } => QueryResult {
-            tag: "SHOW",
-            columns: [QueryColumn { name: name.clone(), type_oid: OID_TEXT }],
-            rows: [[.Text("on")]],
-        },
         .Insert { table, rows, .. } => {
             if table != "events" {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -645,14 +1040,60 @@ fn exec_single_stmt_raw(
                 rows: [[.Text(j)]],
             }
         }
-        .Select { items, from_schema, from_table, where_expr, limit, contract, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract } => {
             let .Some(tbl) = from_table else {
-                return exec_constant_select(mut eng, sess, items, arena, params)?
+                return exec_constant_select(mut eng, mut sess, mut locks, items, arena, params, mut rt)?
             }
-            let sch: str = from_schema ?? "public"
-            if (sch == "pg_catalog" || tbl == "pg_type") && tbl == "pg_type" {
-                return exec_virtual_pg_type(items, arena)
+            let plan: SubqueryPlan = make_select_plan_from_stmt(
+                items,
+                from_schema,
+                .Some(tbl.clone()),
+                from_alias,
+                joins,
+                where_expr,
+                group_by,
+                having,
+                order_by,
+                limit,
+                offset,
+            )
+            if plan_uses_pg_catalog(plan, arena) {
+                let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+                let lock_rows: Vec<PgLockRow> = lock_snapshot_rows(locks)
+                let (scratch_ds, scratch_ref) = build_pg_catalog_scratch(
+                    eng.dyn_store,
+                    vis_ref,
+                    eng.user_schemas.view_of(),
+                    lock_rows.view_of(),
+                    sessions,
+                    plan,
+                    arena,
+                    true,
+                )
+                let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
+                let uuid_nonce: u64 = eng.uuid_nonce
+                defer { eng.uuid_nonce = uuid_nonce }
+                let si = EvalSessionInfo {
+                    pid: sess.pid,
+                    branch_name: sess.branch_name.clone(),
+                    current_schema: sess.current_schema.clone(),
+                    deadline_ns: sess.query_deadline_ns,
+                }
+                return exec_subquery_plan(
+                    scratch_ds,
+                    scratch_ref,
+                    plan,
+                    arena,
+                    false,
+                    [],
+                    [],
+                    now_us,
+                    mut uuid_nonce,
+                    params,
+                    si,
+                )?
             }
+
             let tid: Option<u64> = .None
             let aid: Option<u64> = .None
             extract_builtin_filters(arena, where_expr, mut tid, mut aid)
@@ -728,9 +1169,6 @@ fn exec_single_stmt_raw(
                 }
             }
 
-            if sch == "pg_catalog" {
-                return QueryResult { tag: "SELECT 0", columns: [], rows: [] }
-            }
             fail SqlError { sqlstate: "42P01", message: "relation '$tbl' does not exist", hint: "" }
         }
         _ => fail SqlError { sqlstate: "42601", message: "unsupported SQL statement", hint: "" },
@@ -740,11 +1178,14 @@ fn exec_single_stmt_raw(
 fn exec_single_stmt(
     mut eng: VeinEngine,
     mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     stmt: Stmt,
     arena: ExprArena,
     params: Vec<DynVal>,
+    mut rt: ExecRuntime,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
-    exec_single_stmt_raw(mut eng, mut sess, stmt, arena, params) catch {
+    exec_single_stmt_raw(mut eng, mut sess, mut locks, sessions, stmt, arena, params, mut rt) catch {
         EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
         EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
@@ -769,15 +1210,27 @@ fn needs_no_implicit_tx(stmts: Vec<Stmt>) -> bool {
     false
 }
 
-pub fn sql_exec_parsed(
+/// Full reactor-aware SQL execution entry point (supports advisory locks, parking,
+/// transactional LISTEN/NOTIFY, `pg_catalog` live snapshots, and `statement_timeout`).
+pub fn sql_exec_parsed_rt(
     mut eng: VeinEngine,
     mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     stmts: Vec<Stmt>,
     arena: ExprArena,
     params: Vec<DynVal>,
     allow_implicit_tx: bool,
+    mut rt: ExecRuntime,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     if stmts.len() == 0u64 { return [] }
+
+    sess.query_deadline_ns = if sess.statement_timeout_ms > 0u64 {
+        std.sys.Clock.now() + sess.statement_timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    defer { sess.query_deadline_ns = 0u64 }
 
     let use_implicit: bool = allow_implicit_tx
         && stmts.len() > 1u64
@@ -800,7 +1253,7 @@ pub fn sql_exec_parsed(
     let results: Vec<QueryResult> = Vec.with_capacity(stmts.len())
     for i in 0..stmts.len() {
         let res: Result<QueryResult, SqlError> = try {
-            let r: QueryResult = exec_single_stmt(mut eng, mut sess, stmts[i], arena, params)?
+            let r: QueryResult = exec_single_stmt(mut eng, mut sess, mut locks, sessions, stmts[i], arena, params, mut rt)?
             Result.Ok(r)
         } catch {
             SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
@@ -811,10 +1264,14 @@ pub fn sql_exec_parsed(
         match res {
             .Ok(r) => results.push(move r),
             .Err(se) => {
+                if rt.parked_on_lock {
+                    fail se
+                }
                 if implicit_tx_id is .Some(tid) {
                     engine_tx_rollback(mut eng, tid)
                     sess.tx_status = .Idle
                     sess.active_tx_id = .None
+                    tx_finish_rollback_side_effects(mut sess, mut locks, mut rt)
                 } else if sess.tx_status == .Active {
                     sess.tx_status = .Aborted
                 }
@@ -837,17 +1294,35 @@ pub fn sql_exec_parsed(
             EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
             _ => ?,
         }
+        tx_finish_commit_side_effects(mut sess, mut locks, mut rt)
     }
     results
 }
 
-pub fn sql_exec_with_arena(
+pub fn sql_exec_parsed(
     mut eng: VeinEngine,
     mut sess: SessionState,
+    stmts: Vec<Stmt>,
+    arena: ExprArena,
+    params: Vec<DynVal>,
+    allow_implicit_tx: bool,
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let locks: LockManager = lock_manager_new()
+    let empty_sess: Vec<ActiveSessionSnap> = []
+    let rt: ExecRuntime = exec_runtime_new()
+    sql_exec_parsed_rt(mut eng, mut sess, mut locks, empty_sess.view_of(), stmts, arena, params, allow_implicit_tx, mut rt)?
+}
+
+pub fn sql_exec_with_arena_rt(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     query: str,
     params: Vec<DynVal>,
     mut arena: ExprArena,
     allow_implicit_tx: bool,
+    mut rt: ExecRuntime,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     expr_arena_clear(mut arena)
     let stmts: Vec<Stmt> = parse_sql_into(query, mut arena) catch {
@@ -858,7 +1333,21 @@ pub fn sql_exec_with_arena(
             fail SqlError { sqlstate, message, hint, detail, table, column, constraint }
         }
     }
-    sql_exec_parsed(mut eng, mut sess, stmts, arena, params, allow_implicit_tx)?
+    sql_exec_parsed_rt(mut eng, mut sess, mut locks, sessions, stmts, arena, params, allow_implicit_tx, mut rt)?
+}
+
+priv fn sql_exec_with_arena(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    query: str,
+    params: Vec<DynVal>,
+    mut arena: ExprArena,
+    allow_implicit_tx: bool,
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let locks: LockManager = lock_manager_new()
+    let empty_sess: Vec<ActiveSessionSnap> = []
+    let rt: ExecRuntime = exec_runtime_new()
+    sql_exec_with_arena_rt(mut eng, mut sess, mut locks, empty_sess.view_of(), query, params, mut arena, allow_implicit_tx, mut rt)?
 }
 
 priv fn sql_exec_params(
@@ -879,7 +1368,7 @@ priv fn sql_exec_params(
     sql_exec_with_arena(mut eng, mut sess, query, typed, mut arena, true)?
 }
 
-pub fn sql_exec(
+priv fn sql_exec(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
