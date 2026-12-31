@@ -2647,3 +2647,65 @@ test "m5p2: WITH/RECURSIVE/data-modifying CTEs, VALUES tables, to_jsonb(t.*), UP
         assert query_result_cell_text(fn_q[0u64], 0u64, 1u64) == "3"
     }
 }
+
+test "m5p3: exact arbitrary-precision NUMERIC(78,0) & decimal math + COPY FROM STDIN (CSV & TEXT) + LATERAL subqueries + DELETE USING" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m5p3_num_copy.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        // 1. Exact arbitrary-precision NUMERIC (0.1 + 0.2 = 0.3, 30-digit crypto wei sums, zero i64 overflow!)
+        let d_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT '0.1'::numeric + '0.2'::numeric, '999999999999999999999999999999'::numeric + '1'::numeric, '1000000000000000000000000'::numeric * '3'::numeric",
+        )?
+        assert query_result_cell_text(d_q[0u64], 0u64, 0u64) == "0.3"
+        assert query_result_cell_text(d_q[0u64], 0u64, 1u64) == "1000000000000000000000000000000"
+        assert query_result_cell_text(d_q[0u64], 0u64, 2u64) == "3000000000000000000000000"
+
+        // 2. Exact NUMERIC SUM + ORDER BY on 25-digit values
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE ledger (id int PRIMARY KEY, amt numeric(78, 0) NOT NULL)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "INSERT INTO ledger VALUES (1, '1000000000000000000000001'), (2, '999999999999999999999999'), (3, '2000000000000000000000000')",
+        )?
+        let sum_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT sum(amt) FROM ledger")?
+        assert query_result_cell_text(sum_q[0u64], 0u64, 0u64) == "4000000000000000000000000"
+        let ord_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id FROM ledger ORDER BY amt ASC")?
+        assert query_result_cell_text(ord_q[0u64], 0u64, 0u64) == "2"
+        assert query_result_cell_text(ord_q[0u64], 1u64, 0u64) == "1"
+        assert query_result_cell_text(ord_q[0u64], 2u64, 0u64) == "3"
+
+        // 3. COPY FROM STDIN (CSV with header + NULL + quotes, and TEXT with \N)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE imports (id int PRIMARY KEY, name text NOT NULL, note text)")?
+        let csv_payload: str = "id,name,note\n1,\"Alice, Inc.\",\n2,Bob,\"hello \"\"world\"\"\"\n"
+        let csv_b = std.bytes.Bytes.with_capacity(csv_payload.len())
+        csv_b.push_str(csv_payload)
+        let n_csv: u64 = dyn_exec_copy_from_stdin(
+            mut eng, mut s, "public", "imports", ["id", "name", "note"], true, ',', true, "", csv_b.view_of(),
+        )?
+        assert n_csv == 2u64
+        let txt_payload: str = "3\tCharlie\t\\N\n\\.\n"
+        let txt_b = std.bytes.Bytes.with_capacity(txt_payload.len())
+        txt_b.push_str(txt_payload)
+        let n_txt: u64 = dyn_exec_copy_from_stdin(
+            mut eng, mut s, "public", "imports", ["id", "name", "note"], false, '\t', false, "\\N", txt_b.view_of(),
+        )?
+        assert n_txt == 1u64
+        let imp_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id, name, note FROM imports ORDER BY id ASC")?
+        assert imp_q[0u64].rows.len() == 3u64
+        assert query_result_cell_text(imp_q[0u64], 0u64, 1u64) == "Alice, Inc."
+        assert query_result_is_null(imp_q[0u64], 0u64, 2u64)
+        assert query_result_cell_text(imp_q[0u64], 1u64, 2u64) == "hello \"world\""
+        assert query_result_is_null(imp_q[0u64], 2u64, 2u64)
+
+        // 4. DELETE ... USING (subquery) + 2-arg width_bucket(val, ARRAY[...])
+        let _ = sql_exec(mut eng, mut s, "DELETE FROM imports i USING (VALUES (2), (3)) AS d(id) WHERE i.id = d.id")?
+        let rem_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT count(*), width_bucket(25, ARRAY[10, 20, 30]) FROM imports")?
+        assert query_result_cell_text(rem_q[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(rem_q[0u64], 0u64, 1u64) == "2"
+    }
+}

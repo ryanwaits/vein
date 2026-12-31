@@ -505,7 +505,6 @@ struct PortalEntry {
     next_row: u64
 }
 
-@derive(std.Eq)
 enum ConnPhase {
     Startup,
     Ready,
@@ -517,6 +516,16 @@ enum ConnPhase {
     },
     WaitingForRetry {
         is_simple: bool,
+    },
+    CopyIn {
+        schema: str,
+        table: str,
+        cols: Vec<str>,
+        is_csv: bool,
+        delimiter: u8,
+        has_header: bool,
+        null_str: str,
+        buf: std.bytes.Bytes,
     },
     Closing,
 }
@@ -1151,6 +1160,68 @@ fn process_ready_frame(
         c.skip_until_sync = false
         let query: str = cstr_from_slice(raw)
         c.last_query = query.clone()
+        // Intercept `COPY ... FROM STDIN` to enter PostgreSQL CopyIn streaming protocol ('G' / 'd' / 'c' / 'f')
+        let copy_check: Option<Stmt> = match try parse_sql(query) {
+            .Ok(ps) => {
+                if ps.stmts.len() == 1u64 {
+                    match try ps.stmts.pop() {
+                        .Ok(st) => if st is .CopyFromStdin { .. } { .Some(move st) } else { .None },
+                        .Err(_) => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .Err(_) => .None,
+        }
+        if copy_check is .Some(.CopyFromStdin { schema, table, cols, is_csv, delimiter, has_header, null_str }) {
+            let vis_opt: Option<CatalogRef> = try engine_visible_catalog(r.eng, c.sess.branch_id, c.sess.active_tx_id)
+            let ncols_copy: u16 = match vis_opt {
+                .Some(vr) => match dyn_store_find_table(r.eng.dyn_store, vr, schema, table) {
+                    .Some(toid) => {
+                        if cols.len() > 0u64 {
+                            cols.len().to_u16()
+                        } else {
+                            match dyn_store_table_state(r.eng.dyn_store, vr, toid) {
+                                .Some(ts) => {
+                                    let cnt: u16 = 0u16
+                                    for ci in 0..r.eng.dyn_store.schemas[ts.schema_id.to_u64()].cols.len() {
+                                        if !r.eng.dyn_store.schemas[ts.schema_id.to_u64()].cols[ci].is_dropped { cnt += 1u16 }
+                                    }
+                                    cnt
+                                }
+                                .None => 0u16,
+                            }
+                        }
+                    }
+                    .None => {
+                        write_error(mut c.tx_buf, "42P01", "relation '$table' does not exist", "")
+                        if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
+                        write_ready(mut c.tx_buf, c.sess.tx_status)
+                        return true
+                    }
+                },
+                .None => 0u16,
+            }
+            // Write CopyInResponse ('G')
+            let lo: u64 = begin_pg_frame(mut c.tx_buf, 'G')
+            c.tx_buf.push_byte(0u8) // text overall format
+            c.tx_buf.push_u16_be(ncols_copy)
+            for _ in 0..ncols_copy.to_u64() { c.tx_buf.push_u16_be(0u16) }
+            end_pg_frame(mut c.tx_buf, lo)
+            c.phase = .CopyIn {
+                schema,
+                table,
+                cols,
+                is_csv,
+                delimiter,
+                has_header,
+                null_str,
+                buf: std.bytes.Bytes.with_capacity(4096u64),
+            }
+            sync_conn_poll_interest(mut r.poller, mut c)
+            return true
+        }
         let cur_snap = ActiveSessionSnap {
             branch_id: c.sess.branch_id,
             datname: c.sess.branch_name.clone(),
@@ -1540,6 +1611,82 @@ fn process_ready_frame(
     true
 }
 
+fn process_copy_in_frame(
+    mut r: PgReactor,
+    mut c: Conn,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let avail: u64 = c.rx_buf.len() - c.rx_off
+    if avail < 5u64 { return false }
+    let raw_all: [u8] = c.rx_buf.view_of()
+    let tag: u8 = raw_all[c.rx_off]
+    let msg_len: u64 = std.bytes.load_u32_be(raw_all, c.rx_off + 1u64).to_u64()
+    if msg_len < 4u64 || msg_len > PG_MAX_FRAME_BYTES {
+        write_error(mut c.tx_buf, "08P01", "invalid PG wire message length in COPY", "")
+        c.close_after_flush = true
+        return false
+    }
+    let frame_total: u64 = 1u64 + msg_len
+    if avail < frame_total { return false }
+    let payload: Vec<u8> = raw_all[(c.rx_off + 5u64)..(c.rx_off + frame_total)].to_vec()
+    c.rx_off += frame_total
+
+    let old_phase: ConnPhase = std.mem.replace(mut c.phase, .Ready)
+    let .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf } = move old_phase else {
+        return false
+    }
+
+    if tag == 'd' {
+        buf.push_bytes(payload.view_of())
+        c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf }
+        return true
+    }
+    if tag == 'c' {
+        let res: Result<u64, SqlError> = try {
+            let cnt: u64 = dyn_exec_copy_from_stdin(
+                mut r.eng, mut c.sess, schema, table, cols.view_of(),
+                is_csv, delimiter, has_header, null_str, buf.view_of(),
+            )?
+            Result.Ok(cnt)
+        } catch {
+            SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
+                Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
+            }
+            EngineError.BranchExists { name } => Result.Err(map_engine_err(.BranchExists { name })),
+            EngineError.BranchNotFound { name } => Result.Err(map_engine_err(.BranchNotFound { name })),
+            EngineError.CannotDropMain => Result.Err(map_engine_err(.CannotDropMain)),
+            EngineError.CapacityExceeded => Result.Err(map_engine_err(.CapacityExceeded)),
+            EngineError.LockNotAvailable { branch_id } => Result.Err(map_engine_err(.LockNotAvailable { branch_id })),
+            EngineError.SerializationFailure => Result.Err(map_engine_err(.SerializationFailure)),
+            EngineError.ActiveTransaction => Result.Err(map_engine_err(.ActiveTransaction)),
+            EngineError.WalFailure { err } => Result.Err(map_engine_err(.WalFailure { err })),
+            EngineError.PlanContractViolation { reason, remediation } => Result.Err(map_engine_err(.PlanContractViolation { reason, remediation })),
+            std.sys.IoError { .. } => Result.Err(SqlError { sqlstate: "58030", message: "WAL I/O error during COPY", hint: "" }),
+        }
+        match res {
+            .Ok(cnt) => write_command_complete(mut c.tx_buf, "COPY $cnt"),
+            .Err(se) => {
+                if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
+                write_sql_error(mut c.tx_buf, se)
+            }
+        }
+        flush_deferred_notifies_if_idle(mut c)
+        write_ready(mut c.tx_buf, c.sess.tx_status)
+        sync_idle_tx_timer(mut r.timers, c)
+        return true
+    }
+    if tag == 'f' {
+        if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
+        write_error(mut c.tx_buf, "57014", "COPY from stdin failed: client aborted", "")
+        flush_deferred_notifies_if_idle(mut c)
+        write_ready(mut c.tx_buf, c.sess.tx_status)
+        sync_idle_tx_timer(mut r.timers, c)
+        return true
+    }
+    // Unexpected message during CopyIn
+    c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf }
+    true
+}
+
 fn reactor_handle_readable(
     mut r: PgReactor,
     idx: u64,
@@ -1574,6 +1721,8 @@ fn reactor_handle_readable(
             if !process_startup_frame(mut r, mut c) { break }
         } else if c.phase is .Ready {
             if !process_ready_frame(mut r, mut c) { break }
+        } else if c.phase is .CopyIn { .. } {
+            if !process_copy_in_frame(mut r, mut c) { break }
         } else {
             break
         }

@@ -2351,6 +2351,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         let alias: Option<str> = if p_eat_kw(mut p, "as") {
             .Some(p_expect_ident(mut p)?)
         } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+            && !p_is_kw(p, "using")
             && !p_is_kw(p, "where")
             && !p_is_kw(p, "returning")
         {
@@ -2358,13 +2359,32 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         } else {
             .None
         }
+        let using_schema: Option<str> = .None
+        let using_table: Option<str> = .None
+        let using_alias: Option<str> = .None
+        let using_subquery: Option<u32> = .None
+        let using_col_aliases: Vec<str> = []
+        if p_eat_kw(mut p, "using") {
+            if p_eat_kind(mut p, .LParen) {
+                let sub_plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+                p_expect_kind(mut p, .RParen, "')' closing DELETE USING subquery")?
+                using_subquery = .Some(expr_arena_push_subquery(mut arena, move sub_plan))
+            } else {
+                let (usch, utbl) = p_parse_table_name(mut p)?
+                using_schema = .Some(usch)
+                using_table = .Some(utbl)
+            }
+            let (ual, ucols) = p_parse_from_alias_and_cols(mut p)?
+            using_alias = ual
+            using_col_aliases = ucols
+        }
         let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
             .Some(p_parse_expr(mut p, mut arena)?)
         } else {
             .None
         }
         let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
-        return .Delete { schema, table, alias, where_expr, returning }
+        return .Delete { schema, table, alias, where_expr, returning, using_schema, using_table, using_alias, using_subquery, using_col_aliases }
     }
 
     // EXPLAIN [FORMAT JSON] SELECT ...
@@ -2382,6 +2402,56 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
         }
         return .Explain { from_schema: .None, from_table: .None, where_expr: .None }
+    }
+
+    // COPY [schema.]table [(cols...)] FROM STDIN [WITH] [(FORMAT csv|text, HEADER, DELIMITER ',', NULL '...')]
+    if p_eat_kw(mut p, "copy") {
+        let (schema, table) = p_parse_table_name(mut p)?
+        let cols: Vec<str> = if p_peek(p).kind == .LParen {
+            p_parse_ident_list_parens(mut p)?
+        } else {
+            []
+        }
+        p_expect_kw(mut p, "from")?
+        p_expect_kw(mut p, "stdin")?
+        let is_csv: bool = false
+        let delimiter: u8 = '\t'
+        let delim_set: bool = false
+        let has_header: bool = false
+        let null_str: str = "\\N"
+        let null_set: bool = false
+        let _ = p_eat_kw(mut p, "with")
+        let in_parens: bool = p_eat_kind(mut p, .LParen)
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+            if in_parens && p_eat_kind(mut p, .RParen) { break }
+            if p_eat_kind(mut p, .Comma) { continue }
+            if p_eat_kw(mut p, "format") {
+                if p_eat_kw(mut p, "csv") { is_csv = true }
+                else { let _ = p_eat_kw(mut p, "text"); is_csv = false }
+            } else if p_eat_kw(mut p, "csv") {
+                is_csv = true
+            } else if p_eat_kw(mut p, "header") {
+                if p_eat_kw(mut p, "false") || p_eat_kw(mut p, "off") { has_header = false }
+                else { let _ = p_eat_kw(mut p, "true") || p_eat_kw(mut p, "on"); has_header = true }
+            } else if p_eat_kw(mut p, "delimiter") {
+                let _ = p_eat_kw(mut p, "as")
+                let tk: Token = p_bump(mut p)
+                let ds: str = decode_str_lit(p.sql, tk)
+                if ds.len() > 0u64 { delimiter = ds.byte(0u64); delim_set = true }
+            } else if p_eat_kw(mut p, "null") {
+                let _ = p_eat_kw(mut p, "as")
+                let tk: Token = p_bump(mut p)
+                null_str = decode_str_lit(p.sql, tk)
+                null_set = true
+            } else {
+                p.pos += 1u64
+            }
+        }
+        if is_csv {
+            if !delim_set { delimiter = ',' }
+            if !null_set { null_str = "" }
+        }
+        return .CopyFromStdin { schema, table, cols, is_csv, delimiter, has_header, null_str }
     }
 
     // WITH [RECURSIVE] cte1 [(cols)] AS ([NOT] MATERIALIZED) (...), ... <main_stmt>

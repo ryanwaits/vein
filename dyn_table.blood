@@ -179,6 +179,12 @@ pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
     }
     let ca: DynCell = dyn_val_to_cell(a)
     let cb: DynCell = dyn_val_to_cell(b)
+    // Exact arbitrary-precision NUMERIC comparison when both operands are valid decimals
+    if num_parse(ca.text) is .Some(na) {
+        if num_parse(cb.text) is .Some(nb) {
+            return .Some(num_cmp(na, nb))
+        }
+    }
     if ca.text == cb.text { return .Some(0i32) }
     if ca.text < cb.text { .Some(-1i32) } else { .Some(1i32) }
 }
@@ -429,26 +435,69 @@ pub fn eval_expr_ast(
                         }
                         return .TimestampUs(if op == .Add { tus + delta } else { tus - delta })
                     }
-                    let .Some(a) = dyn_val_as_i64(lv) else {
-                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
-                    }
-                    let .Some(b) = dyn_val_as_i64(rv) else {
-                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
-                    }
-                    match op {
-                        .Add => .Int(a + b),
-                        .Sub => .Int(a - b),
-                        .Mul => .Int(a * b),
-                        .Div => {
-                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
-                            .Int(a / b)
+                    let both_int: bool = (lv is .Int(_)) && (rv is .Int(_))
+                    if both_int {
+                        let .Int(a) = lv else { return .Null }
+                        let .Int(b) = rv else { return .Null }
+                        if (op == .Div || op == .Mod) && b == 0i64 {
+                            fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" }
                         }
-                        .Mod => {
-                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
-                            .Int(a % b)
+                        let safe_i64: bool = match op {
+                            .Add | .Sub => a > -4611686018427387904i64 && a < 4611686018427387904i64
+                                && b > -4611686018427387904i64 && b < 4611686018427387904i64,
+                            .Mul => a > -3037000499i64 && a < 3037000499i64
+                                && b > -3037000499i64 && b < 3037000499i64,
+                            .Div | .Mod => !(a == -9223372036854775807i64 && b == -1i64),
+                            _ => false,
                         }
-                        _ => .Null,
+                        if safe_i64 {
+                            return match op {
+                                .Add => .Int(a + b),
+                                .Sub => .Int(a - b),
+                                .Mul => .Int(a * b),
+                                .Div => .Int(a / b),
+                                .Mod => .Int(a % b),
+                                _ => .Null,
+                            }
+                        }
                     }
+                    if sql_numeric_binop(op, dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)? is .Some(num_res) {
+                        return .Text(num_res)
+                    }
+                    if dyn_val_as_i64(lv) is .Some(a) {
+                        if dyn_val_as_i64(rv) is .Some(b) {
+                            return match op {
+                                .Add => .Int(a + b),
+                                .Sub => .Int(a - b),
+                                .Mul => .Int(a * b),
+                                .Div => {
+                                    if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    .Int(a / b)
+                                }
+                                .Mod => {
+                                    if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    .Int(a % b)
+                                }
+                                _ => .Null,
+                            }
+                        }
+                    }
+                    if (try std.num.parse_f64(dyn_val_to_cell(lv).text)) is .Ok(fa) {
+                        if (try std.num.parse_f64(dyn_val_to_cell(rv).text)) is .Ok(fb) {
+                            let fr: f64 = match op {
+                                .Add => fa + fb,
+                                .Sub => fa - fb,
+                                .Mul => fa * fb,
+                                .Div => {
+                                    if fb == 0.0 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    fa / fb
+                                }
+                                _ => 0.0,
+                            }
+                            return .FloatBits(fr.to_bits())
+                        }
+                    }
+                    fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
                 }
                 _ => .Null,
             }
@@ -1424,6 +1473,206 @@ fn validate_existing_exclude(
 // ---------------------------------------------------------------------------
 // 4. Dynamic Table AST Executor (DDL, Constraints, Indexes, Upserts, Relational)
 // ---------------------------------------------------------------------------
+
+/// Bulk-inserts rows from `COPY ... FROM STDIN` (CSV or PostgreSQL TEXT format)
+/// with full NOT NULL / CHECK / UNIQUE / FK / DEFAULT / sequence / WAL enforcement.
+pub fn dyn_exec_copy_from_stdin(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    schema: str,
+    table: str,
+    cols: [str],
+    is_csv: bool,
+    delimiter: u8,
+    has_header: bool,
+    null_str: str,
+    raw_bytes: [u8],
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
+    let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+    let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+        fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+    }
+    let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+        fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+    }
+    let sid: u64 = ts.schema_id.to_u64()
+    let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
+
+    let target_idx: Vec<u64> = []
+    if cols.len > 0u64 {
+        for c in 0..cols.len {
+            let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], cols[c]) else {
+                fail SqlError { sqlstate: "42703", message: "column '${cols[c]}' of relation '$table' does not exist", hint: "" }
+            }
+            target_idx.push(ci)
+        }
+    } else {
+        for c in 0..ncols {
+            if !eng.dyn_store.schemas[sid].cols[c].is_dropped {
+                target_idx.push(c)
+            }
+        }
+    }
+
+    let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
+    let uuid_nonce: u64 = eng.uuid_nonce
+    defer { eng.uuid_nonce = uuid_nonce }
+
+    let scratch_parent: CatalogRef = vis_ref
+    let scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut scratch_parent)
+    defer { dyn_catalog_release(mut eng.dyn_store, scratch_ref) }
+
+    let ops: Vec<WalOp> = []
+    let next_rid: u64 = ts.next_row_id
+    let inserted: u64 = 0u64
+    let pos: u64 = 0u64
+    let n: u64 = raw_bytes.len
+    let line_num: u64 = 0u64
+
+    while pos < n {
+        // Parse one logical record (handling quoted newlines in CSV)
+        let fields: Vec<(str, bool)> = [] // (text, was_quoted)
+        let cur = std.bytes.Bytes.with_capacity(32u64)
+        let in_quote: bool = false
+        let field_quoted: bool = false
+        let saw_any: bool = false
+
+        while pos < n {
+            let b: u8 = raw_bytes[pos]
+            if is_csv {
+                if in_quote {
+                    if b == '"' {
+                        if pos + 1u64 < n && raw_bytes[pos + 1u64] == '"' {
+                            cur.push_byte('"')
+                            pos += 2u64
+                        } else {
+                            in_quote = false
+                            pos += 1u64
+                        }
+                    } else {
+                        cur.push_byte(b)
+                        pos += 1u64
+                    }
+                } else if b == '"' && cur.len() == 0u64 {
+                    in_quote = true
+                    field_quoted = true
+                    saw_any = true
+                    pos += 1u64
+                } else if b == delimiter {
+                    let s: str = (try cur.to_str()).ok() ?? ""
+                    fields.push((s, field_quoted))
+                    cur.clear()
+                    field_quoted = false
+                    saw_any = true
+                    pos += 1u64
+                } else if b == '\r' || b == '\n' {
+                    pos += 1u64
+                    if b == '\r' && pos < n && raw_bytes[pos] == '\n' { pos += 1u64 }
+                    break
+                } else {
+                    cur.push_byte(b)
+                    saw_any = true
+                    pos += 1u64
+                }
+            } else {
+                // PostgreSQL TEXT format
+                if b == '\\' && pos + 1u64 < n {
+                    let nb: u8 = raw_bytes[pos + 1u64]
+                    if nb == 'N' && cur.len() == 0u64 {
+                        cur.push_byte('\\')
+                        cur.push_byte('N')
+                    } else if nb == '.' && cur.len() == 0u64 && fields.len() == 0u64 {
+                        cur.push_byte('\\')
+                        cur.push_byte('.')
+                    } else if nb == 'n' { cur.push_byte('\n') }
+                    else if nb == 'r' { cur.push_byte('\r') }
+                    else if nb == 't' { cur.push_byte('\t') }
+                    else if nb == '\\' { cur.push_byte('\\') }
+                    else { cur.push_byte(nb) }
+                    saw_any = true
+                    pos += 2u64
+                } else if b == delimiter {
+                    let s: str = (try cur.to_str()).ok() ?? ""
+                    fields.push((s, false))
+                    cur.clear()
+                    saw_any = true
+                    pos += 1u64
+                } else if b == '\r' || b == '\n' {
+                    pos += 1u64
+                    if b == '\r' && pos < n && raw_bytes[pos] == '\n' { pos += 1u64 }
+                    break
+                } else {
+                    cur.push_byte(b)
+                    saw_any = true
+                    pos += 1u64
+                }
+            }
+        }
+        if !saw_any && fields.len() == 0u64 && cur.len() == 0u64 { continue }
+        let last_s: str = (try cur.to_str()).ok() ?? ""
+        if !is_csv && fields.len() == 0u64 && last_s == "\\." { break }
+        fields.push((last_s, field_quoted))
+
+        line_num += 1u64
+        if has_header && line_num == 1u64 { continue }
+
+        if fields.len() != target_idx.len() {
+            fail SqlError {
+                sqlstate: "22P04",
+                message: "COPY data line $line_num has ${fields.len()} fields, expected ${target_idx.len()}",
+                hint: "",
+            }
+        }
+
+        let supplied: Vec<bool> = Vec.with_capacity(ncols)
+        let row_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            supplied.push(false)
+            row_vals.push(eval_col_default_val(eng.dyn_store.schemas[sid].cols[c], now_us, mut uuid_nonce))
+        }
+        for fi in 0..target_idx.len() {
+            let ci: u64 = target_idx[fi]
+            let (ftxt, fquoted) = fields[fi]
+            if !fquoted && ftxt == null_str {
+                row_vals[ci] = .Null
+            } else {
+                row_vals[ci] = dyn_val_from_cell(cell_val(ftxt), eng.dyn_store.schemas[sid].cols[ci].type_oid)
+            }
+            supplied[ci] = true
+        }
+        for c in 0..ncols {
+            if !supplied[c] && !eng.dyn_store.schemas[sid].cols[c].is_dropped {
+                let seq_n: str = if eng.dyn_store.schemas[sid].cols[c].identity_seq.len() > 0u64 {
+                    eng.dyn_store.schemas[sid].cols[c].identity_seq.clone()
+                } else if eng.dyn_store.schemas[sid].cols[c].default_kind == DEF_NEXTVAL {
+                    eng.dyn_store.schemas[sid].cols[c].default_lit.clone()
+                } else {
+                    ""
+                }
+                if seq_n.len() > 0u64 {
+                    let next_v: i64 = alloc_next_seq_val(mut eng.dyn_store, mut scratch_ref, seq_n, mut ops)
+                    row_vals[c] = .Int(next_v)
+                }
+            }
+        }
+        let no_diffs: Vec<WalColDiff> = []
+        compute_generated_cols(eng.dyn_store.schemas[sid], mut row_vals, mut no_diffs, false)
+        let .Some(ts_cur) = dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) else { break }
+        validate_row_all(eng.dyn_store, scratch_ref, ts_cur, row_vals.view_of(), .None)?
+
+        let wal_row: Vec<DynVal> = Vec.with_capacity(ncols)
+        for c in 0..ncols { wal_row.push(dyn_val_clone(row_vals[c])) }
+        let _ = dyn_store_insert_row(mut eng.dyn_store, mut scratch_ref, table_oid, move row_vals)
+        ops.push(.DynInsert { table_oid, row_id: next_rid, vals: wal_row })
+        next_rid += 1u64
+        inserted += 1u64
+    }
+
+    if ops.len() > 0u64 {
+        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+    }
+    inserted
+}
 
 pub fn dyn_exec_stmt(
     mut eng: VeinEngine,
@@ -3034,7 +3283,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Delete { schema, table, alias, where_expr, returning } => {
+        .Delete { schema, table, alias, where_expr, returning, using_schema, using_table, using_alias, using_subquery, using_col_aliases } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -3052,14 +3301,85 @@ pub fn dyn_exec_stmt(
             let al: str = match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) }
             let bind = JoinBinding { alias: al, table_name: std.text.ascii_lower_str(table), schema_id: ts.schema_id, table_oid, ts }
 
-            let cand_rids: Vec<u64> = match try_index_scan_rids(eng.dyn_store, vis_ref, bind, conj.view_of(), arena, now_us, mut uuid_nonce, params)? {
-                .Some(rids) => rids,
-                .None => {
-                    let tmp: Vec<u64> = Vec.with_capacity(ts.live_rows)
-                    for rid in 0..ts.next_row_id {
-                        if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE { tmp.push(rid) }
+            let del_scratch_parent: CatalogRef = vis_ref
+            let del_scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut del_scratch_parent)
+            defer { dyn_catalog_release(mut eng.dyn_store, del_scratch_ref) }
+            let has_using: bool = using_subquery.is_some() || using_table.is_some()
+            let using_bind_opt: Option<JoinBinding> = .None
+            let using_slots: Vec<u32> = []
+            if using_subquery is .Some(sq_id) {
+                let si = EvalSessionInfo {
+                    pid: sess.pid,
+                    branch_name: sess.branch_name.clone(),
+                    current_schema: sess.current_schema.clone(),
+                    deadline_ns: sess.query_deadline_ns,
+                }
+                let sub_res: QueryResult = exec_subquery_plan(
+                    eng.dyn_store, vis_ref, arena.subqueries[sq_id.to_u64()], arena,
+                    false, [], [], now_us, mut uuid_nonce, params, si,
+                )?
+                let ucols: Vec<DynColDef> = Vec.with_capacity(sub_res.columns.len())
+                for c in 0..sub_res.columns.len() {
+                    let cname: str = if c < using_col_aliases.len() {
+                        std.text.ascii_lower_str(using_col_aliases[c])
+                    } else {
+                        sub_res.columns[c].name.clone()
                     }
-                    tmp
+                    ucols.push(DynColDef {
+                        attnum: (c + 1u64).to_u16(),
+                        name: cname,
+                        type_oid: sub_res.columns[c].type_oid.to_u32(),
+                        not_null: false,
+                        is_pk: false,
+                        default_kind: DEF_NONE,
+                        default_lit: "",
+                        missing_val: .Null,
+                    })
+                }
+                let u_name: str = "__del_using_tmp"
+                let u_oid: u32 = dyn_store_create_table(mut eng.dyn_store, mut del_scratch_ref, "public", u_name, ucols)
+                for sr in move sub_res.rows {
+                    let _ = dyn_store_insert_row(mut eng.dyn_store, mut del_scratch_ref, u_oid, move sr)
+                }
+                if dyn_store_table_state(eng.dyn_store, del_scratch_ref, u_oid) is .Some(uts) {
+                    let ual: str = match using_alias { .Some(a) => std.text.ascii_lower_str(a), .None => u_name }
+                    using_bind_opt = .Some(JoinBinding { alias: ual, table_name: u_name, schema_id: uts.schema_id, table_oid: u_oid, ts: uts })
+                    for urid in 0..uts.next_row_id {
+                        let uslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, uts.data_root, uts.data_height, urid)
+                        if uslot != DYN_NO_NODE { using_slots.push(uslot) }
+                    }
+                }
+            } else if using_table is .Some(utbl) {
+                let usch: str = using_schema ?? "public"
+                let .Some(u_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, usch, utbl) else {
+                    fail SqlError { sqlstate: "42P01", message: "relation '$utbl' does not exist", hint: "" }
+                }
+                if dyn_store_table_state(eng.dyn_store, vis_ref, u_oid) is .Some(uts) {
+                    let ual: str = match using_alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(utbl) }
+                    using_bind_opt = .Some(JoinBinding { alias: ual, table_name: std.text.ascii_lower_str(utbl), schema_id: uts.schema_id, table_oid: u_oid, ts: uts })
+                    for urid in 0..uts.next_row_id {
+                        let uslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, uts.data_root, uts.data_height, urid)
+                        if uslot != DYN_NO_NODE { using_slots.push(uslot) }
+                    }
+                }
+            }
+
+            let cand_rids: Vec<u64> = if has_using {
+                let tmp: Vec<u64> = Vec.with_capacity(ts.live_rows)
+                for rid in 0..ts.next_row_id {
+                    if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE { tmp.push(rid) }
+                }
+                tmp
+            } else {
+                match try_index_scan_rids(eng.dyn_store, vis_ref, bind, conj.view_of(), arena, now_us, mut uuid_nonce, params)? {
+                    .Some(rids) => rids,
+                    .None => {
+                        let tmp: Vec<u64> = Vec.with_capacity(ts.live_rows)
+                        for rid in 0..ts.next_row_id {
+                            if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE { tmp.push(rid) }
+                        }
+                        tmp
+                    }
                 }
             }
 
@@ -3071,13 +3391,46 @@ pub fn dyn_exec_stmt(
                 let rid: u64 = cand_rids[i]
                 let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
                 if rslot == DYN_NO_NODE { continue }
-                let ctx = eval_ctx_single(move JoinBinding { alias: bind.alias.clone(), table_name: bind.table_name.clone(), schema_id: ts.schema_id, table_oid, ts }, rslot)
-                let matches: bool = match where_expr {
-                    .Some(we) => {
-                        let wv: DynVal = eval_expr_ctx(arena, we, eng.dyn_store, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
-                        tri_is_true(dyn_val_to_tribool(wv))
+                let matches: bool = if has_using {
+                    match using_bind_opt {
+                        .Some(ub) => {
+                            let hit: bool = false
+                            for ui in 0..using_slots.len() {
+                                let dctx = EvalRowCtx {
+                                    bindings: [
+                                        JoinBinding { alias: bind.alias.clone(), table_name: bind.table_name.clone(), schema_id: ts.schema_id, table_oid, ts },
+                                        JoinBinding { alias: ub.alias.clone(), table_name: ub.table_name.clone(), schema_id: ub.schema_id, table_oid: ub.table_oid, ts: ub.ts },
+                                    ],
+                                    slots: [rslot, using_slots[ui]],
+                                    has_outer: false,
+                                    outer_bindings: [],
+                                    outer_slots: [],
+                                    has_excluded: false,
+                                    excluded_vals: [],
+                                    pid: sess.pid,
+                                    branch_name: sess.branch_name.clone(),
+                                    current_schema: sess.current_schema.clone(),
+                                    deadline_ns: sess.query_deadline_ns,
+                                }
+                                let ok_u: bool = match where_expr {
+                                    .Some(we) => tri_is_true(dyn_val_to_tribool(eval_expr_ctx(arena, we, eng.dyn_store, del_scratch_ref, dctx, in_cache, now_us, mut uuid_nonce, params)?)),
+                                    .None => true,
+                                }
+                                if ok_u { hit = true; break }
+                            }
+                            hit
+                        }
+                        .None => false,
                     }
-                    .None => true,
+                } else {
+                    let ctx = eval_ctx_single(move JoinBinding { alias: bind.alias.clone(), table_name: bind.table_name.clone(), schema_id: ts.schema_id, table_oid, ts }, rslot)
+                    match where_expr {
+                        .Some(we) => {
+                            let wv: DynVal = eval_expr_ctx(arena, we, eng.dyn_store, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
+                            tri_is_true(dyn_val_to_tribool(wv))
+                        }
+                        .None => true,
+                    }
                 }
                 if matches {
                     let pre_row: Vec<DynVal> = Vec.with_capacity(ncols)

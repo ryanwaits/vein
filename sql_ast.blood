@@ -506,6 +506,11 @@ pub enum Stmt {
         alias: Option<str>,
         where_expr: Option<ExprId>,
         returning: Vec<SelectItem>,
+        using_schema: Option<str> = .None,
+        using_table: Option<str> = .None,
+        using_alias: Option<str> = .None,
+        using_subquery: Option<u32> = .None,
+        using_col_aliases: Vec<str> = [],
     },
     Select {
         items: Vec<SelectItem>,
@@ -539,6 +544,15 @@ pub enum Stmt {
         recursive: bool,
         ctes: Vec<CteDef>,
         main_sql: str,
+    },
+    CopyFromStdin {
+        schema: str,
+        table: str,
+        cols: Vec<str>,
+        is_csv: bool,
+        delimiter: u8,
+        has_header: bool,
+        null_str: str,
     },
 }
 

@@ -1,0 +1,270 @@
+namespace vein
+
+// ===========================================================================
+// Vein Arbitrary-Precision Exact PostgreSQL NUMERIC Engine (numeric_sql.blood)
+// - 100% pure (needs {}, zero Fs/Net/Clock, zero unsafe, zero external deps)
+// - Exact decimal representation for arbitrary-precision NUMERIC(p, s)
+//   (handles 78-digit crypto wei/satoshi sums & exact financial cents with
+//   zero floating-point rounding and zero i64 overflow!)
+// ===========================================================================
+
+pub struct BigDec {
+    pub neg: bool
+    pub digits: Vec<u8> // big-endian base-10 digits (0..9), no leading zeros; empty = 0
+    pub scale: u64      // fractional digits
+}
+
+fn dec_zero() -> BigDec {
+    BigDec { neg: false, digits: [], scale: 0u64 }
+}
+
+fn dec_strip_leading(move d: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0u64
+    while i < d.len() && d[i] == 0u8 { i += 1u64 }
+    if i == 0u64 { return d }
+    d.slice(i, d.len())
+}
+
+fn dec_normalize(neg: bool, move digits: Vec<u8>, scale: u64) -> BigDec {
+    let d: Vec<u8> = dec_strip_leading(move digits)
+    if d.len() == 0u64 {
+        return dec_zero()
+    }
+    BigDec { neg, digits: move d, scale }
+}
+
+/// Parses a PostgreSQL NUMERIC string (optional +/-, arbitrary integer/fraction digits).
+pub fn num_parse(raw: str) -> Option<BigDec> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if s.byte(0u64) == '-' {
+        neg = true
+        i = 1u64
+    } else if s.byte(0u64) == '+' {
+        i = 1u64
+    }
+    if i >= s.len() { return .None }
+
+    let digits: Vec<u8> = Vec.with_capacity(s.len() - i)
+    let seen_dot: bool = false
+    let scale: u64 = 0u64
+    let saw_digit: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' {
+            digits.push(b - '0')
+            if seen_dot { scale += 1u64 }
+            saw_digit = true
+            i += 1u64
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    .Some(dec_normalize(neg, move digits, scale))
+}
+
+pub fn num_format(d: BigDec) -> str {
+    if d.digits.len() == 0u64 { return "0" }
+    let out = std.bytes.Bytes.with_capacity(d.digits.len() + 4u64)
+    if d.neg { out.push_byte('-') }
+    if d.scale == 0u64 {
+        for i in 0..d.digits.len() { out.push_byte('0' + d.digits[i]) }
+    } else if d.digits.len() <= d.scale {
+        out.push_str("0.")
+        let pad: u64 = d.scale - d.digits.len()
+        for _ in 0..pad { out.push_byte('0') }
+        for i in 0..d.digits.len() { out.push_byte('0' + d.digits[i]) }
+    } else {
+        let split: u64 = d.digits.len() - d.scale
+        for i in 0..split { out.push_byte('0' + d.digits[i]) }
+        out.push_byte('.')
+        for i in split..d.digits.len() { out.push_byte('0' + d.digits[i]) }
+    }
+    (try out.to_str()).ok() ?? "0"
+}
+
+fn mag_cmp(a: [u8], b: [u8]) -> i32 {
+    if a.len < b.len { return -1i32 }
+    if a.len > b.len { return 1i32 }
+    for i in 0..a.len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+fn mag_scale_up(d: [u8], extra_zeros: u64) -> Vec<u8> {
+    if d.len == 0u64 || extra_zeros == 0u64 { return d.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(d.len + extra_zeros)
+    for i in 0..d.len { out.push(d[i]) }
+    for _ in 0..extra_zeros { out.push(0u8) }
+    out
+}
+
+fn mag_add(a: [u8], b: [u8]) -> Vec<u8> {
+    let max_n: u64 = if a.len > b.len { a.len } else { b.len }
+    let rev: Vec<u8> = Vec.with_capacity(max_n + 1u64)
+    let ia: u64 = a.len
+    let ib: u64 = b.len
+    let carry: u8 = 0u8
+    while ia > 0u64 || ib > 0u64 || carry > 0u8 {
+        let da: u8 = if ia > 0u64 { ia -= 1u64; a[ia] } else { 0u8 }
+        let db: u8 = if ib > 0u64 { ib -= 1u64; b[ib] } else { 0u8 }
+        let sum: u8 = da + db + carry
+        rev.push(sum % 10u8)
+        carry = sum / 10u8
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let k: u64 = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(rev[k])
+    }
+    dec_strip_leading(move out)
+}
+
+// Requires a >= b
+fn mag_sub(a: [u8], b: [u8]) -> Vec<u8> {
+    let rev: Vec<u8> = Vec.with_capacity(a.len)
+    let ia: u64 = a.len
+    let ib: u64 = b.len
+    let borrow: i8 = 0i8
+    while ia > 0u64 {
+        ia -= 1u64
+        let da: i8 = a[ia].to_i8() - borrow
+        let db: i8 = if ib > 0u64 { ib -= 1u64; b[ib].to_i8() } else { 0i8 }
+        if da < db {
+            rev.push((da + 10i8 - db).to_u8())
+            borrow = 1i8
+        } else {
+            rev.push((da - db).to_u8())
+            borrow = 0i8
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let k: u64 = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(rev[k])
+    }
+    dec_strip_leading(move out)
+}
+
+fn mag_mul(a: [u8], b: [u8]) -> Vec<u8> {
+    if a.len == 0u64 || b.len == 0u64 { return [] }
+    let res: Vec<u32> = Vec.filled(a.len + b.len, 0u32)
+    let i: u64 = a.len
+    while i > 0u64 {
+        i -= 1u64
+        let da: u32 = a[i].to_u32()
+        let j: u64 = b.len
+        while j > 0u64 {
+            j -= 1u64
+            let p: u64 = i + j + 1u64
+            let v: u32 = res[p] + da * b[j].to_u32()
+            res[p] = v % 10u32
+            res[p - 1u64] += v / 10u32
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(res.len())
+    for k in 0..res.len() { out.push(res[k].to_u8()) }
+    dec_strip_leading(move out)
+}
+
+pub fn num_cmp(a: BigDec, b: BigDec) -> i32 {
+    let az: bool = a.digits.len() == 0u64
+    let bz: bool = b.digits.len() == 0u64
+    if az && bz { return 0i32 }
+    if a.neg && !b.neg { return -1i32 }
+    if !a.neg && b.neg { return 1i32 }
+    let max_s: u64 = if a.scale > b.scale { a.scale } else { b.scale }
+    let sa: Vec<u8> = mag_scale_up(a.digits.view_of(), max_s - a.scale)
+    let sb: Vec<u8> = mag_scale_up(b.digits.view_of(), max_s - b.scale)
+    let c: i32 = mag_cmp(sa.view_of(), sb.view_of())
+    if a.neg { -c } else { c }
+}
+
+pub fn num_add(a: BigDec, b: BigDec) -> BigDec {
+    let max_s: u64 = if a.scale > b.scale { a.scale } else { b.scale }
+    let sa: Vec<u8> = mag_scale_up(a.digits.view_of(), max_s - a.scale)
+    let sb: Vec<u8> = mag_scale_up(b.digits.view_of(), max_s - b.scale)
+    if a.neg == b.neg {
+        return dec_normalize(a.neg, mag_add(sa.view_of(), sb.view_of()), max_s)
+    }
+    let c: i32 = mag_cmp(sa.view_of(), sb.view_of())
+    if c == 0i32 { return dec_zero() }
+    if c > 0i32 {
+        dec_normalize(a.neg, mag_sub(sa.view_of(), sb.view_of()), max_s)
+    } else {
+        dec_normalize(b.neg, mag_sub(sb.view_of(), sa.view_of()), max_s)
+    }
+}
+
+pub fn num_sub(a: BigDec, b: BigDec) -> BigDec {
+    let nb = BigDec { neg: !b.neg, digits: b.digits.slice(0u64, b.digits.len()), scale: b.scale }
+    num_add(a, nb)
+}
+
+pub fn num_mul(a: BigDec, b: BigDec) -> BigDec {
+    let prod: Vec<u8> = mag_mul(a.digits.view_of(), b.digits.view_of())
+    dec_normalize(a.neg != b.neg, move prod, a.scale + b.scale)
+}
+
+/// Exact decimal division `a / b` rounded/truncated to `out_scale` fractional digits.
+/// Returns `None` on division by zero.
+pub fn num_div(a: BigDec, b: BigDec, out_scale: u64) -> Option<BigDec> {
+    if b.digits.len() == 0u64 { return .None }
+    if a.digits.len() == 0u64 { return .Some(dec_zero()) }
+    // Compute (a_int * 10^(b.scale + out_scale)) / (b_int * 10^a.scale)
+    let num_shift: u64 = b.scale + out_scale
+    let den_shift: u64 = a.scale
+    let (dividend, divisor) = if num_shift >= den_shift {
+        (mag_scale_up(a.digits.view_of(), num_shift - den_shift), b.digits.slice(0u64, b.digits.len()))
+    } else {
+        (a.digits.slice(0u64, a.digits.len()), mag_scale_up(b.digits.view_of(), den_shift - num_shift))
+    }
+    let quot: Vec<u8> = Vec.with_capacity(dividend.len() + 1u64)
+    let rem: Vec<u8> = []
+    for i in 0..dividend.len() {
+        rem.push(dividend[i])
+        rem = dec_strip_leading(move rem)
+        let qd: u8 = 0u8
+        while mag_cmp(rem.view_of(), divisor.view_of()) >= 0i32 {
+            rem = mag_sub(rem.view_of(), divisor.view_of())
+            qd += 1u8
+        }
+        quot.push(qd)
+    }
+    // Strip trailing fractional zeros
+    let s: u64 = out_scale
+    let q: Vec<u8> = dec_strip_leading(move quot)
+    while s > 0u64 && q.len() > 0u64 && q[q.len() - 1u64] == 0u8 {
+        let _ = try q.pop()
+        s -= 1u64
+    }
+    .Some(dec_normalize(a.neg != b.neg, move q, s))
+}
+
+/// Convenience wrapper for SQL binary arithmetic on arbitrary-precision NUMERIC strings.
+pub fn sql_numeric_binop(op: BinOp, ls: str, rs: str) -> Option<str> fails { SqlError } {
+    let .Some(a) = num_parse(ls) else { return .None }
+    let .Some(b) = num_parse(rs) else { return .None }
+    match op {
+        .Add => .Some(num_format(num_add(a, b))),
+        .Sub => .Some(num_format(num_sub(a, b))),
+        .Mul => .Some(num_format(num_mul(a, b))),
+        .Div => {
+            let .Some(q) = num_div(a, b, 16u64) else {
+                fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" }
+            }
+            .Some(num_format(q))
+        }
+        _ => .None,
+    }
+}
