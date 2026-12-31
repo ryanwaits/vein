@@ -510,6 +510,11 @@ fn exec_single_stmt_raw(
         .SetGuc { .. } => return QueryResult { tag: "SET", columns: [], rows: [] },
         .Deallocate => return QueryResult { tag: "DEALLOCATE", columns: [], rows: [] },
         .Discard => return QueryResult { tag: "DISCARD", columns: [], rows: [] },
+        .Checkpoint => {
+            if sess.tx_status == .Active { fail .ActiveTransaction }
+            engine_checkpoint(mut eng)?
+            return QueryResult { tag: "CHECKPOINT", columns: [], rows: [] }
+        }
         _ => (),
     }
 
@@ -621,7 +626,7 @@ fn exec_single_stmt_raw(
             let aid: Option<u64> = .None
             extract_builtin_filters(arena, where_expr, mut tid, mut aid)
             let tbl: str = from_table ?? ""
-            let row_cnt: u64 = eng.branches[sess.branch_id.to_u64()].row_count
+            let row_cnt: u64 = engine_branch_row_count(eng, sess.branch_id)
             let plan: ExplainPlan = if tbl == "balance_rollup" {
                 let is_pt: bool = tid.is_some() && aid.is_some()
                 let node: str = if is_pt { "IvmPointLookup(balance_rollup)" } else { "IvmScan(balance_rollup)" }

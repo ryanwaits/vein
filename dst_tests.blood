@@ -5,9 +5,9 @@ namespace vein
 // ---------------------------------------------------------------------------
 
 fn assert_all_branches_ivm_exact(mut eng: VeinEngine) fails { EngineError } {
-    for i in 0..eng.branches.len() {
-        if !eng.branches[i].alive { continue }
-        let bid: u32 = eng.branches[i].id
+    let bids: Vec<u32> = eng.branches.keys_view().to_vec()
+    for i in 0..bids.len() {
+        let bid: u32 = bids[i]
         let expected: Map<AcctKey, RollupState> = engine_reference_rollup(eng, bid)?
         let actual_rows: Vec<RollupRow> = engine_scan_rollups(mut eng, bid, .None)?
 
@@ -88,7 +88,7 @@ layer VeinCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
         let .Some(eng) = open_wal_for_sweep("vein.wal")? else { return false }
         defer { let _ = try engine_close(move eng) }
         // Base 4 rows from setup() MUST always survive every power cut
-        if eng.branches[0u64].row_count < 4u64 {
+        if engine_branch_row_count(eng, 0u32) < 4u64 {
             return false
         }
         // Check DBSP IVM matches ground-truth full scan on every surviving branch
@@ -168,19 +168,21 @@ test "dst: seeded random multi-branch workload + crash recovery + ivm oracle" (s
             } else {
                 // Simulated power loss mid-workload + full recovery!
                 let expected_rows: Map<str, u64> = Map.new()
-                for i in 0..eng.branches.len() {
-                    if eng.branches[i].alive {
-                        expected_rows.insert(eng.branches[i].name.clone(), eng.branches[i].row_count)
+                let bkeys1 = eng.branches.keys_view()
+                for i in 0..bkeys1.len {
+                    if eng.branches.get_view(bkeys1[i]) is .Some(b) {
+                        expected_rows.insert(b.name.clone(), b.row_count)
                     }
                 }
                 let _ = try engine_close(move eng)
                 std.sim.Disk.crash_from(mut t)
                 eng = engine_open("rand.wal", true)?
 
-                for i in 0..eng.branches.len() {
-                    if eng.branches[i].alive {
-                        if expected_rows.lookup(eng.branches[i].name) is .Some(rc) {
-                            assert eng.branches[i].row_count == rc
+                let bkeys2 = eng.branches.keys_view()
+                for i in 0..bkeys2.len {
+                    if eng.branches.get_view(bkeys2[i]) is .Some(b) {
+                        if expected_rows.lookup(b.name) is .Some(rc) {
+                            assert b.row_count == rc
                         }
                     }
                 }
@@ -210,7 +212,7 @@ test "dst: WAL EIO failure leaves in-memory state consistent with disk" {
         let eng: VeinEngine = engine_open("eio.wal", true)?
         defer { let _ = try engine_close(move eng) }
         let _ = engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 1u64, account_id: 1u64, delta: 100i64 })?
-        assert eng.branches[0u64].row_count == 1u64
+        assert engine_branch_row_count(eng, 0u32) == 1u64
 
         // Inject ENOSPC cap at current file size so the very next WAL write fails
         std.sim.Disk.faults(std.sim.SimFsFaults {
@@ -222,7 +224,7 @@ test "dst: WAL EIO failure leaves in-memory state consistent with disk" {
         assert res.is_none()
 
         // In-memory state MUST still have exactly 1 row (balance 100, not 1099!)
-        assert eng.branches[0u64].row_count == 1u64
+        assert engine_branch_row_count(eng, 0u32) == 1u64
         let .Some(r) = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
             assert false
             return
@@ -269,7 +271,7 @@ test "cow: 100 writable branches share base pages with strict isolation" {
         }
 
         // main MUST be completely untouched: 2,048 rows, account 1 balance = 128 * 10 = 1,280
-        assert eng.branches[0u64].row_count == 2048u64
+        assert engine_branch_row_count(eng, 0u32) == 2048u64
         let .Some(main_r) = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
             assert false
             return
@@ -279,7 +281,7 @@ test "cow: 100 writable branches share base pages with strict isolation" {
 
         // Spot-check branch agent_42: 2,053 rows, balance = 1,280 + 5 * 43 = 1,495
         let b42: u32 = engine_resolve_branch(eng, "agent_42")?
-        assert eng.branches[b42.to_u64()].row_count == 2053u64
+        assert engine_branch_row_count(eng, b42) == 2053u64
         let .Some(r42) = engine_query_rollup(mut eng, b42, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
             assert false
             return
@@ -290,7 +292,8 @@ test "cow: 100 writable branches share base pages with strict isolation" {
         // Shared page proof: 16 base pages + 100 single dirty pages = 116 physical pages
         // (instead of 101 * 17 = 1,717 pages if full copies!)
         assert eng.pages.pages.len() == 116u64
-        let (tot42, dirty42) = page_root_stats(eng.pages, eng.branches[b42.to_u64()].page_root, b42)
+        let .Some(b42_view) = eng.branches.get_view(b42) else { assert false; return }
+        let (tot42, dirty42) = page_root_stats(eng.pages, b42_view.page_root, b42)
         assert tot42 == 17u64
         assert dirty42 == 1u64
     }
@@ -345,13 +348,14 @@ test "guardrails: fail-closed plan contract & zero-alloc hot path @budget" {
         assert blocked
 
         // Zero-allocation @budget proof on hot-path lookups
+        let .Some(main_b) = eng.branches.get_view(0u32) else { assert false; return }
         let bal: i64 = hot_ivm_lookup_zero_alloc(
             eng.ivm,
-            eng.branches[0u64].ivm_root,
+            main_b.ivm_root,
             AcctKey { tenant_id: 1u64, account_id: 7u64 },
         )
         assert bal == 500i64
-        assert hot_page_read_zero_alloc(eng.pages, eng.branches[0u64].page_root, 50u64) == 5i64
+        assert hot_page_read_zero_alloc(eng.pages, main_b.page_root, 50u64) == 5i64
     }
 }
 
@@ -1079,5 +1083,342 @@ test "m2b: equijoin hash join, LEFT JOIN, 42702, ORDER BY NULLS, GROUP BY & subq
         assert ex_q[0u64].rows.len() == 2u64
         assert query_result_cell_text(ex_q[0u64], 0u64, 0u64) == "1"
         assert query_result_cell_text(ex_q[0u64], 1u64, 0u64) == "3"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. M2c: pkg/verify Bounded Model Check + ReachTracker for Exact-Refcount CoW GC
+// ---------------------------------------------------------------------------
+
+test "m2c: pkg/verify bounded model check & ReachTracker prove CoW GC safety" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+        "cow_gc_safety",
+        verify.CampaignOptions { seed: 42u64, trials: 64u64, max_steps: 24u64, shrink_replays: 64u64, name: "cow_gc_safety" },
+        mut reach,
+        |mut t, mut rt| {
+            let ds: DynStore = dyn_store_new()
+            let roots: Vec<CatalogRef> = [dyn_store_initial_catalog()]
+            let cols: Vec<DynColDef> = [
+                DynColDef {
+                    attnum: 1u16,
+                    name: "id",
+                    type_oid: 20u32,
+                    not_null: true,
+                    is_pk: true,
+                    default_kind: DEF_NONE,
+                    default_lit: "",
+                    missing_val: .Null,
+                },
+                DynColDef {
+                    attnum: 2u16,
+                    name: "v",
+                    type_oid: 20u32,
+                    not_null: false,
+                    is_pk: false,
+                    default_kind: DEF_NONE,
+                    default_lit: "",
+                    missing_val: .Null,
+                },
+            ]
+            let pk_idx = DynIndexDef {
+                name: "t_pkey",
+                col_attnums: [1u16],
+                is_unique: true,
+                is_pk: true,
+                pred_sql: "",
+            }
+            let r0: CatalogRef = roots[0u64]
+            let toid: u32 = dyn_store_create_table_with_oid(mut ds, mut r0, 16384u32, "public", "t", move cols, [pk_idx], [], [])
+            roots[0u64] = r0
+
+            // Ground-truth oracle: per live branch, map row_id -> value
+            let oracle: Vec<Map<u64, i64>> = [Map.new()]
+            let steps: u64 = 10u64 + t.pick(16u64)
+
+            for _ in 0..steps {
+                let op: u64 = t.pick(5u64)
+                if op == 0u64 && roots.len() < 4u64 {
+                    // Fork an existing branch
+                    let p: u64 = t.pick(roots.len())
+                    let pr: CatalogRef = roots[p]
+                    let child: CatalogRef = dyn_catalog_fork(mut ds, mut pr)
+                    roots[p] = pr
+                    roots.push(child)
+                    let ocopy: Map<u64, i64> = Map.new()
+                    let okeys = oracle[p].keys_view()
+                    for k in 0..okeys.len {
+                        let rk: u64 = okeys[k]
+                        if oracle[p].lookup(rk) is .Some(rv) { ocopy.insert(rk, rv) }
+                    }
+                    oracle.push(ocopy)
+                } else if op == 1u64 && roots.len() > 1u64 {
+                    // Drop a non-main branch -> triggers hierarchical lazy GC!
+                    let d: u64 = 1u64 + t.pick(roots.len() - 1u64)
+                    let dr: CatalogRef = roots[d]
+                    dyn_catalog_release(mut ds, dr)
+                    let _ = try roots.remove(d)
+                    let _ = try oracle.remove(d)
+                } else if op == 2u64 || op == 3u64 {
+                    // Insert or update a row in [0..8)
+                    let bi: u64 = t.pick(roots.len())
+                    let rid: u64 = t.pick(8u64)
+                    let val: i64 = (1u64 + t.pick(1000u64)).to_i64()
+                    let br: CatalogRef = roots[bi]
+                    let _ = dyn_store_insert_row_at(mut ds, mut br, toid, rid, [.Int(rid.to_i64()), .Int(val)])
+                    roots[bi] = br
+                    oracle[bi].insert(rid, val)
+                } else {
+                    // Delete a row in [0..8)
+                    let bi: u64 = t.pick(roots.len())
+                    let rid: u64 = t.pick(8u64)
+                    let br: CatalogRef = roots[bi]
+                    let _ = dyn_store_delete_row(mut ds, mut br, toid, rid)
+                    roots[bi] = br
+                    let _ = oracle[bi].remove(rid)
+                }
+
+                // Track that actual GC reclamation sites fired across catalog, leaf, row & B+tree index!
+                let _ = rt.sometimes("catalog_reclaimed", ds.free_catalogs.len() > 0u64)
+                let _ = rt.sometimes("leaf_reclaimed", ds.pages.free_leaves.len() > 0u64)
+                let _ = rt.sometimes("row_reclaimed", ds.rows.free_slots.len() > 0u64)
+                let _ = rt.sometimes("idx_leaf_reclaimed", ds.indexes.free_leaves.len() > 0u64)
+
+                // Verify EVERY surviving branch matches ground-truth oracle for BOTH data & B+tree index!
+                for bi in 0..roots.len() {
+                    let .Some(ts) = dyn_store_table_state(ds, roots[bi], toid) else {
+                        return verify.Check.fail("table_state", .Custom("invariant"), "missing table state after GC")
+                    }
+                    for rid in 0..8u64 {
+                        let rslot: u32 = dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, rid)
+                        let idx_hit: Option<u64> = if ts.index_bundle_id != IDX_NO_NODE {
+                            dyn_idx_find_int(ds.indexes, ds.indexes.bundles[ts.index_bundle_id.to_u64()].roots[0u64], rid.to_i64())
+                        } else { .None }
+                        match oracle[bi].lookup(rid) {
+                            .Some(exp) => {
+                                if rslot == DYN_NO_NODE {
+                                    return verify.Check.fail("gc_reclaimed_live_row", .Custom("invariant"), "live row vanished after GC")
+                                }
+                                let got: DynVal = dyn_row_cell_val(ds, ts.schema_id, rslot, 1u64)
+                                if !dyn_val_eq(got, .Int(exp)) {
+                                    return verify.Check.fail("gc_corrupted_row", .Custom("invariant"), "row value mismatch after GC")
+                                }
+                                if idx_hit != .Some(rid) {
+                                    return verify.Check.fail("gc_corrupted_index", .Custom("invariant"), "B+tree index lookup mismatch after GC")
+                                }
+                            }
+                            .None => {
+                                if rslot != DYN_NO_NODE || idx_hit.is_some() {
+                                    return verify.Check.fail("gc_zombie_row", .Custom("invariant"), "deleted row still reachable")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            verify.Check.Pass
+        },
+    )
+    verify.Proof.assert_ok(proof)
+    verify.ReachTracker.assert_all(reach)
+}
+
+// ---------------------------------------------------------------------------
+// 17. M2c: 1,000-Branch Create/Write/Drop Stress Test (Bounded Memory Proof)
+// ---------------------------------------------------------------------------
+
+test "m2c: 1,000 branch create/write/drop cycles keep all stores strictly bounded" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("stress1k.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE items (id int PRIMARY KEY, label text)", [])?
+        let _ = sql_exec_params(mut eng, mut s, "INSERT INTO items VALUES (1, 'base1'), (2, 'base2')", [])?
+        let _ = engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 1u64, account_id: 1u64, delta: 100i64 })?
+        engine_flush_ivm(mut eng, 0u32)
+
+        for i in 0..1000u64 {
+            let bname: str = "ephem_$i"
+            let bid: u32 = engine_create_branch(mut eng, bname, "main")?
+            let bs: SessionState = SessionState {
+                branch_name: bname.clone(),
+                branch_id: bid,
+                tx_status: .Idle,
+                active_tx_id: .None,
+                tx_now_us: 0i64,
+            }
+            let _ = sql_exec_params(mut eng, mut bs, "INSERT INTO items VALUES (99, 'ephem')", [])?
+            let _ = engine_insert(mut eng, bid, EventRow { tenant_id: 1u64, seq: 2u64, account_id: 1u64, delta: 50i64 })?
+            engine_flush_ivm(mut eng, bid)
+            engine_drop_branch(mut eng, bname)?
+        }
+
+        // Branch map holds ONLY main; every CoW store recycled freed slots (bounded memory!)
+        assert eng.branches.len() == 1u64
+        assert eng.dyn_store.catalogs.len() <= 4u64
+        assert eng.dyn_store.rows.live_slots == 2u64
+        assert eng.dyn_store.pages.leaf_count <= 4u32
+        assert eng.dyn_store.indexes.leaves.len() <= 8u64
+        assert eng.pages.pages.len() <= 4u64
+        assert eng.index.buckets.len() <= 4u64
+        assert eng.ivm.buckets.len() <= 4u64
+
+        // Main branch completely intact after 1,000 branch drops
+        let q: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT id, label FROM items ORDER BY id ASC", [])?
+        assert q[0u64].rows.len() == 2u64
+        assert query_result_cell_text(q[0u64], 0u64, 1u64) == "base1"
+        assert query_result_cell_text(q[0u64], 1u64, 1u64) == "base2"
+        let .Some(r) = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
+            assert false
+            return
+        }
+        assert r.balance == 100i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. M2c: SimFs 512B Torn-Write Checkpoint Sweep (w/ Concurrent Commits) + Corrupt Snap Refusal
+// ---------------------------------------------------------------------------
+
+layer CheckpointCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("ckpt.wal")? else { return }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(
+                mut eng,
+                mut s,
+                "CREATE TABLE ledger (id int PRIMARY KEY, note text NOT NULL)",
+                [],
+            )
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO ledger VALUES (1, 'base')",
+                [],
+            )
+            let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 1u64, account_id: 1u64, delta: 100i64 })
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("ckpt.wal")? else { return }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+
+            // Phase 1: Pin at K and write/sync/rename snap.1
+            let pin_opt: Option<PinnedCheckpoint> = try engine_checkpoint_begin(mut eng)
+            let .Some(pin) = pin_opt else { return }
+
+            // CONCURRENT COMMIT at lsn > K while snap.1 is pinned (lands in old WAL gen 0!)
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO ledger VALUES (100, 'during_snap')",
+                [],
+            )
+            let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 2u64, account_id: 1u64, delta: 50i64 })
+
+            // Phase 2: Create wal.1, publish manifest [0, 1], switch writer to wal.1
+            let _: Option<()> = try engine_checkpoint_finish(mut eng, move pin)
+
+            // Post-switch commit into wal.1
+            let _: Option<Vec<QueryResult>> = try sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO ledger VALUES (200, 'after_switch')",
+                [],
+            )
+            let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 3u64, account_id: 1u64, delta: 25i64 })
+
+            // Second full checkpoint (writes snap.2, switches to wal.2, retires snap.1 & old WALs)
+            let _: Option<()> = try engine_checkpoint(mut eng)
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let .Some(eng) = open_wal_for_sweep("ckpt.wal")? else { return false }
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let q_opt: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "SELECT id FROM ledger ORDER BY id ASC", [])
+            let .Some(q) = q_opt else { return false }
+            if q[0u64].rows.len() == 0u64 { return false }
+            // Base row 1 MUST always survive every cut point
+            if query_result_cell_text(q[0u64], 0u64, 0u64) != "1" { return false }
+            // Monotonic prefix: if row 200 survived, concurrent commit row 100 MUST also have survived!
+            let has_100: bool = false
+            let has_200: bool = false
+            for r in 0..q[0u64].rows.len() {
+                let id_s: str = query_result_cell_text(q[0u64], r, 0u64)
+                if id_s == "100" { has_100 = true }
+                if id_s == "200" { has_200 = true }
+            }
+            if has_200 && !has_100 { return false }
+            if engine_branch_row_count(eng, 0u32) < 1u64 { return false }
+            match (try assert_all_branches_ivm_exact(mut eng)) {
+                .Ok { .. } => true,
+                .Err { .. } => false,
+            }
+        }
+    }
+}
+
+test "m2c: SimFs 512B torn-write checkpoint sweep with concurrent commits + corrupt snap refusal" {
+    // 1. Exhaustive 512B torn-write cut sweep across phased checkpoint + concurrent commits
+    provide { std.sim.SimDisk(), std.sys.SimFs, CheckpointCutTarget } {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            ordered_volatile: true,
+            subsector_tear: true,
+            drop_dirty_on_sync_eio: true,
+        })
+        let sweep: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+
+    // 2. Corrupt active snapshot MUST refuse to open (never silently fall back to empty/old DB!)
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let eng: VeinEngine = engine_open("corrupt_snap.wal", true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+            let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE kv (k int PRIMARY KEY, v text)", [])?
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO kv VALUES (1, 'durable')", [])?
+            let _ = sql_exec_params(mut eng, mut s, "CHECKPOINT", [])?
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO kv VALUES (2, 'post_ckpt')", [])?
+        }
+
+        // Verify clean reopen sees both rows (pre-checkpoint & post-checkpoint) + PK constraint
+        {
+            let eng_ok: VeinEngine = engine_open("corrupt_snap.wal", true)?
+            defer { let _ = try engine_close(move eng_ok) }
+            let s_ok: SessionState = session_new()
+            let q: Vec<QueryResult> = sql_exec_params(mut eng_ok, mut s_ok, "SELECT k, v FROM kv ORDER BY k ASC", [])?
+            assert q[0u64].rows.len() == 2u64
+            assert query_result_cell_text(q[0u64], 0u64, 1u64) == "durable"
+            assert query_result_cell_text(q[0u64], 1u64, 1u64) == "post_ckpt"
+        }
+
+        // Corrupt 1 byte inside snap.1 -> reopen MUST fail hard with WalFailure!
+        let sp: str = snap_path("corrupt_snap.wal", 1u64)
+        let raw: Vec<u8> = std.sys.Fs.read(sp)?
+        raw[16u64] = raw[16u64] ^ 0xFFu8
+        std.sys.Fs.write(sp, raw)?
+        let rejected: bool = try {
+            let e: VeinEngine = engine_open("corrupt_snap.wal", true)?
+            let _ = try engine_close(move e)
+            false
+        } catch {
+            EngineError.WalFailure { .. } => true,
+            _ => ?,
+        }
+        assert rejected
     }
 }

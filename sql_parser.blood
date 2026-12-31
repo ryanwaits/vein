@@ -1285,6 +1285,9 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
         return .Discard
     }
+    if p_eat_kw(mut p, "checkpoint") {
+        return .Checkpoint
+    }
 
     // SHOW BRANCHES | SHOW STATS | SHOW <guc>
     if p_eat_kw(mut p, "show") {

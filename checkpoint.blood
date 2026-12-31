@@ -1,0 +1,621 @@
+namespace vein
+
+// ===========================================================================
+// Vein M2c Manifest-Pinned Generation WAL Checkpointing (checkpoint.blood)
+// - Atomic snapshot: snap.<gen>.tmp -> Fs.sync -> Fs.rename -> Fs.sync_dir_os
+// - Next WAL creation: wal.<gen> (VEINWAL2 header) -> Fs.sync -> Fs.sync_dir_os
+// - Durable manifest: write_durable(VEINMAN1 + CRC32C) -> Fs.sync_dir_os
+// - Retains ALL WAL generations > checkpoint_lsn (zero concurrent-commit loss)
+// - Strict recovery: corrupt active snapshot or missing required WAL is a HARD
+//   error (NEVER silently falls back to an older snapshot or empty DB!)
+// ===========================================================================
+
+pub const MANIFEST_MAGIC: u64 = 0x314E_414D_4E49_4556u64 // "VEINMAN1" LE
+pub const MANIFEST_VERSION: u32 = 1u32
+
+pub const SNAP_MAGIC: u64 = 0x3150_4E53_4E49_4556u64 // "VEINSNP1" LE
+pub const SNAP_VERSION: u32 = 1u32
+
+pub struct CheckpointManifest {
+    pub snap_gen: u64
+    pub checkpoint_lsn: u64
+    pub wal_gens: Vec<u64>
+}
+
+pub fn manifest_path(base: str) -> str {
+    "$base.manifest"
+}
+
+pub fn snap_path(base: str, gen: u64) -> str {
+    "$base.snap.$gen"
+}
+
+pub fn snap_tmp_path(base: str, gen: u64) -> str {
+    "$base.snap.$gen.tmp"
+}
+
+pub fn wal_gen_path(base: str, gen: u64) -> str {
+    if gen == 0u64 { return base.clone() }
+    "$base.wal.$gen"
+}
+
+fn sync_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent: str = (try std.path.parent(path)).ok() ?? "."
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Manifest Encode / Decode / Durable Publish
+// ---------------------------------------------------------------------------
+
+pub fn encode_manifest(m: CheckpointManifest) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(36u64 + m.wal_gens.len() * 8u64)
+    out.push_u64_le(MANIFEST_MAGIC)
+    out.push_u32_le(MANIFEST_VERSION)
+    out.push_u64_le(m.snap_gen)
+    out.push_u64_le(m.checkpoint_lsn)
+    out.push_u32_le(m.wal_gens.len().to_u32())
+    for i in 0..m.wal_gens.len() {
+        out.push_u64_le(m.wal_gens[i])
+    }
+    let crc: u32 = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out
+}
+
+pub fn decode_manifest(data: [u8]) -> CheckpointManifest fails { WalError } {
+    if data.len < 36u64 { fail .CorruptHeader }
+    let body_end: u64 = data.len - 4u64
+    let stored_crc: u32 = std.bytes.load_u32_le(data, body_end)
+    let calc_crc: u32 = std.hash.crc32c(data[0u64..body_end])
+    if stored_crc != calc_crc { fail .CorruptHeader }
+
+    let (magic, p1) = read_u64_le(data, 0u64, body_end)?
+    let (ver, p2) = read_u32_le(data, p1, body_end)?
+    if magic != MANIFEST_MAGIC || ver != MANIFEST_VERSION { fail .CorruptHeader }
+
+    let (snap_gen, p3) = read_u64_le(data, p2, body_end)?
+    let (checkpoint_lsn, p4) = read_u64_le(data, p3, body_end)?
+    let (wcnt_u, p5) = read_u32_le(data, p4, body_end)?
+    let wcnt: u64 = wcnt_u.to_u64()
+    if wcnt == 0u64 || wcnt > 4096u64 { fail .CorruptHeader }
+    let wal_gens: Vec<u64> = Vec.with_capacity(wcnt)
+    let cur: u64 = p5
+    for _ in 0..wcnt {
+        let (wg, np) = read_u64_le(data, cur, body_end)?
+        wal_gens.push(wg)
+        cur = np
+    }
+    if cur != body_end { fail .CorruptHeader }
+    CheckpointManifest { snap_gen, checkpoint_lsn, wal_gens }
+}
+
+pub fn write_manifest_durable(base: str, m: CheckpointManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mp: str = manifest_path(base)
+    let raw: std.bytes.Bytes = encode_manifest(m)
+    std.sys.Fs.write_durable(mp, raw.view_of(), .Stable)?
+    sync_parent_dir(mp)
+}
+
+pub fn read_manifest_strict(base: str) -> CheckpointManifest needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    let mp: str = manifest_path(base)
+    let raw: Vec<u8> = std.sys.Fs.read(mp)?
+    decode_manifest(raw.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// 2. O(1) Pinned Snapshot Representation & Binary Codec
+// ---------------------------------------------------------------------------
+
+pub struct PinnedBranchSnap {
+    pub id: u32
+    pub name: str
+    pub parent_id: u32
+    pub fork_lsn: u64
+    pub head_lsn: u64
+    pub row_count: u64
+    pub page_root: PageRoot
+    pub dyn_ref: CatalogRef
+}
+
+pub struct PinnedCheckpoint {
+    pub new_gen: u64
+    pub checkpoint_lsn: u64
+    pub next_lsn: u64
+    pub next_branch_id: u32
+    pub next_table_oid: u32
+    pub last_now_us: i64
+    pub branches_created: u64
+    pub old_snap_gen: u64
+    pub old_wal_gen: u64
+    pub branches: Vec<PinnedBranchSnap>
+}
+
+pub fn pinned_checkpoint_release(mut eng: VeinEngine, move pin: PinnedCheckpoint) {
+    for b in move pin.branches {
+        page_root_release(mut eng.pages, b.page_root)
+        dyn_catalog_release(mut eng.dyn_store, b.dyn_ref)
+    }
+}
+
+fn dyn_idx_to_wal(d: DynIndexDef) -> WalIndexSpec {
+    WalIndexSpec {
+        name: d.name.clone(),
+        col_attnums: d.col_attnums.slice(0u64, d.col_attnums.len()),
+        is_unique: d.is_unique,
+        is_pk: d.is_pk,
+        pred_sql: d.pred_sql.clone(),
+    }
+}
+
+fn dyn_chk_to_wal(c: DynCheckDef) -> WalCheckSpec {
+    WalCheckSpec { name: c.name.clone(), expr_sql: c.expr_sql.clone() }
+}
+
+fn dyn_fk_to_wal(f: DynFkDef) -> WalFkSpec {
+    let rcs: Vec<str> = Vec.with_capacity(f.ref_cols.len())
+    for i in 0..f.ref_cols.len() { rcs.push(f.ref_cols[i].clone()) }
+    WalFkSpec {
+        name: f.name.clone(),
+        col_attnums: f.col_attnums.slice(0u64, f.col_attnums.len()),
+        ref_schema: f.ref_schema.clone(),
+        ref_table: f.ref_table.clone(),
+        ref_cols: rcs,
+        on_delete: f.on_delete,
+    }
+}
+
+pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Bytes fails { WalError } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_u64_le(SNAP_MAGIC)
+    out.push_u32_le(SNAP_VERSION)
+    out.push_u64_le(pin.checkpoint_lsn)
+    out.push_u64_le(pin.next_lsn)
+    out.push_u32_le(pin.next_branch_id)
+    out.push_u32_le(pin.next_table_oid)
+    out.push_u64_le(pin.last_now_us.to_u64())
+    out.push_u64_le(pin.branches_created)
+
+    out.push_u32_le(pin.branches.len().to_u32())
+    for bi in 0..pin.branches.len() {
+        let b: PinnedBranchSnap = pin.branches[bi]
+        out.push_u32_le(b.id)
+        push_len_str(mut out, b.name)
+        out.push_u32_le(b.parent_id)
+        out.push_u64_le(b.fork_lsn)
+        out.push_u64_le(b.head_lsn)
+        out.push_u64_le(b.row_count)
+
+        for r in 0..b.row_count {
+            let ev: EventRow = page_store_get(eng.pages, b.page_root, r) ?? EventRow {
+                tenant_id: 0u64,
+                seq: 0u64,
+                account_id: 0u64,
+                delta: 0i64,
+            }
+            out.push_u64_le(ev.tenant_id)
+            out.push_u64_le(ev.seq)
+            out.push_u64_le(ev.account_id)
+            out.push_u64_le(ev.delta.to_u64())
+        }
+
+        let cidx: u64 = b.dyn_ref.catalog_id.to_u64()
+        let tcount: u64 = eng.dyn_store.catalogs[cidx].tables.len()
+        out.push_u32_le(tcount.to_u32())
+        for ti in 0..tcount {
+            let ts: TableState = eng.dyn_store.catalogs[cidx].tables[ti]
+            let sid: u64 = ts.schema_id.to_u64()
+            let sch: TableSchema = eng.dyn_store.schemas[sid]
+            out.push_u32_le(ts.table_oid)
+            push_len_str(mut out, sch.schema_name)
+            push_len_str(mut out, sch.table_name)
+
+            out.push_u16_le(sch.cols.len().to_u16())
+            for ci in 0..sch.cols.len() {
+                encode_col_spec(dyn_col_to_wal(sch.cols[ci]), mut out)?
+            }
+            out.push_u16_le(sch.indexes.len().to_u16())
+            for ii in 0..sch.indexes.len() {
+                encode_index_spec(dyn_idx_to_wal(sch.indexes[ii]), mut out)
+            }
+            out.push_u16_le(sch.checks.len().to_u16())
+            for ki in 0..sch.checks.len() {
+                encode_check_spec(dyn_chk_to_wal(sch.checks[ki]), mut out)
+            }
+            out.push_u16_le(sch.fks.len().to_u16())
+            for fi in 0..sch.fks.len() {
+                encode_fk_spec(dyn_fk_to_wal(sch.fks[fi]), mut out)
+            }
+
+            out.push_u64_le(ts.next_row_id)
+            // Count actual live rows to keep format strictly consistent
+            let live_rids: Vec<u64> = Vec.with_capacity(ts.live_rows)
+            for rid in 0..ts.next_row_id {
+                if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE {
+                    live_rids.push(rid)
+                }
+            }
+            out.push_u64_le(live_rids.len())
+            for li in 0..live_rids.len() {
+                let rid: u64 = live_rids[li]
+                let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                out.push_u64_le(rid)
+                let nvals: u64 = eng.dyn_store.rows.rows[rslot.to_u64()].vals.len()
+                out.push_u16_le(nvals.to_u16())
+                for vi in 0..nvals {
+                    encode_dyn_val(eng.dyn_store.rows.rows[rslot.to_u64()].vals[vi], mut out, 0u64)?
+                }
+            }
+        }
+    }
+
+    let crc: u32 = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out
+}
+
+pub struct LoadedSnapshot {
+    pub checkpoint_lsn: u64
+    pub next_lsn: u64
+    pub next_branch_id: u32
+    pub last_now_us: i64
+    pub branches_created: u64
+    pub pages: PageStore
+    pub index: SecondaryIndexStore
+    pub ivm: IvmStore
+    pub dyn_store: DynStore
+    pub branches: Map<u32, Branch>
+    pub name_to_id: Map<str, u32>
+}
+
+pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
+    if data.len < 56u64 { fail .CorruptRecord }
+    let body_end: u64 = data.len - 4u64
+    let stored_crc: u32 = std.bytes.load_u32_le(data, body_end)
+    let calc_crc: u32 = std.hash.crc32c(data[0u64..body_end])
+    if stored_crc != calc_crc { fail .CorruptRecord }
+
+    let (magic, p1) = read_u64_le(data, 0u64, body_end)?
+    let (ver, p2) = read_u32_le(data, p1, body_end)?
+    if magic != SNAP_MAGIC || ver != SNAP_VERSION { fail .CorruptRecord }
+
+    let (checkpoint_lsn, p3) = read_u64_le(data, p2, body_end)?
+    let (next_lsn, p4) = read_u64_le(data, p3, body_end)?
+    let (next_branch_id, p5) = read_u32_le(data, p4, body_end)?
+    let (next_table_oid, p6) = read_u32_le(data, p5, body_end)?
+    let (last_now_u, p7) = read_u64_le(data, p6, body_end)?
+    let (branches_created, p8) = read_u64_le(data, p7, body_end)?
+    let (bcount_u, cur_init) = read_u32_le(data, p8, body_end)?
+
+    let pages: PageStore = page_store_new()
+    let index: SecondaryIndexStore = index_store_new()
+    let ivm: IvmStore = ivm_store_new()
+    let dyn_store: DynStore = dyn_store_new()
+    dyn_store.next_table_oid = next_table_oid
+    let branches: Map<u32, Branch> = Map.new()
+    let name_to_id: Map<str, u32> = Map.new()
+
+    let cur: u64 = cur_init
+    let bcount: u64 = bcount_u.to_u64()
+    for _ in 0..bcount {
+        let (bid, c1) = read_u32_le(data, cur, body_end)?
+        let (bname, c2) = read_len_str(data, c1, body_end)?
+        let (parent_id, c3) = read_u32_le(data, c2, body_end)?
+        let (fork_lsn, c4) = read_u64_le(data, c3, body_end)?
+        let (head_lsn, c5) = read_u64_le(data, c4, body_end)?
+        let (row_count, c6) = read_u64_le(data, c5, body_end)?
+        cur = c6
+
+        // Allocate an independent empty CatalogRef for this restored branch
+        let init_ref: CatalogRef = dyn_store_initial_catalog()
+        let dyn_ref: CatalogRef = dyn_catalog_fork(mut dyn_store, mut init_ref)
+        let _ = dyn_ensure_writable_catalog(mut dyn_store, mut dyn_ref)
+
+        let b = Branch {
+            id: bid,
+            name: bname.clone(),
+            parent_id,
+            fork_lsn,
+            head_lsn,
+            alive: true,
+            row_count: 0u64,
+            page_root: page_root_empty(),
+            idx_root: index_root_empty(),
+            ivm_root: ivm_root_empty(),
+            pending_deltas: [],
+            dyn_ref,
+        }
+
+        for _ in 0..row_count {
+            let (tid, e1) = read_u64_le(data, cur, body_end)?
+            let (seq, e2) = read_u64_le(data, e1, body_end)?
+            let (aid, e3) = read_u64_le(data, e2, body_end)?
+            let (du, e4) = read_u64_le(data, e3, body_end)?
+            cur = e4
+            apply_in_memory_insert(
+                mut pages,
+                mut index,
+                mut ivm,
+                mut b,
+                head_lsn,
+                EventRow { tenant_id: tid, seq, account_id: aid, delta: du.to_i64() },
+            )
+        }
+        flush_branch_ivm_inner(mut ivm, mut b)
+
+        let (tcount_u, tc_next) = read_u32_le(data, cur, body_end)?
+        cur = tc_next
+        for _ in 0..tcount_u.to_u64() {
+            let (toid, t1) = read_u32_le(data, cur, body_end)?
+            let (sch_name, t2) = read_len_str(data, t1, body_end)?
+            let (tbl_name, t3) = read_len_str(data, t2, body_end)?
+            cur = t3
+
+            let (ncols_u, n1) = read_u16_le(data, cur, body_end)?
+            cur = n1
+            let cols: Vec<DynColDef> = Vec.with_capacity(ncols_u.to_u64())
+            for _ in 0..ncols_u.to_u64() {
+                let (cs, np) = decode_col_spec(data, cur, body_end)?
+                cols.push(dyn_col_from_wal(cs))
+                cur = np
+            }
+            let (nidx_u, n2) = read_u16_le(data, cur, body_end)?
+            cur = n2
+            let idxs: Vec<DynIndexDef> = Vec.with_capacity(nidx_u.to_u64())
+            for _ in 0..nidx_u.to_u64() {
+                let (ix, np) = decode_index_spec(data, cur, body_end)?
+                idxs.push(DynIndexDef {
+                    name: ix.name,
+                    col_attnums: ix.col_attnums,
+                    is_unique: ix.is_unique,
+                    is_pk: ix.is_pk,
+                    pred_sql: ix.pred_sql,
+                })
+                cur = np
+            }
+            let (nchk_u, n3) = read_u16_le(data, cur, body_end)?
+            cur = n3
+            let chks: Vec<DynCheckDef> = Vec.with_capacity(nchk_u.to_u64())
+            for _ in 0..nchk_u.to_u64() {
+                let (ch, np) = decode_check_spec(data, cur, body_end)?
+                chks.push(DynCheckDef { name: ch.name, expr_sql: ch.expr_sql })
+                cur = np
+            }
+            let (nfk_u, n4) = read_u16_le(data, cur, body_end)?
+            cur = n4
+            let fks: Vec<DynFkDef> = Vec.with_capacity(nfk_u.to_u64())
+            for _ in 0..nfk_u.to_u64() {
+                let (fk, np) = decode_fk_spec(data, cur, body_end)?
+                fks.push(DynFkDef {
+                    name: fk.name,
+                    col_attnums: fk.col_attnums,
+                    ref_schema: fk.ref_schema,
+                    ref_table: fk.ref_table,
+                    ref_cols: fk.ref_cols,
+                    on_delete: fk.on_delete,
+                })
+                cur = np
+            }
+
+            let _ = dyn_store_create_table_with_oid(
+                mut dyn_store,
+                mut b.dyn_ref,
+                toid,
+                sch_name,
+                tbl_name,
+                move cols,
+                move idxs,
+                move chks,
+                move fks,
+            )
+
+            let (next_rid, r1) = read_u64_le(data, cur, body_end)?
+            let (live_cnt, r2) = read_u64_le(data, r1, body_end)?
+            cur = r2
+            for _ in 0..live_cnt {
+                let (rid, rr1) = read_u64_le(data, cur, body_end)?
+                let (nvals_u, rr2) = read_u16_le(data, rr1, body_end)?
+                cur = rr2
+                let vals: Vec<DynVal> = Vec.with_capacity(nvals_u.to_u64())
+                for _ in 0..nvals_u.to_u64() {
+                    let (v, np) = decode_dyn_val(data, cur, body_end, 0u64)?
+                    vals.push(move v)
+                    cur = np
+                }
+                let _ = dyn_store_insert_row_at(mut dyn_store, mut b.dyn_ref, toid, rid, move vals)
+            }
+            // Restore exact next_row_id watermark even if tail rows were deleted
+            let cidx: u64 = b.dyn_ref.catalog_id.to_u64()
+            if dyn_store.catalogs[cidx].oid_to_slot.lookup(toid) is .Some(tslot) {
+                if dyn_store.catalogs[cidx].tables[tslot.to_u64()].next_row_id < next_rid {
+                    dyn_store.catalogs[cidx].tables[tslot.to_u64()].next_row_id = next_rid
+                }
+            }
+        }
+
+        name_to_id.insert(bname, bid)
+        branches.insert(bid, move b)
+    }
+
+    if cur != body_end { fail .CorruptRecord }
+    LoadedSnapshot {
+        checkpoint_lsn,
+        next_lsn,
+        next_branch_id,
+        last_now_us: last_now_u.to_i64(),
+        branches_created,
+        pages,
+        index,
+        ivm,
+        dyn_store,
+        branches,
+        name_to_id,
+    }
+}
+
+/// Phase 1 of online checkpoint: O(1) CoW pin at `checkpoint_lsn = K`, write
+/// `<base>.snap.<gen>.tmp`, Fs.sync, atomic rename to `<base>.snap.<gen>`, sync_dir_os.
+/// Callers may perform concurrent commits into the current WAL before calling Phase 2!
+pub fn engine_checkpoint_begin(
+    mut eng: VeinEngine,
+) -> PinnedCheckpoint needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    if eng.wal.state == .Poisoned {
+        fail .WalFailure { err: .WriterPoisoned }
+    }
+    let checkpoint_lsn: u64 = if eng.next_lsn > 0u64 { eng.next_lsn - 1u64 } else { 0u64 }
+    let new_gen: u64 = eng.snap_gen + 1u64
+
+    // Pin every alive branch in O(1) CoW (zero row copies!)
+    let bids: Vec<u32> = eng.branches.keys_view().to_vec()
+    let pinned: Vec<PinnedBranchSnap> = Vec.with_capacity(bids.len())
+    for i in 0..bids.len() {
+        let bid: u32 = bids[i]
+        let .Some(b) = eng.branches.remove(bid) else { continue }
+        flush_branch_ivm_inner(mut eng.ivm, mut b)
+        let pr: PageRoot = page_root_fork(mut eng.pages, b.page_root)
+        let dr: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+        pinned.push(PinnedBranchSnap {
+            id: b.id,
+            name: b.name.clone(),
+            parent_id: b.parent_id,
+            fork_lsn: b.fork_lsn,
+            head_lsn: b.head_lsn,
+            row_count: b.row_count,
+            page_root: pr,
+            dyn_ref: dr,
+        })
+        eng.branches.insert(bid, move b)
+    }
+
+    let pin = PinnedCheckpoint {
+        new_gen,
+        checkpoint_lsn,
+        next_lsn: eng.next_lsn,
+        next_branch_id: eng.next_branch_id,
+        next_table_oid: eng.dyn_store.next_table_oid,
+        last_now_us: eng.last_now_us,
+        branches_created: eng.branches_created,
+        old_snap_gen: eng.snap_gen,
+        old_wal_gen: eng.active_wal_gen,
+        branches: pinned,
+    }
+
+    let snap_bytes: std.bytes.Bytes = encode_snapshot(eng, pin) catch {
+        e => {
+            pinned_checkpoint_release(mut eng, move pin)
+            fail .WalFailure { err: e }
+        }
+    }
+
+    // Write snap.<gen>.tmp -> Fs.sync -> atomic rename -> Fs.sync_dir_os
+    let tmp_p: str = snap_tmp_path(eng.wal_base_path, new_gen)
+    let dst_p: str = snap_path(eng.wal_base_path, new_gen)
+    let fd: std.os.Fd = std.sys.Fs.open(tmp_p, .ReadWriteCreate) catch {
+        e => {
+            pinned_checkpoint_release(mut eng, move pin)
+            fail e
+        }
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, 0u64)?
+        write_all_at(fd, 0u64, snap_bytes.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd) catch {
+        e => {
+            pinned_checkpoint_release(mut eng, move pin)
+            fail e
+        }
+    }
+    if write_res is .Err(e) {
+        pinned_checkpoint_release(mut eng, move pin)
+        fail e
+    }
+
+    std.sys.Fs.rename(tmp_p, dst_p) catch {
+        e => {
+            pinned_checkpoint_release(mut eng, move pin)
+            fail e
+        }
+    }
+    sync_parent_dir(dst_p)
+    pin
+}
+
+/// Phase 2 of online checkpoint:
+/// 1. Create & sync `<base>.wal.<new_gen>` (WAL v2 header).
+/// 2. Durably publish `<base>.manifest` naming `{ snap_gen, checkpoint_lsn, wal_gens }`.
+///    (Retains `old_wal_gen` in `wal_gens` if concurrent commits happened after pin K!)
+/// 3. Switch `eng.wal` to `<base>.wal.<new_gen>` ONLY AFTER durable manifest publication.
+/// 4. Release pinned CoW snapshot & retire obsolete prior snapshot/WAL generations safely.
+pub fn engine_checkpoint_finish(
+    mut eng: VeinEngine,
+    move pin: PinnedCheckpoint,
+) needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    let new_gen: u64 = pin.new_gen
+    let k_lsn: u64 = pin.checkpoint_lsn
+    let old_snap_gen: u64 = pin.old_snap_gen
+    let old_wal_gen: u64 = pin.old_wal_gen
+    pinned_checkpoint_release(mut eng, move pin)
+
+    // 1. Create & sync next WAL file `<base>.wal.<new_gen>`
+    let next_wal_path: str = wal_gen_path(eng.wal_base_path, new_gen)
+    let opened_next: OpenedWal = open_wal(next_wal_path) catch {
+        WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+        WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+        WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+        WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+        WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+        _ => ?,
+    }
+    let OpenedWal { writer: next_writer, .. } = move opened_next
+    errdefer { let _ = try wal_close(move next_writer) }
+    sync_parent_dir(next_wal_path)
+
+    // 2. Did concurrent commits land in old_wal_gen AFTER pin K?
+    //    If so, manifest MUST retain BOTH [old_wal_gen, new_gen] so ZERO commits > K can be lost!
+    let has_post_k: bool = (eng.next_lsn - 1u64) > k_lsn
+    let wal_gens: Vec<u64> = if has_post_k {
+        [old_wal_gen, new_gen]
+    } else {
+        [new_gen]
+    }
+    let m = CheckpointManifest {
+        snap_gen: new_gen,
+        checkpoint_lsn: k_lsn,
+        wal_gens: wal_gens.slice(0u64, wal_gens.len()),
+    }
+    write_manifest_durable(eng.wal_base_path, m)?
+
+    // 3. Switch active WAL writer ONLY AFTER durable manifest publication!
+    let old_writer: WalWriter = std.mem.replace(mut eng.wal, move next_writer)
+    let _ = try wal_close(move old_writer)
+
+    // 4. Retire old snapshot (and old WAL if no longer referenced by manifest)
+    let prev_retained: Vec<u64> = eng.retained_wal_gens.slice(0u64, eng.retained_wal_gens.len())
+    eng.snap_gen = new_gen
+    eng.checkpoint_lsn = k_lsn
+    eng.active_wal_gen = new_gen
+    eng.retained_wal_gens = wal_gens
+
+    if old_snap_gen > 0u64 && old_snap_gen < new_gen {
+        let _ = try std.sys.Fs.remove(snap_path(eng.wal_base_path, old_snap_gen))
+    }
+    for i in 0..prev_retained.len() {
+        let g: u64 = prev_retained[i]
+        let still_needed: bool = for j in 0..eng.retained_wal_gens.len() {
+            if eng.retained_wal_gens[j] == g { break true }
+        } else { false }
+        if !still_needed {
+            let _ = try std.sys.Fs.remove(wal_gen_path(eng.wal_base_path, g))
+        }
+    }
+    sync_parent_dir(manifest_path(eng.wal_base_path))
+}
+
+/// Single-call crash-safe online checkpoint (Pins O(1) CoW snapshot -> writes & syncs
+/// snap.<gen> -> creates wal.<gen> -> publishes manifest -> switches writer -> retires old gen).
+pub fn engine_checkpoint(mut eng: VeinEngine) needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    let pin: PinnedCheckpoint = engine_checkpoint_begin(mut eng)?
+    engine_checkpoint_finish(mut eng, move pin)?
+}

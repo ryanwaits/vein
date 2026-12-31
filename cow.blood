@@ -21,17 +21,18 @@ pub fn hash_acct_key(k: AcctKey) -> u64 {
 
 // ---------------------------------------------------------------------------
 // 1. CoW Physical Data Page Store (2-level 128x128 persistent radix tree)
+//    Hierarchical exact-refcount GC + free-list reclamation
 // ---------------------------------------------------------------------------
 
 pub struct DataPage {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub rows: Vec<EventRow>
 }
 
 pub struct PageL1 {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub slots: Vec<u32> // len = PAGE_L1, NO_NODE if empty
 }
 
@@ -41,7 +42,9 @@ pub struct PageRoot {
 
 pub struct PageStore {
     pub pages: Vec<DataPage>
+    pub free_pages: Vec<u32>
     pub l1_nodes: Vec<PageL1>
+    pub free_l1: Vec<u32>
     pub cow_page_copies: u64
     pub cow_l1_copies: u64
 }
@@ -49,7 +52,9 @@ pub struct PageStore {
 pub fn page_store_new() -> PageStore {
     PageStore {
         pages: [],
+        free_pages: [],
         l1_nodes: [],
+        free_l1: [],
         cow_page_copies: 0u64,
         cow_l1_copies: 0u64,
     }
@@ -61,14 +66,73 @@ pub fn page_root_empty() -> PageRoot {
     }
 }
 
-/// O(1) zero-copy branch fork of a PageRoot.
-/// Marks all reachable L1 nodes as shared; individual data pages are marked
-/// lazily when an L1 node is CoW-copied or directly touched.
+fn alloc_data_page(mut store: PageStore, branch_id: u32, move rows: Vec<EventRow>) -> u32 {
+    let p = DataPage { owner_branch: branch_id, refs: 1u32, rows: move rows }
+    if store.free_pages.len() > 0u64 {
+        let pid: u32 = store.free_pages.pop() catch { NotFound => 0u32 }
+        store.pages[pid.to_u64()] = move p
+        return pid
+    }
+    let pid: u32 = store.pages.len().to_u32()
+    store.pages.push(move p)
+    pid
+}
+
+fn alloc_page_l1(mut store: PageStore, branch_id: u32, move slots: Vec<u32>) -> u32 {
+    let n = PageL1 { owner_branch: branch_id, refs: 1u32, slots: move slots }
+    if store.free_l1.len() > 0u64 {
+        let lid: u32 = store.free_l1.pop() catch { NotFound => 0u32 }
+        store.l1_nodes[lid.to_u64()] = move n
+        return lid
+    }
+    let lid: u32 = store.l1_nodes.len().to_u32()
+    store.l1_nodes.push(move n)
+    lid
+}
+
+fn release_data_page(mut store: PageStore, pid: u32) {
+    if pid == NO_NODE { return }
+    let idx: u64 = pid.to_u64()
+    if idx >= store.pages.len() { return }
+    if store.pages[idx].refs > 1u32 {
+        store.pages[idx].refs -= 1u32
+        return
+    }
+    if store.pages[idx].refs == 1u32 {
+        store.pages[idx].refs = 0u32
+        store.pages[idx].rows.clear()
+        store.free_pages.push(pid)
+    }
+}
+
+fn release_page_l1(mut store: PageStore, l1_id: u32) {
+    if l1_id == NO_NODE { return }
+    let idx: u64 = l1_id.to_u64()
+    if idx >= store.l1_nodes.len() { return }
+    if store.l1_nodes[idx].refs > 1u32 {
+        store.l1_nodes[idx].refs -= 1u32
+        return
+    }
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].refs = 0u32
+        let slen: u64 = store.l1_nodes[idx].slots.len()
+        for j in 0..slen {
+            let pid: u32 = store.l1_nodes[idx].slots[j]
+            if pid != NO_NODE {
+                release_data_page(mut store, pid)
+                store.l1_nodes[idx].slots[j] = NO_NODE
+            }
+        }
+        store.free_l1.push(l1_id)
+    }
+}
+
+/// O(1) zero-copy branch fork of a PageRoot (increments L1 refcounts only).
 pub fn page_root_fork(mut store: PageStore, parent: PageRoot) -> PageRoot {
     for i in 0..PAGE_L0 {
         let l1_id: u32 = parent.slots[i]
         if l1_id != NO_NODE {
-            store.l1_nodes[l1_id.to_u64()].shared = true
+            store.l1_nodes[l1_id.to_u64()].refs += 1u32
         }
     }
     PageRoot {
@@ -76,36 +140,38 @@ pub fn page_root_fork(mut store: PageStore, parent: PageRoot) -> PageRoot {
     }
 }
 
+/// Releases all L1 nodes (and exclusively-owned DataPages) held by a dropped PageRoot.
+pub fn page_root_release(mut store: PageStore, root: PageRoot) {
+    for i in 0..root.slots.len() {
+        let l1_id: u32 = root.slots[i]
+        if l1_id != NO_NODE {
+            release_page_l1(mut store, l1_id)
+        }
+    }
+}
+
 fn ensure_writable_l1(mut store: PageStore, mut root: PageRoot, branch_id: u32, l0_idx: u64) -> u32 {
     let existing: u32 = root.slots[l0_idx]
     if existing == NO_NODE {
-        let new_id: u32 = store.l1_nodes.len().to_u32()
-        store.l1_nodes.push(PageL1 {
-            owner_branch: branch_id,
-            shared: false,
-            slots: Vec.filled(PAGE_L1, NO_NODE),
-        })
+        let new_id: u32 = alloc_page_l1(mut store, branch_id, Vec.filled(PAGE_L1, NO_NODE))
         root.slots[l0_idx] = new_id
         return new_id
     }
     let idx: u64 = existing.to_u64()
-    if !store.l1_nodes[idx].shared && store.l1_nodes[idx].owner_branch == branch_id {
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].owner_branch = branch_id
         return existing
     }
-    // CoW-copy this L1 node and mark all child data pages it references as shared
+    // CoW-copy this L1 node, retaining each child DataPage, and release old L1 ref
     let cloned_slots: Vec<u32> = store.l1_nodes[idx].slots.slice(0u64, PAGE_L1)
     for j in 0..PAGE_L1 {
         let pid: u32 = cloned_slots[j]
         if pid != NO_NODE {
-            store.pages[pid.to_u64()].shared = true
+            store.pages[pid.to_u64()].refs += 1u32
         }
     }
-    let new_id: u32 = store.l1_nodes.len().to_u32()
-    store.l1_nodes.push(PageL1 {
-        owner_branch: branch_id,
-        shared: false,
-        slots: cloned_slots,
-    })
+    let new_id: u32 = alloc_page_l1(mut store, branch_id, move cloned_slots)
+    release_page_l1(mut store, existing)
     store.cow_l1_copies += 1u64
     root.slots[l0_idx] = new_id
     new_id
@@ -128,34 +194,26 @@ pub fn page_store_append(
     let page_id: u32 = store.l1_nodes[l1_id.to_u64()].slots[l1_idx]
 
     if page_id == NO_NODE {
-        let new_pid: u32 = store.pages.len().to_u32()
         let rows: Vec<EventRow> = Vec.with_capacity(PAGE_ROWS)
         rows.push(row)
-        store.pages.push(DataPage {
-            owner_branch: branch_id,
-            shared: false,
-            rows,
-        })
+        let new_pid: u32 = alloc_data_page(mut store, branch_id, move rows)
         store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_pid
         return
     }
 
     let pidx: u64 = page_id.to_u64()
-    if !store.pages[pidx].shared && store.pages[pidx].owner_branch == branch_id {
+    if store.pages[pidx].refs == 1u32 {
+        store.pages[pidx].owner_branch = branch_id
         store.pages[pidx].rows.push(row)
         return
     }
 
-    // CoW-copy the single leaf data page
+    // CoW-copy the single leaf data page and release old page ref
     let old_len: u64 = store.pages[pidx].rows.len()
     let copied: Vec<EventRow> = store.pages[pidx].rows.slice(0u64, old_len)
     copied.push(row)
-    let new_pid: u32 = store.pages.len().to_u32()
-    store.pages.push(DataPage {
-        owner_branch: branch_id,
-        shared: false,
-        rows: copied,
-    })
+    let new_pid: u32 = alloc_data_page(mut store, branch_id, move copied)
+    release_data_page(mut store, page_id)
     store.cow_page_copies += 1u64
     store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_pid
 }
@@ -183,12 +241,13 @@ pub fn page_root_stats(store: PageStore, root: PageRoot, branch_id: u32) -> (u64
     for i in 0..PAGE_L0 {
         let l1_id: u32 = root.slots[i]
         if l1_id != NO_NODE {
+            let l1_excl: bool = store.l1_nodes[l1_id.to_u64()].refs == 1u32
             let l1_len: u64 = store.l1_nodes[l1_id.to_u64()].slots.len()
             for j in 0..l1_len {
                 let pid: u32 = store.l1_nodes[l1_id.to_u64()].slots[j]
                 if pid != NO_NODE {
                     total += 1u64
-                    if store.pages[pid.to_u64()].owner_branch == branch_id && !store.pages[pid.to_u64()].shared {
+                    if l1_excl && store.pages[pid.to_u64()].refs == 1u32 && store.pages[pid.to_u64()].owner_branch == branch_id {
                         dirty += 1u64
                     }
                 }
@@ -200,7 +259,7 @@ pub fn page_root_stats(store: PageStore, root: PageRoot, branch_id: u32) -> (u64
 
 // ---------------------------------------------------------------------------
 // 2. CoW Secondary Index: (tenant_id, account_id) -> Vec<u64> (logical row_ids)
-//    2-level 64x64 persistent hash directory (4,096 CoW leaf buckets)
+//    2-level 64x64 persistent hash directory with exact-refcount GC
 // ---------------------------------------------------------------------------
 
 pub struct IdxEntry {
@@ -210,13 +269,13 @@ pub struct IdxEntry {
 
 pub struct IdxBucket {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub entries: Vec<IdxEntry>
 }
 
 pub struct IdxL1 {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub slots: Vec<u32> // len = IDX_L1
 }
 
@@ -226,13 +285,17 @@ pub struct IdxRoot {
 
 pub struct SecondaryIndexStore {
     pub buckets: Vec<IdxBucket>
+    pub free_buckets: Vec<u32>
     pub l1_nodes: Vec<IdxL1>
+    pub free_l1: Vec<u32>
 }
 
 pub fn index_store_new() -> SecondaryIndexStore {
     SecondaryIndexStore {
         buckets: [],
+        free_buckets: [],
         l1_nodes: [],
+        free_l1: [],
     }
 }
 
@@ -242,16 +305,86 @@ pub fn index_root_empty() -> IdxRoot {
     }
 }
 
-/// O(1) zero-copy branch fork of Secondary Index root (copies 64 u32s = 256 B).
+fn alloc_idx_bucket(mut store: SecondaryIndexStore, branch_id: u32, move entries: Vec<IdxEntry>) -> u32 {
+    let b = IdxBucket { owner_branch: branch_id, refs: 1u32, entries: move entries }
+    if store.free_buckets.len() > 0u64 {
+        let bid: u32 = store.free_buckets.pop() catch { NotFound => 0u32 }
+        store.buckets[bid.to_u64()] = move b
+        return bid
+    }
+    let bid: u32 = store.buckets.len().to_u32()
+    store.buckets.push(move b)
+    bid
+}
+
+fn alloc_idx_l1(mut store: SecondaryIndexStore, branch_id: u32, move slots: Vec<u32>) -> u32 {
+    let n = IdxL1 { owner_branch: branch_id, refs: 1u32, slots: move slots }
+    if store.free_l1.len() > 0u64 {
+        let lid: u32 = store.free_l1.pop() catch { NotFound => 0u32 }
+        store.l1_nodes[lid.to_u64()] = move n
+        return lid
+    }
+    let lid: u32 = store.l1_nodes.len().to_u32()
+    store.l1_nodes.push(move n)
+    lid
+}
+
+fn release_idx_bucket(mut store: SecondaryIndexStore, bid: u32) {
+    if bid == NO_NODE { return }
+    let idx: u64 = bid.to_u64()
+    if idx >= store.buckets.len() { return }
+    if store.buckets[idx].refs > 1u32 {
+        store.buckets[idx].refs -= 1u32
+        return
+    }
+    if store.buckets[idx].refs == 1u32 {
+        store.buckets[idx].refs = 0u32
+        store.buckets[idx].entries.clear()
+        store.free_buckets.push(bid)
+    }
+}
+
+fn release_idx_l1(mut store: SecondaryIndexStore, l1_id: u32) {
+    if l1_id == NO_NODE { return }
+    let idx: u64 = l1_id.to_u64()
+    if idx >= store.l1_nodes.len() { return }
+    if store.l1_nodes[idx].refs > 1u32 {
+        store.l1_nodes[idx].refs -= 1u32
+        return
+    }
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].refs = 0u32
+        let slen: u64 = store.l1_nodes[idx].slots.len()
+        for j in 0..slen {
+            let bid: u32 = store.l1_nodes[idx].slots[j]
+            if bid != NO_NODE {
+                release_idx_bucket(mut store, bid)
+                store.l1_nodes[idx].slots[j] = NO_NODE
+            }
+        }
+        store.free_l1.push(l1_id)
+    }
+}
+
+/// O(1) zero-copy branch fork of Secondary Index root (increments L1 refcounts).
 pub fn index_root_fork(mut store: SecondaryIndexStore, parent: IdxRoot) -> IdxRoot {
     for i in 0..IDX_L0 {
         let l1_id: u32 = parent.slots[i]
         if l1_id != NO_NODE {
-            store.l1_nodes[l1_id.to_u64()].shared = true
+            store.l1_nodes[l1_id.to_u64()].refs += 1u32
         }
     }
     IdxRoot {
         slots: parent.slots.slice(0u64, IDX_L0),
+    }
+}
+
+pub fn index_root_release(mut store: SecondaryIndexStore, root: IdxRoot) {
+    for i in 0..root.slots.len() {
+        let l1_id: u32 = root.slots[i]
+        if l1_id != NO_NODE {
+            release_idx_l1(mut store, l1_id)
+        }
     }
 }
 
@@ -263,32 +396,24 @@ fn ensure_writable_idx_l1(
 ) -> u32 {
     let existing: u32 = root.slots[l0_idx]
     if existing == NO_NODE {
-        let new_id: u32 = store.l1_nodes.len().to_u32()
-        store.l1_nodes.push(IdxL1 {
-            owner_branch: branch_id,
-            shared: false,
-            slots: Vec.filled(IDX_L1, NO_NODE),
-        })
+        let new_id: u32 = alloc_idx_l1(mut store, branch_id, Vec.filled(IDX_L1, NO_NODE))
         root.slots[l0_idx] = new_id
         return new_id
     }
     let idx: u64 = existing.to_u64()
-    if !store.l1_nodes[idx].shared && store.l1_nodes[idx].owner_branch == branch_id {
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].owner_branch = branch_id
         return existing
     }
     let cloned_slots: Vec<u32> = store.l1_nodes[idx].slots.slice(0u64, IDX_L1)
     for j in 0..IDX_L1 {
         let bid: u32 = cloned_slots[j]
         if bid != NO_NODE {
-            store.buckets[bid.to_u64()].shared = true
+            store.buckets[bid.to_u64()].refs += 1u32
         }
     }
-    let new_id: u32 = store.l1_nodes.len().to_u32()
-    store.l1_nodes.push(IdxL1 {
-        owner_branch: branch_id,
-        shared: false,
-        slots: cloned_slots,
-    })
+    let new_id: u32 = alloc_idx_l1(mut store, branch_id, move cloned_slots)
+    release_idx_l1(mut store, existing)
     root.slots[l0_idx] = new_id
     new_id
 }
@@ -320,25 +445,16 @@ pub fn index_insert(
     let bid: u32 = store.l1_nodes[l1_id.to_u64()].slots[l1_idx]
 
     let target_bid: u32 = if bid == NO_NODE {
-        let new_bid: u32 = store.buckets.len().to_u32()
-        let ids: Vec<u64> = [row_id]
-        store.buckets.push(IdxBucket {
-            owner_branch: branch_id,
-            shared: false,
-            entries: [IdxEntry { key, row_ids: ids }],
-        })
+        let new_bid: u32 = alloc_idx_bucket(mut store, branch_id, [IdxEntry { key, row_ids: [row_id] }])
         store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_bid
         return
-    } else if !store.buckets[bid.to_u64()].shared && store.buckets[bid.to_u64()].owner_branch == branch_id {
+    } else if store.buckets[bid.to_u64()].refs == 1u32 {
+        store.buckets[bid.to_u64()].owner_branch = branch_id
         bid
     } else {
         let copied: Vec<IdxEntry> = clone_idx_entries(store.buckets[bid.to_u64()].entries)
-        let new_bid: u32 = store.buckets.len().to_u32()
-        store.buckets.push(IdxBucket {
-            owner_branch: branch_id,
-            shared: false,
-            entries: copied,
-        })
+        let new_bid: u32 = alloc_idx_bucket(mut store, branch_id, move copied)
+        release_idx_bucket(mut store, bid)
         store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_bid
         new_bid
     }

@@ -98,12 +98,18 @@ pub struct TxOverlay {
 }
 
 pub linear struct VeinEngine {
-    wal: WalWriter
+    pub wal: WalWriter
+    pub wal_base_path: str
+    pub snap_gen: u64
+    pub checkpoint_lsn: u64
+    pub active_wal_gen: u64
+    pub retained_wal_gens: Vec<u64>
     pub pages: PageStore
     pub index: SecondaryIndexStore
     pub ivm: IvmStore
     pub dyn_store: DynStore
-    pub branches: Vec<Branch>
+    pub branches: Map<u32, Branch>
+    pub next_branch_id: u32
     pub name_to_id: Map<str, u32>
     pub active_txs: Map<u64, TxOverlay>
     pub branch_write_lock: Map<u32, u64>
@@ -132,7 +138,7 @@ fn new_main_branch() -> Branch {
     }
 }
 
-fn apply_in_memory_insert(
+pub fn apply_in_memory_insert(
     mut pages: PageStore,
     mut index: SecondaryIndexStore,
     mut ivm: IvmStore,
@@ -157,7 +163,7 @@ fn apply_in_memory_insert(
     }
 }
 
-fn flush_branch_ivm_inner(mut ivm: IvmStore, mut b: Branch) {
+pub fn flush_branch_ivm_inner(mut ivm: IvmStore, mut b: Branch) {
     if b.pending_deltas.len() > 0u64 {
         ivm_apply_batch(mut ivm, mut b.ivm_root, b.id, b.pending_deltas.view_of(), b.head_lsn)
         b.pending_deltas.clear()
@@ -278,12 +284,228 @@ pub fn apply_dyn_wal_op(
     }
 }
 
-/// Opens (or creates) a Vein engine backed by WAL v2 at `wal_path` and deterministically
-/// replays all CRC32C-verified, transaction-complete WAL records into memory.
+fn release_branch_roots(
+    mut pages: PageStore,
+    mut index: SecondaryIndexStore,
+    mut ivm: IvmStore,
+    mut dyn_store: DynStore,
+    b: Branch,
+) {
+    page_root_release(mut pages, b.page_root)
+    index_root_release(mut index, b.idx_root)
+    ivm_root_release(mut ivm, b.ivm_root)
+    dyn_catalog_release(mut dyn_store, b.dyn_ref)
+}
+
+fn replay_wal_records(
+    records: [WalRecord],
+    min_lsn_exclusive: u64,
+    mut pages: PageStore,
+    mut index: SecondaryIndexStore,
+    mut ivm: IvmStore,
+    mut dyn_store: DynStore,
+    mut branches: Map<u32, Branch>,
+    mut name_to_id: Map<str, u32>,
+    mut next_branch_id: u32,
+    mut branches_created: u64,
+    mut max_ts_us: i64,
+    mut highest_lsn: u64,
+) {
+    for i in 0..records.len {
+        let rec_lsn: u64 = records[i].lsn
+        if rec_lsn > highest_lsn { highest_lsn = rec_lsn }
+        if rec_lsn <= min_lsn_exclusive { continue }
+        let rec_bid: u32 = records[i].branch_id
+        match records[i].op {
+            .InsertEvent { row } => {
+                if branches.remove(rec_bid) is .Some(b) {
+                    apply_in_memory_insert(mut pages, mut index, mut ivm, mut b, rec_lsn, row)
+                    branches.insert(rec_bid, move b)
+                }
+            }
+            .CreateBranch { parent_id, fork_lsn, name } => {
+                if branches.remove(parent_id) is .Some(parent_b) {
+                    flush_branch_ivm_inner(mut ivm, mut parent_b)
+                    let forked_pages: PageRoot = page_root_fork(mut pages, parent_b.page_root)
+                    let forked_idx: IdxRoot = index_root_fork(mut index, parent_b.idx_root)
+                    let forked_ivm: IvmRoot = ivm_root_fork(mut ivm, parent_b.ivm_root)
+                    let forked_dyn: CatalogRef = dyn_catalog_fork(mut dyn_store, mut parent_b.dyn_ref)
+                    let row_count: u64 = parent_b.row_count
+                    branches.insert(parent_id, move parent_b)
+
+                    let new_id: u32 = rec_bid
+                    if new_id >= next_branch_id {
+                        next_branch_id = new_id + 1u32
+                    }
+                    let b = Branch {
+                        id: new_id,
+                        name: name.clone(),
+                        parent_id,
+                        fork_lsn,
+                        head_lsn: rec_lsn,
+                        alive: true,
+                        row_count,
+                        page_root: forked_pages,
+                        idx_root: forked_idx,
+                        ivm_root: forked_ivm,
+                        pending_deltas: [],
+                        dyn_ref: forked_dyn,
+                    }
+                    branches.insert(new_id, move b)
+                    name_to_id.insert(name.clone(), new_id)
+                    branches_created += 1u64
+                }
+            }
+            .DropBranch => {
+                if rec_bid > 0u32 {
+                    if branches.remove(rec_bid) is .Some(dropped) {
+                        let bname: str = dropped.name.clone()
+                        release_branch_roots(mut pages, mut index, mut ivm, mut dyn_store, dropped)
+                        let _ = name_to_id.remove(bname)
+                    }
+                }
+            }
+            other_op => {
+                if branches.remove(rec_bid) is .Some(b) {
+                    apply_dyn_wal_op(mut dyn_store, mut b.dyn_ref, other_op, mut max_ts_us)
+                    b.head_lsn = rec_lsn
+                    branches.insert(rec_bid, move b)
+                }
+            }
+        }
+    }
+}
+
+/// Opens (or creates) a Vein engine backed by WAL v2 (or a manifest-pinned checkpoint chain)
+/// at `wal_path` and deterministically replays all CRC32C-verified records into memory.
+/// If a manifest exists and its active snapshot is missing or fails CRC, refuses to open!
 pub fn engine_open_mode(
     wal_path: str,
     durability: DurabilityMode,
 ) -> VeinEngine needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    let mp: str = manifest_path(wal_path)
+    let has_manifest: bool = std.sys.Fs.exists(mp)?
+
+    if has_manifest {
+        let m: CheckpointManifest = read_manifest_strict(wal_path) catch {
+            WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+            WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+            WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+            WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+            WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+            _ => ?,
+        }
+        let sp: str = snap_path(wal_path, m.snap_gen)
+        if !(std.sys.Fs.exists(sp)?) {
+            fail .WalFailure { err: .CorruptRecord }
+        }
+        let snap_raw: Vec<u8> = std.sys.Fs.read(sp)?
+        let snap: LoadedSnapshot = decode_snapshot(snap_raw.view_of()) catch {
+            WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+            WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+            WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+            WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+            WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+        }
+
+        let pages: PageStore = snap.pages
+        let index: SecondaryIndexStore = snap.index
+        let ivm: IvmStore = snap.ivm
+        let dyn_store: DynStore = snap.dyn_store
+        let branches: Map<u32, Branch> = snap.branches
+        let name_to_id: Map<str, u32> = snap.name_to_id
+        let next_branch_id: u32 = snap.next_branch_id
+        let branches_created: u64 = snap.branches_created
+        let max_ts_us: i64 = snap.last_now_us
+        let highest_lsn: u64 = if snap.next_lsn > 0u64 { snap.next_lsn - 1u64 } else { snap.checkpoint_lsn }
+
+        // Replay all pre-tail WAL generations listed in manifest (strictly required!)
+        let wcount: u64 = m.wal_gens.len()
+        for wi in 0..(wcount - 1u64) {
+            let wp: str = wal_gen_path(wal_path, m.wal_gens[wi])
+            if !(std.sys.Fs.exists(wp)?) {
+                fail .WalFailure { err: .CorruptRecord }
+            }
+            let opened_old: OpenedWal = open_wal(wp) catch {
+                WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+                WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+                WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+                WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+                WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+                _ => ?,
+            }
+            let OpenedWal { writer: old_w, recovered: old_rec } = move opened_old
+            let _ = try wal_close(move old_w)
+            replay_wal_records(
+                old_rec.records.view_of(),
+                m.checkpoint_lsn,
+                mut pages,
+                mut index,
+                mut ivm,
+                mut dyn_store,
+                mut branches,
+                mut name_to_id,
+                mut next_branch_id,
+                mut branches_created,
+                mut max_ts_us,
+                mut highest_lsn,
+            )
+        }
+
+        // Open tail WAL generation for replay + ongoing appends
+        let tail_gen: u64 = m.wal_gens[wcount - 1u64]
+        let tail_path: str = wal_gen_path(wal_path, tail_gen)
+        let opened_tail: OpenedWal = open_wal(tail_path) catch {
+            WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+            WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+            WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+            WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+            WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+            _ => ?,
+        }
+        let OpenedWal { writer, recovered } = move opened_tail
+        errdefer { let _ = try wal_close(move writer) }
+        replay_wal_records(
+            recovered.records.view_of(),
+            m.checkpoint_lsn,
+            mut pages,
+            mut index,
+            mut ivm,
+            mut dyn_store,
+            mut branches,
+            mut name_to_id,
+            mut next_branch_id,
+            mut branches_created,
+            mut max_ts_us,
+            mut highest_lsn,
+        )
+
+        return VeinEngine {
+            wal: move writer,
+            wal_base_path: wal_path.clone(),
+            snap_gen: m.snap_gen,
+            checkpoint_lsn: m.checkpoint_lsn,
+            active_wal_gen: tail_gen,
+            retained_wal_gens: m.wal_gens,
+            pages,
+            index,
+            ivm,
+            dyn_store,
+            branches,
+            next_branch_id,
+            name_to_id,
+            active_txs: Map.new(),
+            branch_write_lock: Map.new(),
+            next_lsn: highest_lsn + 1u64,
+            next_tx_id: 1u64,
+            uuid_nonce: 1u64,
+            branches_created,
+            durability,
+            last_now_us: max_ts_us,
+        }
+    }
+
+    // Standard single-file WAL v2 recovery (no checkpoint manifest yet)
     let opened: OpenedWal = open_wal(wal_path) catch {
         WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
         WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
@@ -299,83 +521,47 @@ pub fn engine_open_mode(
     let index: SecondaryIndexStore = index_store_new()
     let ivm: IvmStore = ivm_store_new()
     let dyn_store: DynStore = dyn_store_new()
-    let branches: Vec<Branch> = [new_main_branch()]
+    let branches: Map<u32, Branch> = Map.new()
+    branches.insert(0u32, new_main_branch())
     let name_to_id: Map<str, u32> = Map.new()
     name_to_id.insert("main", 0u32)
+    let next_branch_id: u32 = 1u32
     let branches_created: u64 = 1u64
     let max_ts_us: i64 = 0i64
+    let highest_lsn: u64 = recovered.last_lsn
 
-    for i in 0..recovered.records.len() {
-        let rec_lsn: u64 = recovered.records[i].lsn
-        let rec_bid: u32 = recovered.records[i].branch_id
-        match recovered.records[i].op {
-            .InsertEvent { row } => {
-                let bid: u64 = rec_bid.to_u64()
-                if bid < branches.len() && branches[bid].alive {
-                    apply_in_memory_insert(mut pages, mut index, mut ivm, mut branches[bid], rec_lsn, row)
-                }
-            }
-            .CreateBranch { parent_id, fork_lsn, name } => {
-                let pid: u64 = parent_id.to_u64()
-                if pid < branches.len() && branches[pid].alive {
-                    flush_branch_ivm_inner(mut ivm, mut branches[pid])
-                    let new_id: u32 = branches.len().to_u32()
-                    let forked_pages: PageRoot = page_root_fork(mut pages, branches[pid].page_root)
-                    let forked_idx: IdxRoot = index_root_fork(mut index, branches[pid].idx_root)
-                    let forked_ivm: IvmRoot = ivm_root_fork(mut ivm, branches[pid].ivm_root)
-                    let forked_dyn: CatalogRef = dyn_catalog_fork(mut dyn_store, mut branches[pid].dyn_ref)
-                    let row_count: u64 = branches[pid].row_count
-                    let b = Branch {
-                        id: new_id,
-                        name: name.clone(),
-                        parent_id,
-                        fork_lsn,
-                        head_lsn: rec_lsn,
-                        alive: true,
-                        row_count,
-                        page_root: forked_pages,
-                        idx_root: forked_idx,
-                        ivm_root: forked_ivm,
-                        pending_deltas: [],
-                        dyn_ref: forked_dyn,
-                    }
-                    branches.push(b)
-                    name_to_id.insert(name.clone(), new_id)
-                    branches_created += 1u64
-                }
-            }
-            .DropBranch => {
-                let bid: u64 = rec_bid.to_u64()
-                if bid > 0u64 && bid < branches.len() && branches[bid].alive {
-                    let bname: str = branches[bid].name.clone()
-                    let drop_ref: CatalogRef = branches[bid].dyn_ref
-                    branches[bid].alive = false
-                    dyn_catalog_release(mut dyn_store, drop_ref)
-                    let _ = name_to_id.remove(bname)
-                }
-            }
-            other_op => {
-                let bid: u64 = rec_bid.to_u64()
-                if bid < branches.len() && branches[bid].alive {
-                    apply_dyn_wal_op(mut dyn_store, mut branches[bid].dyn_ref, other_op, mut max_ts_us)
-                    branches[bid].head_lsn = rec_lsn
-                }
-            }
-        }
-    }
+    replay_wal_records(
+        recovered.records.view_of(),
+        0u64,
+        mut pages,
+        mut index,
+        mut ivm,
+        mut dyn_store,
+        mut branches,
+        mut name_to_id,
+        mut next_branch_id,
+        mut branches_created,
+        mut max_ts_us,
+        mut highest_lsn,
+    )
 
-    let next_lsn: u64 = recovered.last_lsn + 1u64
     VeinEngine {
         wal: move writer,
+        wal_base_path: wal_path.clone(),
+        snap_gen: 0u64,
+        checkpoint_lsn: 0u64,
+        active_wal_gen: 0u64,
+        retained_wal_gens: [0u64],
         pages,
         index,
         ivm,
         dyn_store,
         branches,
+        next_branch_id,
         name_to_id,
         active_txs: Map.new(),
         branch_write_lock: Map.new(),
-        next_lsn,
+        next_lsn: highest_lsn + 1u64,
         next_tx_id: 1u64,
         uuid_nonce: 1u64,
         branches_created,
@@ -445,16 +631,22 @@ pub fn engine_resolve_branch(eng: VeinEngine, name: str) -> u32 fails { EngineEr
     let .Some(id) = eng.name_to_id.lookup(name) else {
         fail .BranchNotFound { name: name.clone() }
     }
-    if !eng.branches[id.to_u64()].alive {
+    if !eng.branches.contains(id) {
         fail .BranchNotFound { name: name.clone() }
     }
     id
 }
 
 pub fn engine_check_branch_alive(eng: VeinEngine, branch_id: u32) fails { EngineError } {
-    let bid: u64 = branch_id.to_u64()
-    if bid >= eng.branches.len() || !eng.branches[bid].alive {
+    if !eng.branches.contains(branch_id) {
         fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+}
+
+pub fn engine_branch_row_count(eng: VeinEngine, branch_id: u32) -> u64 {
+    match eng.branches.get_view(branch_id) {
+        .Some(b) => b.row_count,
+        .None => 0u64,
     }
 }
 
@@ -464,10 +656,6 @@ fn check_branch_unlocked_for(eng: VeinEngine, branch_id: u32, tx_id: u64) fails 
             fail .LockNotAvailable { branch_id }
         }
     }
-}
-
-fn map_wal_err(e: WalError) -> EngineError {
-    .WalFailure { err: e }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,18 +669,22 @@ pub fn engine_tx_begin(
     branch_id: u32,
     tx_now_us: i64,
 ) -> u64 fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
+    let .Some(b) = eng.branches.remove(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
     let tx_id: u64 = eng.next_tx_id
     eng.next_tx_id += 1u64
     let ts_us: i64 = if tx_now_us > eng.last_now_us { tx_now_us } else { eng.last_now_us + 1i64 }
     eng.last_now_us = ts_us
 
-    let forked_dyn: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut eng.branches[bid].dyn_ref)
+    let forked_dyn: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+    let base_lsn: u64 = b.head_lsn
+    eng.branches.insert(branch_id, move b)
+
     let overlay = TxOverlay {
         tx_id,
         branch_id,
-        base_lsn: eng.branches[bid].head_lsn,
+        base_lsn,
         tx_now_us: ts_us,
         has_writes: false,
         dyn_ref: forked_dyn,
@@ -515,13 +707,13 @@ pub fn engine_visible_catalog(eng: VeinEngine, branch_id: u32, active_tx: Option
             return ov.dyn_ref
         }
     }
-    engine_check_branch_alive(eng, branch_id)?
-    eng.branches[branch_id.to_u64()].dyn_ref
+    let .Some(b) = eng.branches.get_view(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    b.dyn_ref
 }
 
 /// Acquires the M1-M2 single-writer branch lock on first write inside an explicit tx.
-/// If another session committed autocommit writes between BEGIN and first write,
-/// refreshes the private overlay from the latest committed branch root before mutating.
 fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError } {
     let .Some(ov_view) = eng.active_txs.get_view(tx_id) else {
         fail .BranchNotFound { name: "tx#$tx_id" }
@@ -536,12 +728,13 @@ fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError
     let .Some(mut_ov) = eng.active_txs.remove(tx_id) else {
         fail .BranchNotFound { name: "tx#$tx_id" }
     }
-    let bid: u64 = bid_u32.to_u64()
-    if eng.branches[bid].head_lsn != base_lsn {
-        // Refresh stale read-only BEGIN snapshot before first write so we never clobber prior autocommits
-        dyn_catalog_release(mut eng.dyn_store, mut_ov.dyn_ref)
-        mut_ov.dyn_ref = dyn_catalog_fork(mut eng.dyn_store, mut eng.branches[bid].dyn_ref)
-        mut_ov.base_lsn = eng.branches[bid].head_lsn
+    if eng.branches.remove(bid_u32) is .Some(b) {
+        if b.head_lsn != base_lsn {
+            dyn_catalog_release(mut eng.dyn_store, mut_ov.dyn_ref)
+            mut_ov.dyn_ref = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+            mut_ov.base_lsn = b.head_lsn
+        }
+        eng.branches.insert(bid_u32, move b)
     }
     mut_ov.has_writes = true
     eng.branch_write_lock.insert(bid_u32, tx_id)
@@ -564,12 +757,21 @@ pub fn engine_tx_commit(
     }
     if ov.wal_buf.len() == 0u64 {
         dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+        if ov.touched_events {
+            page_root_release(mut eng.pages, ov.page_root)
+            index_root_release(mut eng.index, ov.idx_root)
+            ivm_root_release(mut eng.ivm, ov.ivm_root)
+        }
         return
     }
 
-    let bid: u64 = ov.branch_id.to_u64()
-    if bid >= eng.branches.len() || !eng.branches[bid].alive {
+    if !eng.branches.contains(ov.branch_id) {
         dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+        if ov.touched_events {
+            page_root_release(mut eng.pages, ov.page_root)
+            index_root_release(mut eng.index, ov.idx_root)
+            ivm_root_release(mut eng.ivm, ov.ivm_root)
+        }
         fail .BranchNotFound { name: "branch#${ov.branch_id}" }
     }
 
@@ -593,17 +795,23 @@ pub fn engine_tx_commit(
     }
 
     eng.next_lsn = new_next_lsn
-    let old_ref: CatalogRef = eng.branches[bid].dyn_ref
-    eng.branches[bid].dyn_ref = ov_ref
-    dyn_catalog_release(mut eng.dyn_store, old_ref)
-    if ov.touched_events {
-        eng.branches[bid].row_count = ov.row_count
-        eng.branches[bid].page_root = ov.page_root
-        eng.branches[bid].idx_root = ov.idx_root
-        eng.branches[bid].ivm_root = ov.ivm_root
-        eng.branches[bid].pending_deltas = ov.pending_deltas
+    if eng.branches.remove(ov.branch_id) is .Some(b) {
+        let old_ref: CatalogRef = b.dyn_ref
+        b.dyn_ref = ov_ref
+        dyn_catalog_release(mut eng.dyn_store, old_ref)
+        if ov.touched_events {
+            page_root_release(mut eng.pages, b.page_root)
+            index_root_release(mut eng.index, b.idx_root)
+            ivm_root_release(mut eng.ivm, b.ivm_root)
+            b.row_count = ov.row_count
+            b.page_root = ov.page_root
+            b.idx_root = ov.idx_root
+            b.ivm_root = ov.ivm_root
+            b.pending_deltas = ov.pending_deltas
+        }
+        b.head_lsn = new_next_lsn - 1u64
+        eng.branches.insert(ov.branch_id, move b)
     }
-    eng.branches[bid].head_lsn = new_next_lsn - 1u64
 }
 
 /// Rolls back an explicit transaction, releasing all dirty CoW pages/rows without touching the live branch.
@@ -617,11 +825,15 @@ pub fn engine_tx_rollback(mut eng: VeinEngine, tx_id: u64) {
         }
     }
     dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+    if ov.touched_events {
+        page_root_release(mut eng.pages, ov.page_root)
+        index_root_release(mut eng.index, ov.idx_root)
+        ivm_root_release(mut eng.ivm, ov.ivm_root)
+    }
 }
 
 /// Executes a batch of staged dynamic WAL ops either inside an active explicit transaction's
-/// private overlay (buffered until COMMIT) or as an autocommit WAL-first in-place mutation
-/// (ZERO per-statement forks!).
+/// private overlay (buffered until COMMIT) or as an autocommit WAL-first in-place mutation.
 pub fn engine_apply_dyn_ops(
     mut eng: VeinEngine,
     branch_id: u32,
@@ -648,7 +860,6 @@ pub fn engine_apply_dyn_ops(
 
     // Autocommit: verify no active writer tx holds this branch, write WAL FIRST, then apply IN PLACE!
     check_branch_unlocked_for(eng, branch_id, 0u64)?
-    let bid: u64 = branch_id.to_u64()
     if ops.len() == 1u64 {
         let lsn: u64 = eng.next_lsn
         let op0: WalOp = ops.pop() catch { NotFound => .DropBranch }
@@ -663,9 +874,12 @@ pub fn engine_apply_dyn_ops(
         }
         eng.next_lsn += 1u64
         let max_ts: i64 = eng.last_now_us
-        apply_dyn_wal_op(mut eng.dyn_store, mut eng.branches[bid].dyn_ref, rec.op, mut max_ts)
+        if eng.branches.remove(branch_id) is .Some(b) {
+            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, rec.op, mut max_ts)
+            b.head_lsn = lsn
+            eng.branches.insert(branch_id, move b)
+        }
         eng.last_now_us = max_ts
-        eng.branches[bid].head_lsn = lsn
         return
     }
 
@@ -688,11 +902,14 @@ pub fn engine_apply_dyn_ops(
     }
     eng.next_lsn = new_next_lsn
     let max_ts: i64 = eng.last_now_us
-    for i in 0..ops.len() {
-        apply_dyn_wal_op(mut eng.dyn_store, mut eng.branches[bid].dyn_ref, ops[i], mut max_ts)
+    if eng.branches.remove(branch_id) is .Some(b) {
+        for i in 0..ops.len() {
+            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, ops[i], mut max_ts)
+        }
+        b.head_lsn = new_next_lsn - 1u64
+        eng.branches.insert(branch_id, move b)
     }
     eng.last_now_us = max_ts
-    eng.branches[bid].head_lsn = new_next_lsn - 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -708,8 +925,7 @@ pub fn engine_insert(
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
     engine_check_branch_alive(eng, branch_id)?
     check_branch_unlocked_for(eng, branch_id, 0u64)?
-    let bid: u64 = branch_id.to_u64()
-    if eng.branches[bid].row_count >= MAX_LOGICAL_PAGES * PAGE_ROWS {
+    if engine_branch_row_count(eng, branch_id) >= MAX_LOGICAL_PAGES * PAGE_ROWS {
         fail .CapacityExceeded
     }
     let lsn: u64 = eng.next_lsn
@@ -723,7 +939,10 @@ pub fn engine_insert(
         _ => ?,
     }
     eng.next_lsn += 1u64
-    apply_in_memory_insert(mut eng.pages, mut eng.index, mut eng.ivm, mut eng.branches[bid], lsn, row)
+    if eng.branches.remove(branch_id) is .Some(b) {
+        apply_in_memory_insert(mut eng.pages, mut eng.index, mut eng.ivm, mut b, lsn, row)
+        eng.branches.insert(branch_id, move b)
+    }
     lsn
 }
 
@@ -736,8 +955,7 @@ pub fn engine_insert_batch(
     if rows.len == 0u64 { return eng.next_lsn - 1u64 }
     engine_check_branch_alive(eng, branch_id)?
     check_branch_unlocked_for(eng, branch_id, 0u64)?
-    let bid: u64 = branch_id.to_u64()
-    if eng.branches[bid].row_count + rows.len > MAX_LOGICAL_PAGES * PAGE_ROWS {
+    if engine_branch_row_count(eng, branch_id) + rows.len > MAX_LOGICAL_PAGES * PAGE_ROWS {
         fail .CapacityExceeded
     }
     let recs: Vec<WalRecord> = Vec.with_capacity(rows.len)
@@ -758,15 +976,18 @@ pub fn engine_insert_batch(
         _ => ?,
     }
     eng.next_lsn += rows.len
-    for i in 0..rows.len {
-        apply_in_memory_insert(
-            mut eng.pages,
-            mut eng.index,
-            mut eng.ivm,
-            mut eng.branches[bid],
-            base_lsn + i,
-            rows[i],
-        )
+    if eng.branches.remove(branch_id) is .Some(b) {
+        for i in 0..rows.len {
+            apply_in_memory_insert(
+                mut eng.pages,
+                mut eng.index,
+                mut eng.ivm,
+                mut b,
+                base_lsn + i,
+                rows[i],
+            )
+        }
+        eng.branches.insert(branch_id, move b)
     }
     base_lsn + rows.len - 1u64
 }
@@ -781,10 +1002,12 @@ pub fn engine_create_branch(
         fail .BranchExists { name: name.clone() }
     }
     let parent_id: u32 = engine_resolve_branch(eng, parent_name)?
-    let pid: u64 = parent_id.to_u64()
-    let fork_lsn: u64 = eng.branches[pid].head_lsn
+    let fork_lsn: u64 = match eng.branches.get_view(parent_id) {
+        .Some(pb) => pb.head_lsn,
+        .None => fail .BranchNotFound { name: parent_name.clone() },
+    }
     let lsn: u64 = eng.next_lsn
-    let new_id: u32 = eng.branches.len().to_u32()
+    let new_id: u32 = eng.next_branch_id
 
     let rec = WalRecord {
         lsn,
@@ -800,15 +1023,20 @@ pub fn engine_create_branch(
         _ => ?,
     }
     eng.next_lsn += 1u64
+    eng.next_branch_id += 1u32
 
-    flush_branch_ivm_inner(mut eng.ivm, mut eng.branches[pid])
-    let forked_pages: PageRoot = page_root_fork(mut eng.pages, eng.branches[pid].page_root)
-    let forked_idx: IdxRoot = index_root_fork(mut eng.index, eng.branches[pid].idx_root)
-    let forked_ivm: IvmRoot = ivm_root_fork(mut eng.ivm, eng.branches[pid].ivm_root)
-    let forked_dyn: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut eng.branches[pid].dyn_ref)
-    let row_count: u64 = eng.branches[pid].row_count
+    let .Some(parent_b) = eng.branches.remove(parent_id) else {
+        fail .BranchNotFound { name: parent_name.clone() }
+    }
+    flush_branch_ivm_inner(mut eng.ivm, mut parent_b)
+    let forked_pages: PageRoot = page_root_fork(mut eng.pages, parent_b.page_root)
+    let forked_idx: IdxRoot = index_root_fork(mut eng.index, parent_b.idx_root)
+    let forked_ivm: IvmRoot = ivm_root_fork(mut eng.ivm, parent_b.ivm_root)
+    let forked_dyn: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut parent_b.dyn_ref)
+    let row_count: u64 = parent_b.row_count
+    eng.branches.insert(parent_id, move parent_b)
 
-    eng.branches.push(Branch {
+    eng.branches.insert(new_id, Branch {
         id: new_id,
         name: name.clone(),
         parent_id,
@@ -847,19 +1075,18 @@ pub fn engine_drop_branch(
     }
     eng.next_lsn += 1u64
 
-    let bid: u64 = bid_u32.to_u64()
-    let drop_ref: CatalogRef = eng.branches[bid].dyn_ref
-    eng.branches[bid].alive = false
-    dyn_catalog_release(mut eng.dyn_store, drop_ref)
+    if eng.branches.remove(bid_u32) is .Some(dropped) {
+        release_branch_roots(mut eng.pages, mut eng.index, mut eng.ivm, mut eng.dyn_store, dropped)
+    }
     let _ = eng.name_to_id.remove(name)
     let _ = eng.branch_write_lock.remove(bid_u32)
 }
 
 /// Ensures branch DBSP materialized view is causally caught up to `branch.head_lsn`.
 pub fn engine_flush_ivm(mut eng: VeinEngine, branch_id: u32) {
-    let bid: u64 = branch_id.to_u64()
-    if bid < eng.branches.len() && eng.branches[bid].alive {
-        flush_branch_ivm_inner(mut eng.ivm, mut eng.branches[bid])
+    if eng.branches.remove(branch_id) is .Some(b) {
+        flush_branch_ivm_inner(mut eng.ivm, mut b)
+        eng.branches.insert(branch_id, move b)
     }
 }
 
@@ -869,10 +1096,13 @@ pub fn engine_query_rollup(
     branch_id: u32,
     key: AcctKey,
 ) -> Option<RollupState> fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
-    flush_branch_ivm_inner(mut eng.ivm, mut eng.branches[bid])
-    ivm_get(eng.ivm, eng.branches[bid].ivm_root, key)
+    let .Some(b) = eng.branches.remove(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    flush_branch_ivm_inner(mut eng.ivm, mut b)
+    let res: Option<RollupState> = ivm_get(eng.ivm, b.ivm_root, key)
+    eng.branches.insert(branch_id, move b)
+    res
 }
 
 /// Scans all live DBSP rollup rows for a tenant (or all tenants).
@@ -881,10 +1111,13 @@ pub fn engine_scan_rollups(
     branch_id: u32,
     filter_tenant: Option<u64>,
 ) -> Vec<RollupRow> fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
-    flush_branch_ivm_inner(mut eng.ivm, mut eng.branches[bid])
-    ivm_scan(eng.ivm, eng.branches[bid].ivm_root, filter_tenant)
+    let .Some(b) = eng.branches.remove(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    flush_branch_ivm_inner(mut eng.ivm, mut b)
+    let res: Vec<RollupRow> = ivm_scan(eng.ivm, b.ivm_root, filter_tenant)
+    eng.branches.insert(branch_id, move b)
+    res
 }
 
 /// Indexed lookup on events by (tenant_id, account_id) using CoW secondary index.
@@ -894,13 +1127,14 @@ pub fn engine_query_events_indexed(
     key: AcctKey,
     limit: u64,
 ) -> Vec<EventRow> fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
-    let row_ids: Vec<u64> = index_lookup(eng.index, eng.branches[bid].idx_root, key)
+    let .Some(b) = eng.branches.get_view(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    let row_ids: Vec<u64> = index_lookup(eng.index, b.idx_root, key)
     let cap: u64 = if limit > 0u64 && limit < row_ids.len() { limit } else { row_ids.len() }
     let out: Vec<EventRow> = Vec.with_capacity(cap)
     for i in 0..cap {
-        if page_store_get(eng.pages, eng.branches[bid].page_root, row_ids[i]) is .Some(r) {
+        if page_store_get(eng.pages, b.page_root, row_ids[i]) is .Some(r) {
             out.push(r)
         }
     }
@@ -915,9 +1149,10 @@ pub fn engine_scan_events(
     limit: u64,
     contract: PlanContract,
 ) -> Vec<EventRow> fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
-    let total_rows: u64 = eng.branches[bid].row_count
+    let .Some(b) = eng.branches.get_view(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    let total_rows: u64 = b.row_count
     if contract.no_seq_scan {
         fail .PlanContractViolation {
             reason: "seq_scan_disallowed: scanning $total_rows rows without (tenant_id, account_id) index",
@@ -933,7 +1168,7 @@ pub fn engine_scan_events(
 
     let out: Vec<EventRow> = []
     for i in 0..total_rows {
-        if page_store_get(eng.pages, eng.branches[bid].page_root, i) is .Some(r) {
+        if page_store_get(eng.pages, b.page_root, i) is .Some(r) {
             let keep: bool = match filter_tenant {
                 .Some(tid) => r.tenant_id == tid,
                 .None => true,
@@ -954,12 +1189,13 @@ pub fn engine_reference_rollup(
     eng: VeinEngine,
     branch_id: u32,
 ) -> Map<AcctKey, RollupState> fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
+    let .Some(b) = eng.branches.get_view(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
     let acc: Map<AcctKey, RollupState> = Map.new()
-    let total: u64 = eng.branches[bid].row_count
+    let total: u64 = b.row_count
     for i in 0..total {
-        if page_store_get(eng.pages, eng.branches[bid].page_root, i) is .Some(r) {
+        if page_store_get(eng.pages, b.page_root, i) is .Some(r) {
             let key = AcctKey { tenant_id: r.tenant_id, account_id: r.account_id }
             let cur: RollupState = acc.lookup(key) ?? RollupState { balance: 0i64, tx_count: 0i64 }
             acc.insert(key, RollupState {
@@ -979,36 +1215,38 @@ pub fn engine_explain(
     ivm_hit: bool,
     estimated_rows: u64,
 ) -> ExplainPlan fails { EngineError } {
-    engine_check_branch_alive(eng, branch_id)?
-    let bid: u64 = branch_id.to_u64()
-    let (total_p, dirty_p) = page_root_stats(eng.pages, eng.branches[bid].page_root, branch_id)
+    let .Some(b) = eng.branches.get_view(branch_id) else {
+        fail .BranchNotFound { name: "branch#$branch_id" }
+    }
+    let (total_p, dirty_p) = page_root_stats(eng.pages, b.page_root, branch_id)
     let shared_p: u64 = if total_p >= dirty_p { total_p - dirty_p } else { 0u64 }
     ExplainPlan {
         plan_node: plan_node.clone(),
-        branch: eng.branches[bid].name.clone(),
+        branch: b.name.clone(),
         index_used,
         ivm_hit,
         estimated_rows,
         pages_total: total_p,
         pages_shared: shared_p,
         pages_cow_dirty: dirty_p,
-        applied_lsn: eng.branches[bid].ivm_root.applied_lsn,
+        applied_lsn: b.ivm_root.applied_lsn,
         wal_bytes_written: eng.wal.bytes_written,
     }
 }
 
 pub fn engine_list_branches(eng: VeinEngine) -> Vec<BranchInfo> {
-    let out: Vec<BranchInfo> = []
-    for i in 0..eng.branches.len() {
-        if eng.branches[i].alive {
-            let (total_p, dirty_p) = page_root_stats(eng.pages, eng.branches[i].page_root, eng.branches[i].id)
+    let keys = eng.branches.keys_view()
+    let out: Vec<BranchInfo> = Vec.with_capacity(keys.len)
+    for i in 0..keys.len {
+        if eng.branches.get_view(keys[i]) is .Some(b) {
+            let (total_p, dirty_p) = page_root_stats(eng.pages, b.page_root, b.id)
             let shared_p: u64 = if total_p >= dirty_p { total_p - dirty_p } else { 0u64 }
             out.push(BranchInfo {
-                id: eng.branches[i].id,
-                name: eng.branches[i].name.clone(),
-                parent_id: eng.branches[i].parent_id,
-                fork_lsn: eng.branches[i].fork_lsn,
-                row_count: eng.branches[i].row_count,
+                id: b.id,
+                name: b.name.clone(),
+                parent_id: b.parent_id,
+                fork_lsn: b.fork_lsn,
+                row_count: b.row_count,
                 pages_total: total_p,
                 pages_shared: shared_p,
                 pages_cow_dirty: dirty_p,
@@ -1019,14 +1257,15 @@ pub fn engine_list_branches(eng: VeinEngine) -> Vec<BranchInfo> {
 }
 
 pub fn engine_stats(eng: VeinEngine) -> EngineStats {
-    let live: u64 = 0u64
-    for i in 0..eng.branches.len() {
-        if eng.branches[i].alive { live += 1u64 }
+    let live_phys: u64 = if eng.pages.pages.len() >= eng.pages.free_pages.len() {
+        eng.pages.pages.len() - eng.pages.free_pages.len()
+    } else {
+        0u64
     }
     EngineStats {
-        branches_live: live,
+        branches_live: eng.branches.len(),
         branches_created: eng.branches_created,
-        physical_pages: eng.pages.pages.len(),
+        physical_pages: live_phys,
         cow_page_copies: eng.pages.cow_page_copies,
         cow_l1_copies: eng.pages.cow_l1_copies,
         wal_lsn: eng.next_lsn - 1u64,

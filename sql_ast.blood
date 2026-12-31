@@ -294,6 +294,7 @@ pub enum Stmt {
     SetGuc { name: str, val: str },
     Deallocate,
     Discard,
+    Checkpoint,
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
     DropBranch { name: str },

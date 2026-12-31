@@ -176,12 +176,12 @@ fn patch_u32_le(mut out: std.bytes.Bytes, off: u64, val: u32) {
     s[3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
 }
 
-fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+pub fn push_len_str(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_le(s.len().to_u32())
     out.push_str(s)
 }
 
-fn encode_dyn_val(v: DynVal, mut out: std.bytes.Bytes, depth: u64) fails { WalError } {
+pub fn encode_dyn_val(v: DynVal, mut out: std.bytes.Bytes, depth: u64) fails { WalError } {
     if depth > WAL_MAX_ARRAY_DEPTH {
         fail .PayloadTooLarge
     }
@@ -231,7 +231,7 @@ fn encode_dyn_val(v: DynVal, mut out: std.bytes.Bytes, depth: u64) fails { WalEr
     }
 }
 
-fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalError } {
+pub fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalError } {
     out.push_u16_le(col.attnum)
     push_len_str(mut out, col.name)
     out.push_u32_le(col.type_oid)
@@ -242,7 +242,7 @@ fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalError }
     encode_dyn_val(col.missing_val, mut out, 0u64)?
 }
 
-fn encode_index_spec(idx: WalIndexSpec, mut out: std.bytes.Bytes) {
+pub fn encode_index_spec(idx: WalIndexSpec, mut out: std.bytes.Bytes) {
     push_len_str(mut out, idx.name)
     let flags: u8 = (if idx.is_unique { 1u8 } else { 0u8 }) | (if idx.is_pk { 2u8 } else { 0u8 })
     out.push_byte(flags)
@@ -253,12 +253,12 @@ fn encode_index_spec(idx: WalIndexSpec, mut out: std.bytes.Bytes) {
     push_len_str(mut out, idx.pred_sql)
 }
 
-fn encode_check_spec(chk: WalCheckSpec, mut out: std.bytes.Bytes) {
+pub fn encode_check_spec(chk: WalCheckSpec, mut out: std.bytes.Bytes) {
     push_len_str(mut out, chk.name)
     push_len_str(mut out, chk.expr_sql)
 }
 
-fn encode_fk_spec(fk: WalFkSpec, mut out: std.bytes.Bytes) {
+pub fn encode_fk_spec(fk: WalFkSpec, mut out: std.bytes.Bytes) {
     push_len_str(mut out, fk.name)
     out.push_u16_le(fk.col_attnums.len().to_u16())
     for i in 0..fk.col_attnums.len() {
@@ -424,24 +424,24 @@ pub fn encode_record_v2(
 // 2. Binary Decoding Helpers (Bounds-Checked, Hard Error on CRC-Valid Corrupt)
 // ---------------------------------------------------------------------------
 
-fn read_u16_le(data: [u8], pos: u64, end: u64) -> (u16, u64) fails { WalError } {
+pub fn read_u16_le(data: [u8], pos: u64, end: u64) -> (u16, u64) fails { WalError } {
     if pos + 2u64 > end { fail .CorruptRecord }
     let lo: u16 = data[pos].to_u16()
     let hi: u16 = data[pos + 1u64].to_u16()
     (lo | (hi << 8u16), pos + 2u64)
 }
 
-fn read_u32_le(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { WalError } {
+pub fn read_u32_le(data: [u8], pos: u64, end: u64) -> (u32, u64) fails { WalError } {
     if pos + 4u64 > end { fail .CorruptRecord }
     (std.bytes.load_u32_le(data, pos), pos + 4u64)
 }
 
-fn read_u64_le(data: [u8], pos: u64, end: u64) -> (u64, u64) fails { WalError } {
+pub fn read_u64_le(data: [u8], pos: u64, end: u64) -> (u64, u64) fails { WalError } {
     if pos + 8u64 > end { fail .CorruptRecord }
     (std.bytes.load_u64_le(data, pos), pos + 8u64)
 }
 
-fn read_len_str(data: [u8], pos: u64, end: u64) -> (str, u64) fails { WalError } {
+pub fn read_len_str(data: [u8], pos: u64, end: u64) -> (str, u64) fails { WalError } {
     let (slen_u, p1) = read_u32_le(data, pos, end)?
     let slen: u64 = slen_u.to_u64()
     if slen > end - p1 { fail .CorruptRecord }
@@ -450,7 +450,7 @@ fn read_len_str(data: [u8], pos: u64, end: u64) -> (str, u64) fails { WalError }
     (s, p1 + slen)
 }
 
-fn decode_dyn_val(data: [u8], pos: u64, end: u64, depth: u64) -> (DynVal, u64) fails { WalError } {
+pub fn decode_dyn_val(data: [u8], pos: u64, end: u64, depth: u64) -> (DynVal, u64) fails { WalError } {
     if depth > WAL_MAX_ARRAY_DEPTH || pos >= end { fail .CorruptRecord }
     let tag: u8 = data[pos]
     let p: u64 = pos + 1u64
@@ -509,7 +509,7 @@ fn decode_dyn_val(data: [u8], pos: u64, end: u64, depth: u64) -> (DynVal, u64) f
     fail .CorruptRecord
 }
 
-fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fails { WalError } {
+pub fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fails { WalError } {
     let (attnum, p1) = read_u16_le(data, pos, end)?
     let (name, p2) = read_len_str(data, p1, end)?
     let (type_oid, p3) = read_u32_le(data, p2, end)?
@@ -533,7 +533,7 @@ fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fails { 
     )
 }
 
-fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) fails { WalError } {
+pub fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) fails { WalError } {
     let (name, p1) = read_len_str(data, pos, end)?
     if p1 >= end { fail .CorruptRecord }
     let flags: u8 = data[p1]
@@ -559,13 +559,13 @@ fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) fail
     )
 }
 
-fn decode_check_spec(data: [u8], pos: u64, end: u64) -> (WalCheckSpec, u64) fails { WalError } {
+pub fn decode_check_spec(data: [u8], pos: u64, end: u64) -> (WalCheckSpec, u64) fails { WalError } {
     let (name, p1) = read_len_str(data, pos, end)?
     let (expr_sql, p2) = read_len_str(data, p1, end)?
     (WalCheckSpec { name, expr_sql }, p2)
 }
 
-fn decode_fk_spec(data: [u8], pos: u64, end: u64) -> (WalFkSpec, u64) fails { WalError } {
+pub fn decode_fk_spec(data: [u8], pos: u64, end: u64) -> (WalFkSpec, u64) fails { WalError } {
     let (name, p1) = read_len_str(data, pos, end)?
     let (nc_u, p2) = read_u16_le(data, p1, end)?
     let nc: u64 = nc_u.to_u64()
@@ -791,7 +791,7 @@ pub linear struct OpenedWal {
     pub recovered: DecodedWal
 }
 
-fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let written: u64 = 0u64
     while written < data.len {
         let n: u64 = std.sys.Fs.write_at(fd, offset + written, data[written..data.len])?

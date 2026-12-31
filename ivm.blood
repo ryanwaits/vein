@@ -24,13 +24,13 @@ pub struct RollupRow {
 
 pub struct IvmBucket {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub rows: Vec<RollupRow>
 }
 
 pub struct IvmL1 {
     pub owner_branch: u32
-    pub shared: bool
+    pub refs: u32
     pub slots: Vec<u32> // len = IVM_L1
 }
 
@@ -41,7 +41,9 @@ pub struct IvmRoot {
 
 pub struct IvmStore {
     pub buckets: Vec<IvmBucket>
+    pub free_buckets: Vec<u32>
     pub l1_nodes: Vec<IvmL1>
+    pub free_l1: Vec<u32>
     pub total_deltas_applied: u64
     pub total_batches_flushed: u64
 }
@@ -49,7 +51,9 @@ pub struct IvmStore {
 pub fn ivm_store_new() -> IvmStore {
     IvmStore {
         buckets: [],
+        free_buckets: [],
         l1_nodes: [],
+        free_l1: [],
         total_deltas_applied: 0u64,
         total_batches_flushed: 0u64,
     }
@@ -62,12 +66,73 @@ pub fn ivm_root_empty() -> IvmRoot {
     }
 }
 
-/// O(1) zero-copy branch fork of the live DBSP materialized view.
+fn alloc_ivm_bucket(mut store: IvmStore, branch_id: u32, move rows: Vec<RollupRow>) -> u32 {
+    let b = IvmBucket { owner_branch: branch_id, refs: 1u32, rows: move rows }
+    if store.free_buckets.len() > 0u64 {
+        let bid: u32 = store.free_buckets.pop() catch { NotFound => 0u32 }
+        store.buckets[bid.to_u64()] = move b
+        return bid
+    }
+    let bid: u32 = store.buckets.len().to_u32()
+    store.buckets.push(move b)
+    bid
+}
+
+fn alloc_ivm_l1(mut store: IvmStore, branch_id: u32, move slots: Vec<u32>) -> u32 {
+    let n = IvmL1 { owner_branch: branch_id, refs: 1u32, slots: move slots }
+    if store.free_l1.len() > 0u64 {
+        let lid: u32 = store.free_l1.pop() catch { NotFound => 0u32 }
+        store.l1_nodes[lid.to_u64()] = move n
+        return lid
+    }
+    let lid: u32 = store.l1_nodes.len().to_u32()
+    store.l1_nodes.push(move n)
+    lid
+}
+
+fn release_ivm_bucket(mut store: IvmStore, bid: u32) {
+    if bid == NO_NODE { return }
+    let idx: u64 = bid.to_u64()
+    if idx >= store.buckets.len() { return }
+    if store.buckets[idx].refs > 1u32 {
+        store.buckets[idx].refs -= 1u32
+        return
+    }
+    if store.buckets[idx].refs == 1u32 {
+        store.buckets[idx].refs = 0u32
+        store.buckets[idx].rows.clear()
+        store.free_buckets.push(bid)
+    }
+}
+
+fn release_ivm_l1(mut store: IvmStore, l1_id: u32) {
+    if l1_id == NO_NODE { return }
+    let idx: u64 = l1_id.to_u64()
+    if idx >= store.l1_nodes.len() { return }
+    if store.l1_nodes[idx].refs > 1u32 {
+        store.l1_nodes[idx].refs -= 1u32
+        return
+    }
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].refs = 0u32
+        let slen: u64 = store.l1_nodes[idx].slots.len()
+        for j in 0..slen {
+            let bid: u32 = store.l1_nodes[idx].slots[j]
+            if bid != NO_NODE {
+                release_ivm_bucket(mut store, bid)
+                store.l1_nodes[idx].slots[j] = NO_NODE
+            }
+        }
+        store.free_l1.push(l1_id)
+    }
+}
+
+/// O(1) zero-copy branch fork of the live DBSP materialized view (increments L1 refcounts).
 pub fn ivm_root_fork(mut store: IvmStore, parent: IvmRoot) -> IvmRoot {
     for i in 0..IVM_L0 {
         let l1_id: u32 = parent.slots[i]
         if l1_id != NO_NODE {
-            store.l1_nodes[l1_id.to_u64()].shared = true
+            store.l1_nodes[l1_id.to_u64()].refs += 1u32
         }
     }
     IvmRoot {
@@ -76,35 +141,36 @@ pub fn ivm_root_fork(mut store: IvmStore, parent: IvmRoot) -> IvmRoot {
     }
 }
 
+pub fn ivm_root_release(mut store: IvmStore, root: IvmRoot) {
+    for i in 0..root.slots.len() {
+        let l1_id: u32 = root.slots[i]
+        if l1_id != NO_NODE {
+            release_ivm_l1(mut store, l1_id)
+        }
+    }
+}
+
 fn ensure_writable_ivm_l1(mut store: IvmStore, mut root: IvmRoot, branch_id: u32, l0_idx: u64) -> u32 {
     let existing: u32 = root.slots[l0_idx]
     if existing == NO_NODE {
-        let new_id: u32 = store.l1_nodes.len().to_u32()
-        store.l1_nodes.push(IvmL1 {
-            owner_branch: branch_id,
-            shared: false,
-            slots: Vec.filled(IVM_L1, NO_NODE),
-        })
+        let new_id: u32 = alloc_ivm_l1(mut store, branch_id, Vec.filled(IVM_L1, NO_NODE))
         root.slots[l0_idx] = new_id
         return new_id
     }
     let idx: u64 = existing.to_u64()
-    if !store.l1_nodes[idx].shared && store.l1_nodes[idx].owner_branch == branch_id {
+    if store.l1_nodes[idx].refs == 1u32 {
+        store.l1_nodes[idx].owner_branch = branch_id
         return existing
     }
     let cloned_slots: Vec<u32> = store.l1_nodes[idx].slots.slice(0u64, IVM_L1)
     for j in 0..IVM_L1 {
         let bid: u32 = cloned_slots[j]
         if bid != NO_NODE {
-            store.buckets[bid.to_u64()].shared = true
+            store.buckets[bid.to_u64()].refs += 1u32
         }
     }
-    let new_id: u32 = store.l1_nodes.len().to_u32()
-    store.l1_nodes.push(IvmL1 {
-        owner_branch: branch_id,
-        shared: false,
-        slots: cloned_slots,
-    })
+    let new_id: u32 = alloc_ivm_l1(mut store, branch_id, move cloned_slots)
+    release_ivm_l1(mut store, existing)
     root.slots[l0_idx] = new_id
     new_id
 }
@@ -119,7 +185,6 @@ pub fn ivm_apply_delta(mut store: IvmStore, mut root: IvmRoot, branch_id: u32, d
     let bid: u32 = store.l1_nodes[l1_id.to_u64()].slots[l1_idx]
 
     let target_bid: u32 = if bid == NO_NODE {
-        let new_bid: u32 = store.buckets.len().to_u32()
         let rows: Vec<RollupRow> = []
         if d.count_delta != 0i64 || d.sum_delta != 0i64 {
             rows.push(RollupRow {
@@ -130,25 +195,18 @@ pub fn ivm_apply_delta(mut store: IvmStore, mut root: IvmRoot, branch_id: u32, d
                 },
             })
         }
-        store.buckets.push(IvmBucket {
-            owner_branch: branch_id,
-            shared: false,
-            rows,
-        })
+        let new_bid: u32 = alloc_ivm_bucket(mut store, branch_id, move rows)
         store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_bid
         store.total_deltas_applied += 1u64
         return
-    } else if !store.buckets[bid.to_u64()].shared && store.buckets[bid.to_u64()].owner_branch == branch_id {
+    } else if store.buckets[bid.to_u64()].refs == 1u32 {
+        store.buckets[bid.to_u64()].owner_branch = branch_id
         bid
     } else {
         let rlen: u64 = store.buckets[bid.to_u64()].rows.len()
         let copied: Vec<RollupRow> = store.buckets[bid.to_u64()].rows.slice(0u64, rlen)
-        let new_bid: u32 = store.buckets.len().to_u32()
-        store.buckets.push(IvmBucket {
-            owner_branch: branch_id,
-            shared: false,
-            rows: copied,
-        })
+        let new_bid: u32 = alloc_ivm_bucket(mut store, branch_id, move copied)
+        release_ivm_bucket(mut store, bid)
         store.l1_nodes[l1_id.to_u64()].slots[l1_idx] = new_bid
         new_bid
     }
