@@ -1,0 +1,1455 @@
+namespace vein
+
+// ===========================================================================
+// Vein M1b Pure Zero-Alloc Span SQL Lexer & Pratt/RD Parser (sql_parser.blood)
+// - 100% pure (needs {}, fails { SqlError }, zero Fs/Net/Clock, zero unsafe)
+// - 12-byte Copy span Token referencing input SQL via `: view str`
+// - Handles '...', '' escapes, $$...$$ / $tag$...$tag$, "...", --, nested /* */
+// - Standalone `-` token + Pratt unary `-` (special-cases i64::MIN)
+// - Strict 42601 on unterminated literals/comments & non-ASCII outside quotes
+// - Unquoted Ident vs QuotedIdent: keywords match ONLY on unquoted Ident
+// ===========================================================================
+
+@derive(Copy, std.Eq)
+pub enum TokKind {
+    Ident,       // unquoted identifier or keyword
+    QuotedIdent, // "..." verbatim identifier (never matches keywords!)
+    StrLit,      // '...' or $$...$$ / $tag$...$tag$
+    IntLit,      // unsigned decimal digits
+    FloatLit,    // decimal digits with '.'
+    Param,       // $1, $2, ...
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Dot,
+    Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Eq,
+    Neq,         // != or <>
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    ColonColon,  // ::
+    Concat,      // ||
+    Arrow,       // ->
+    ArrowText,   // ->>
+    JsonAtGt,    // @>
+    Question,    // ?
+    Eof,
+}
+
+@derive(Copy, std.Eq)
+pub struct Token {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+}
+
+fn is_space_b(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+fn is_ident_start_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_cont_b(b: u8) -> bool {
+    is_ident_start_b(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+fn is_digit_b(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn syn_err(msg: str) -> SqlError {
+    SqlError { sqlstate: "42601", message: msg.clone(), hint: "" }
+}
+
+/// Checks if `sql[pos..]` starts a dollar-quote delimiter `$tag$` or `$$`.
+/// Returns the byte index immediately AFTER the closing `$`, or 0 if not a dollar tag.
+fn match_dollar_tag(sql: str, pos: u64) -> u64 {
+    let n: u64 = sql.len()
+    if pos + 1u64 >= n || sql.byte(pos) != '$' { return 0u64 }
+    let j: u64 = pos + 1u64
+    if sql.byte(j) == '$' {
+        return j + 1u64
+    }
+    if !is_ident_start_b(sql.byte(j)) {
+        return 0u64
+    }
+    j += 1u64
+    while j < n && (is_ident_start_b(sql.byte(j)) || is_digit_b(sql.byte(j))) {
+        j += 1u64
+    }
+    if j < n && sql.byte(j) == '$' {
+        return j + 1u64
+    }
+    0u64
+}
+
+fn bytes_equal_span(sql: str, a: u64, b: u64, len: u64) -> bool {
+    for k in 0..len {
+        if sql.byte(a + k) != sql.byte(b + k) { return false }
+    }
+    true
+}
+
+/// Zero-alloc span lexer producing 12-byte `Token` structs pointing into `sql`.
+pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
+    let out: Vec<Token> = Vec.with_capacity(sql.len() / 4u64 + 8u64)
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if is_space_b(b) {
+            i += 1u64
+            continue
+        }
+
+        // Line comment -- ... \n
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && sql.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+
+        // Nested SQL block comment /* ... /* ... */ ... */
+        if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if i + 1u64 < n && sql.byte(i) == '/' && sql.byte(i + 1u64) == '*' {
+                    depth += 1u64
+                    i += 2u64
+                } else if i + 1u64 < n && sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            if depth > 0u64 {
+                fail syn_err("unterminated /* comment")
+            }
+            continue
+        }
+
+        // Single-quoted string literal '...' (with '' escape)
+        if b == '\'' {
+            let start: u64 = i
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if sql.byte(i) == '\'' {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail syn_err("unterminated quoted string")
+            }
+            out.push(Token { kind: .StrLit, start: start.to_u32(), len: (i - start).to_u32() })
+            continue
+        }
+
+        // Double-quoted identifier "..." (with "" escape)
+        if b == '"' {
+            let start: u64 = i
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if sql.byte(i) == '"' {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == '"' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail syn_err("unterminated quoted identifier")
+            }
+            out.push(Token { kind: .QuotedIdent, start: start.to_u32(), len: (i - start).to_u32() })
+            continue
+        }
+
+        // Dollar-quoted string $$...$$ / $tag$...$tag$ OR parameter $1..$N
+        if b == '$' {
+            if i + 1u64 < n && sql.byte(i + 1u64) >= '1' && sql.byte(i + 1u64) <= '9' {
+                let start: u64 = i
+                i += 2u64
+                while i < n && is_digit_b(sql.byte(i)) {
+                    i += 1u64
+                }
+                out.push(Token { kind: .Param, start: start.to_u32(), len: (i - start).to_u32() })
+                continue
+            }
+            let tag_end: u64 = match_dollar_tag(sql, i)
+            if tag_end > 0u64 {
+                let start: u64 = i
+                let tag_len: u64 = tag_end - start
+                let scan: u64 = tag_end
+                let found_close: bool = false
+                while scan + tag_len <= n {
+                    if sql.byte(scan) == '$' && bytes_equal_span(sql, start, scan, tag_len) {
+                        i = scan + tag_len
+                        found_close = true
+                        break
+                    }
+                    scan += 1u64
+                }
+                if !found_close {
+                    fail syn_err("unterminated dollar-quoted string")
+                }
+                out.push(Token { kind: .StrLit, start: start.to_u32(), len: (i - start).to_u32() })
+                continue
+            }
+            fail syn_err("invalid '$' token")
+        }
+
+        // Non-ASCII byte outside string literals / comments -> 42601
+        if b >= 128u8 {
+            fail syn_err("invalid non-ASCII character outside string literal")
+        }
+
+        // Unsigned numeric literal (standalone '-' is ALWAYS TokKind.Minus!)
+        if is_digit_b(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_digit_b(sql.byte(i)) {
+                i += 1u64
+            }
+            let is_float: bool = false
+            if i + 1u64 < n && sql.byte(i) == '.' && is_digit_b(sql.byte(i + 1u64)) {
+                is_float = true
+                i += 2u64
+                while i < n && is_digit_b(sql.byte(i)) {
+                    i += 1u64
+                }
+            }
+            let kind: TokKind = if is_float { .FloatLit } else { .IntLit }
+            out.push(Token { kind, start: start.to_u32(), len: (i - start).to_u32() })
+            continue
+        }
+
+        // Unquoted identifier or keyword
+        if is_ident_start_b(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont_b(sql.byte(i)) {
+                i += 1u64
+            }
+            out.push(Token { kind: .Ident, start: start.to_u32(), len: (i - start).to_u32() })
+            continue
+        }
+
+        // Multi-char operators
+        if b == '-' && i + 2u64 < n && sql.byte(i + 1u64) == '>' && sql.byte(i + 2u64) == '>' {
+            out.push(Token { kind: .ArrowText, start: i.to_u32(), len: 3u32 })
+            i += 3u64
+            continue
+        }
+        if i + 1u64 < n {
+            let b2: u8 = sql.byte(i + 1u64)
+            if b == '-' && b2 == '>' {
+                out.push(Token { kind: .Arrow, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if (b == '!' && b2 == '=') || (b == '<' && b2 == '>') {
+                out.push(Token { kind: .Neq, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == '<' && b2 == '=' {
+                out.push(Token { kind: .Lte, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == '>' && b2 == '=' {
+                out.push(Token { kind: .Gte, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == ':' && b2 == ':' {
+                out.push(Token { kind: .ColonColon, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == '|' && b2 == '|' {
+                out.push(Token { kind: .Concat, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+            if b == '@' && b2 == '>' {
+                out.push(Token { kind: .JsonAtGt, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
+        }
+
+        // Single-char punctuation / operators
+        let kind_opt: Option<TokKind> = if b == '(' { .Some(.LParen) }
+            else if b == ')' { .Some(.RParen) }
+            else if b == '[' { .Some(.LBracket) }
+            else if b == ']' { .Some(.RBracket) }
+            else if b == ',' { .Some(.Comma) }
+            else if b == ';' { .Some(.Semi) }
+            else if b == '.' { .Some(.Dot) }
+            else if b == '*' { .Some(.Star) }
+            else if b == '+' { .Some(.Plus) }
+            else if b == '-' { .Some(.Minus) }
+            else if b == '/' { .Some(.Slash) }
+            else if b == '%' { .Some(.Percent) }
+            else if b == '=' { .Some(.Eq) }
+            else if b == '<' { .Some(.Lt) }
+            else if b == '>' { .Some(.Gt) }
+            else if b == '?' { .Some(.Question) }
+            else { .None }
+
+        let .Some(sk) = kind_opt else {
+            fail syn_err("unexpected character in SQL")
+        }
+        out.push(Token { kind: sk, start: i.to_u32(), len: 1u32 })
+        i += 1u64
+    }
+
+    out.push(Token { kind: .Eof, start: n.to_u32(), len: 0u32 })
+    out
+}
+
+/// Shared lexer helper for `pgwire.blood`: returns highest `$N` parameter index in `sql`.
+pub fn lex_max_param(sql: str) -> u16 {
+    let toks_opt: Option<Vec<Token>> = try lex_sql(sql)
+    let .Some(toks) = toks_opt else { return 0u16 }
+    let max_n: u64 = 0u64
+    for i in 0..toks.len() {
+        if toks[i].kind == .Param {
+            let s: u64 = toks[i].start.to_u64() + 1u64
+            let e: u64 = toks[i].start.to_u64() + toks[i].len.to_u64()
+            let sub: view str = sql[s..e]
+            let p_opt: Option<u64> = try std.num.parse_u64(sub)
+            if p_opt is .Some(v) {
+                if v > max_n { max_n = v }
+            }
+        }
+    }
+    max_n.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Token Span Decoding Helpers (Zero-Alloc `: view str` Keyword Checks)
+// ---------------------------------------------------------------------------
+
+fn tok_raw(sql: str, tk: Token) -> str {
+    let s: u64 = tk.start.to_u64()
+    let e: u64 = s + tk.len.to_u64()
+    sql[s..e].clone()
+}
+
+fn tok_is_kw(sql: str, tk: Token, kw_lower: str) -> bool {
+    // CRITICAL: keywords match ONLY on unquoted TokKind.Ident!
+    if tk.kind != .Ident { return false }
+    if tk.len.to_u64() != kw_lower.len() { return false }
+    let s: u64 = tk.start.to_u64()
+    for i in 0..kw_lower.len() {
+        let ch: u8 = sql.byte(s + i)
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        if lo != kw_lower.byte(i) { return false }
+    }
+    true
+}
+
+fn decode_str_lit(sql: str, tk: Token) -> str {
+    let s: u64 = tk.start.to_u64()
+    let e: u64 = s + tk.len.to_u64()
+    if s >= e { return "" }
+    if sql.byte(s) == '$' {
+        let tag_end: u64 = match_dollar_tag(sql, s)
+        let tag_len: u64 = tag_end - s
+        if tag_end <= e - tag_len {
+            return sql[tag_end..(e - tag_len)].clone()
+        }
+        return ""
+    }
+    // Single-quoted '...' with '' escape
+    let b = std.bytes.Bytes.with_capacity(tk.len.to_u64())
+    let i: u64 = s + 1u64
+    let body_end: u64 = if e > 0u64 { e - 1u64 } else { 0u64 }
+    while i < body_end {
+        if sql.byte(i) == '\'' && i + 1u64 < body_end && sql.byte(i + 1u64) == '\'' {
+            b.push_byte('\'')
+            i += 2u64
+        } else {
+            b.push_byte(sql.byte(i))
+            i += 1u64
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+fn decode_ident(sql: str, tk: Token) -> str {
+    let s: u64 = tk.start.to_u64()
+    let e: u64 = s + tk.len.to_u64()
+    if tk.kind == .QuotedIdent {
+        let b = std.bytes.Bytes.with_capacity(tk.len.to_u64())
+        let i: u64 = s + 1u64
+        let body_end: u64 = if e > 0u64 { e - 1u64 } else { 0u64 }
+        while i < body_end {
+            if sql.byte(i) == '"' && i + 1u64 < body_end && sql.byte(i + 1u64) == '"' {
+                b.push_byte('"')
+                i += 2u64
+            } else {
+                b.push_byte(sql.byte(i))
+                i += 1u64
+            }
+        }
+        return (try b.to_str()).ok() ?? ""
+    }
+    let b = std.bytes.Bytes.with_capacity(tk.len.to_u64())
+    for i in s..e {
+        let ch: u8 = sql.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 3. Parser State & Helpers
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    sql: str
+    toks: Vec<Token>
+    pos: u64
+}
+
+fn p_peek(p: Parser) -> Token {
+    if p.pos < p.toks.len() { p.toks[p.pos] } else { Token { kind: .Eof, start: 0u32, len: 0u32 } }
+}
+
+fn p_peek_at(p: Parser, off: u64) -> Token {
+    let idx: u64 = p.pos + off
+    if idx < p.toks.len() { p.toks[idx] } else { Token { kind: .Eof, start: 0u32, len: 0u32 } }
+}
+
+fn p_bump(mut p: Parser) -> Token {
+    let tk: Token = p_peek(p)
+    if p.pos < p.toks.len() { p.pos += 1u64 }
+    tk
+}
+
+fn p_is_kw(p: Parser, kw: str) -> bool {
+    tok_is_kw(p.sql, p_peek(p), kw)
+}
+
+fn p_is_kw_at(p: Parser, off: u64, kw: str) -> bool {
+    tok_is_kw(p.sql, p_peek_at(p, off), kw)
+}
+
+fn p_eat_kw(mut p: Parser, kw: str) -> bool {
+    if p_is_kw(p, kw) {
+        p.pos += 1u64
+        return true
+    }
+    false
+}
+
+fn p_expect_kw(mut p: Parser, kw: str) fails { SqlError } {
+    if !p_eat_kw(mut p, kw) {
+        fail syn_err("expected keyword '$kw'")
+    }
+}
+
+fn p_eat_kind(mut p: Parser, k: TokKind) -> bool {
+    if p_peek(p).kind == k {
+        p.pos += 1u64
+        return true
+    }
+    false
+}
+
+fn p_expect_kind(mut p: Parser, k: TokKind, label: str) fails { SqlError } {
+    if !p_eat_kind(mut p, k) {
+        fail syn_err("expected $label")
+    }
+}
+
+fn p_expect_ident(mut p: Parser) -> str fails { SqlError } {
+    let tk: Token = p_peek(p)
+    if tk.kind == .Ident || tk.kind == .QuotedIdent {
+        p.pos += 1u64
+        return decode_ident(p.sql, tk)
+    }
+    fail syn_err("expected identifier")
+}
+
+fn p_parse_table_name(mut p: Parser) -> (str, str) fails { SqlError } {
+    let first: str = p_expect_ident(mut p)?
+    if p_eat_kind(mut p, .Dot) {
+        let second: str = p_expect_ident(mut p)?
+        return (first, second)
+    }
+    ("public", first)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full PostgreSQL Type Grammar (`SqlType`)
+// ---------------------------------------------------------------------------
+
+fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
+    let base: u32 = if name == "bool" || name == "boolean" { 16u32 }
+        else if name == "bytea" { 17u32 }
+        else if name == "int8" || name == "bigint" || name == "bigserial" { 20u32 }
+        else if name == "int2" || name == "smallint" || name == "smallserial" { 21u32 }
+        else if name == "int4" || name == "int" || name == "integer" || name == "serial" { 23u32 }
+        else if name == "oid" { 26u32 }
+        else if name == "float8" || name == "double precision" || name == "real" || name == "float4" { 701u32 }
+        else if name == "varchar" || name == "character varying" || name == "char" || name == "character" { 1043u32 }
+        else if name == "timestamp" || name == "timestamp without time zone" { 1114u32 }
+        else if name == "timestamptz" || name == "timestamp with time zone" { 1184u32 }
+        else if name == "numeric" || name == "decimal" { 1700u32 }
+        else if name == "uuid" { 2950u32 }
+        else if name == "jsonb" || name == "json" { 3802u32 }
+        else { 25u32 }
+    if !is_array { return base }
+    if base == 16u32 { return 1000u32 }
+    if base == 17u32 { return 1001u32 }
+    if base == 21u32 { return 1005u32 }
+    if base == 23u32 { return 1007u32 }
+    if base == 25u32 { return 1009u32 }
+    if base == 1043u32 { return 1015u32 }
+    if base == 20u32 { return 1016u32 }
+    if base == 1114u32 { return 1115u32 }
+    if base == 1184u32 { return 1185u32 }
+    if base == 1700u32 { return 1231u32 }
+    if base == 2950u32 { return 2951u32 }
+    if base == 3802u32 { return 3807u32 }
+    1009u32
+}
+
+fn p_parse_sql_type(mut p: Parser) -> SqlType fails { SqlError } {
+    let schema: Option<str> = .None
+    let name: str = p_expect_ident(mut p)?
+    if p_eat_kind(mut p, .Dot) {
+        schema = .Some(name)
+        name = p_expect_ident(mut p)?
+    }
+
+    // Multi-word standard SQL type aliases
+    if name == "double" && p_eat_kw(mut p, "precision") {
+        name = "double precision"
+    } else if name == "character" && p_eat_kw(mut p, "varying") {
+        name = "character varying"
+    }
+
+    let params: Vec<i64> = []
+    if p_eat_kind(mut p, .LParen) {
+        while !p_eat_kind(mut p, .RParen) {
+            let neg: bool = p_eat_kind(mut p, .Minus)
+            let tk: Token = p_bump(mut p)
+            if tk.kind != .IntLit {
+                fail syn_err("expected integer type modifier")
+            }
+            let raw: str = tok_raw(p.sql, tk)
+            let v_opt: Option<i64> = try std.num.parse_i64(raw)
+            let .Some(v) = v_opt else { fail syn_err("invalid type modifier") }
+            params.push(if neg { -v } else { v })
+            let _ = p_eat_kind(mut p, .Comma)
+        }
+    }
+
+    if name == "timestamp" || name == "time" {
+        if p_is_kw(p, "with") && p_is_kw_at(p, 1u64, "time") && p_is_kw_at(p, 2u64, "zone") {
+            p.pos += 3u64
+            name = "timestamp with time zone"
+        } else if p_is_kw(p, "without") && p_is_kw_at(p, 1u64, "time") && p_is_kw_at(p, 2u64, "zone") {
+            p.pos += 3u64
+            name = "timestamp without time zone"
+        }
+    }
+
+    let is_array: bool = false
+    while p_peek(p).kind == .LBracket && p_peek_at(p, 1u64).kind == .RBracket {
+        p.pos += 2u64
+        is_array = true
+    }
+    if p_eat_kw(mut p, "array") {
+        is_array = true
+    }
+
+    let oid: u32 = resolve_sql_type_oid(name, is_array)
+    SqlType { schema, name, params, is_array, oid }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pratt Expression Parser (Precedence Climbing into Flat ExprArena)
+// ---------------------------------------------------------------------------
+
+fn p_parse_expr(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlError } {
+    p_parse_expr_bp(mut p, mut arena, 1u8)?
+}
+
+fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fails { SqlError } {
+    let lhs: ExprId = p_parse_prefix(mut p, mut arena)?
+
+    while true {
+        let tk: Token = p_peek(p)
+
+        // Postfix: ::type cast (highest precedence = 90)
+        if tk.kind == .ColonColon {
+            if 90u8 < min_bp { break }
+            p.pos += 1u64
+            let target: SqlType = p_parse_sql_type(mut p)?
+            lhs = expr_arena_push(mut arena, .Cast { expr: lhs, target })
+            continue
+        }
+
+        // Postfix: IS [NOT] NULL / IS [NOT] TRUE / IS [NOT] FALSE / IS [NOT] DISTINCT FROM (bp = 40)
+        if tok_is_kw(p.sql, tk, "is") {
+            if 40u8 < min_bp { break }
+            p.pos += 1u64
+            let neg: bool = p_eat_kw(mut p, "not")
+            if p_eat_kw(mut p, "null") {
+                lhs = expr_arena_push(mut arena, .IsNull { expr: lhs, negated: neg })
+                continue
+            }
+            if p_eat_kw(mut p, "distinct") {
+                p_expect_kw(mut p, "from")?
+                let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                let op: BinOp = if neg { .IsNotDistinctFrom } else { .IsDistinctFrom }
+                lhs = expr_arena_push(mut arena, .Binary { op, left: lhs, right: rhs })
+                continue
+            }
+            if p_eat_kw(mut p, "true") {
+                let bnode: ExprId = expr_arena_push(mut arena, .Bool(true))
+                let op: BinOp = if neg { .IsDistinctFrom } else { .IsNotDistinctFrom }
+                lhs = expr_arena_push(mut arena, .Binary { op, left: lhs, right: bnode })
+                continue
+            }
+            if p_eat_kw(mut p, "false") {
+                let bnode: ExprId = expr_arena_push(mut arena, .Bool(false))
+                let op: BinOp = if neg { .IsDistinctFrom } else { .IsNotDistinctFrom }
+                lhs = expr_arena_push(mut arena, .Binary { op, left: lhs, right: bnode })
+                continue
+            }
+            fail syn_err("expected NULL, TRUE, FALSE, or DISTINCT FROM after IS")
+        }
+
+        // Postfix/Infix: [NOT] IN (...) / [NOT] LIKE / [NOT] ILIKE / [NOT] BETWEEN (bp = 40)
+        let is_not_kw: bool = tok_is_kw(p.sql, tk, "not")
+        if is_not_kw && (p_is_kw_at(p, 1u64, "in") || p_is_kw_at(p, 1u64, "like") || p_is_kw_at(p, 1u64, "ilike") || p_is_kw_at(p, 1u64, "between")) {
+            if 40u8 < min_bp { break }
+            p.pos += 1u64
+            if p_eat_kw(mut p, "in") {
+                lhs = p_parse_in_list(mut p, mut arena, lhs, true)?
+                continue
+            }
+            if p_eat_kw(mut p, "like") {
+                let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                lhs = expr_arena_push(mut arena, .Binary { op: .NotLike, left: lhs, right: rhs })
+                continue
+            }
+            if p_eat_kw(mut p, "ilike") {
+                let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                lhs = expr_arena_push(mut arena, .Binary { op: .NotILike, left: lhs, right: rhs })
+                continue
+            }
+            if p_eat_kw(mut p, "between") {
+                let low: ExprId = p_parse_expr_bp(mut p, mut arena, 45u8)?
+                p_expect_kw(mut p, "and")?
+                let high: ExprId = p_parse_expr_bp(mut p, mut arena, 45u8)?
+                lhs = expr_arena_push(mut arena, .Between { expr: lhs, low, high, negated: true })
+                continue
+            }
+        }
+        if tok_is_kw(p.sql, tk, "in") {
+            if 40u8 < min_bp { break }
+            p.pos += 1u64
+            lhs = p_parse_in_list(mut p, mut arena, lhs, false)?
+            continue
+        }
+        if tok_is_kw(p.sql, tk, "between") {
+            if 40u8 < min_bp { break }
+            p.pos += 1u64
+            let low: ExprId = p_parse_expr_bp(mut p, mut arena, 45u8)?
+            p_expect_kw(mut p, "and")?
+            let high: ExprId = p_parse_expr_bp(mut p, mut arena, 45u8)?
+            lhs = expr_arena_push(mut arena, .Between { expr: lhs, low, high, negated: false })
+            continue
+        }
+
+        // Standard binary operators with left-associative binding powers
+        let bin_info: Option<(BinOp, u8)> = if tok_is_kw(p.sql, tk, "or") { .Some((.Or, 10u8)) }
+            else if tok_is_kw(p.sql, tk, "and") { .Some((.And, 20u8)) }
+            else if tk.kind == .Eq { .Some((.Eq, 40u8)) }
+            else if tk.kind == .Neq { .Some((.Neq, 40u8)) }
+            else if tk.kind == .Lt { .Some((.Lt, 40u8)) }
+            else if tk.kind == .Lte { .Some((.Lte, 40u8)) }
+            else if tk.kind == .Gt { .Some((.Gt, 40u8)) }
+            else if tk.kind == .Gte { .Some((.Gte, 40u8)) }
+            else if tok_is_kw(p.sql, tk, "like") { .Some((.Like, 40u8)) }
+            else if tok_is_kw(p.sql, tk, "ilike") { .Some((.ILike, 40u8)) }
+            else if tk.kind == .Concat { .Some((.Concat, 50u8)) }
+            else if tk.kind == .Plus { .Some((.Add, 60u8)) }
+            else if tk.kind == .Minus { .Some((.Sub, 60u8)) }
+            else if tk.kind == .Star { .Some((.Mul, 70u8)) }
+            else if tk.kind == .Slash { .Some((.Div, 70u8)) }
+            else if tk.kind == .Percent { .Some((.Mod, 70u8)) }
+            else if tk.kind == .Arrow { .Some((.JsonGet, 80u8)) }
+            else if tk.kind == .ArrowText { .Some((.JsonGetText, 80u8)) }
+            else if tk.kind == .JsonAtGt { .Some((.JsonContains, 40u8)) }
+            else if tk.kind == .Question { .Some((.JsonHasKey, 40u8)) }
+            else { .None }
+
+        let .Some((op, lbp)) = bin_info else { break }
+        if lbp < min_bp { break }
+        p.pos += 1u64
+
+        // Handle `col = ANY(expr)` / `col <> ANY(expr)`
+        if (op == .Eq || op == .Neq || op == .Lt || op == .Lte || op == .Gt || op == .Gte) && (p_eat_kw(mut p, "any") || p_eat_kw(mut p, "some")) {
+            p_expect_kind(mut p, .LParen, "'(' after ANY")?
+            let arr_e: ExprId = p_parse_expr(mut p, mut arena)?
+            p_expect_kind(mut p, .RParen, "')' after ANY(...)")?
+            lhs = expr_arena_push(mut arena, .AnyOp { op, left: lhs, array_expr: arr_e })
+            continue
+        }
+
+        let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, lbp + 1u8)?
+        lhs = expr_arena_push(mut arena, .Binary { op, left: lhs, right: rhs })
+    }
+
+    lhs
+}
+
+fn p_parse_in_list(mut p: Parser, mut arena: ExprArena, lhs: ExprId, negated: bool) -> ExprId fails { SqlError } {
+    p_expect_kind(mut p, .LParen, "'(' after IN")?
+    let items: Vec<ExprId> = []
+    if !p_eat_kind(mut p, .RParen) {
+        while true {
+            items.push(p_parse_expr(mut p, mut arena)?)
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        p_expect_kind(mut p, .RParen, "')' closing IN list")?
+    }
+    expr_arena_push(mut arena, .InList { expr: lhs, list: items, negated })
+}
+
+fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlError } {
+    let tk: Token = p_peek(p)
+
+    // Unary NOT (bp = 30: tighter than AND=20, looser than comparisons=40)
+    if tok_is_kw(p.sql, tk, "not") {
+        p.pos += 1u64
+        let inner: ExprId = p_parse_expr_bp(mut p, mut arena, 30u8)?
+        return expr_arena_push(mut arena, .Unary { op: .Not, expr: inner })
+    }
+
+    // Unary '-' (special-case `-9223372036854775808` -> i64::MIN!)
+    if tk.kind == .Minus {
+        p.pos += 1u64
+        let next_tk: Token = p_peek(p)
+        if next_tk.kind == .IntLit {
+            let raw: str = tok_raw(p.sql, next_tk)
+            if raw == "9223372036854775808" {
+                p.pos += 1u64
+                return expr_arena_push(mut arena, .Int(-9223372036854775807i64 - 1i64))
+            }
+        }
+        let inner: ExprId = p_parse_expr_bp(mut p, mut arena, 75u8)?
+        return expr_arena_push(mut arena, .Unary { op: .Neg, expr: inner })
+    }
+
+    // Unary '+'
+    if tk.kind == .Plus {
+        p.pos += 1u64
+        let inner: ExprId = p_parse_expr_bp(mut p, mut arena, 75u8)?
+        return expr_arena_push(mut arena, .Unary { op: .Pos, expr: inner })
+    }
+
+    // Parenthesized expression
+    if tk.kind == .LParen {
+        p.pos += 1u64
+        let inner: ExprId = p_parse_expr(mut p, mut arena)?
+        p_expect_kind(mut p, .RParen, "')'")?
+        return inner
+    }
+
+    // NULL / TRUE / FALSE
+    if tok_is_kw(p.sql, tk, "null") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .Null)
+    }
+    if tok_is_kw(p.sql, tk, "true") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .Bool(true))
+    }
+    if tok_is_kw(p.sql, tk, "false") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .Bool(false))
+    }
+
+    // CURRENT_TIMESTAMP -> zero-arg FuncCall("current_timestamp")
+    if tok_is_kw(p.sql, tk, "current_timestamp") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .FuncCall { name: "current_timestamp", args: [], star: false, distinct: false })
+    }
+
+    // CAST(expr AS type)
+    if tok_is_kw(p.sql, tk, "cast") && p_peek_at(p, 1u64).kind == .LParen {
+        p.pos += 2u64
+        let inner: ExprId = p_parse_expr(mut p, mut arena)?
+        p_expect_kw(mut p, "as")?
+        let target: SqlType = p_parse_sql_type(mut p)?
+        p_expect_kind(mut p, .RParen, "')' closing CAST")?
+        return expr_arena_push(mut arena, .Cast { expr: inner, target })
+    }
+
+    // CASE [operand] WHEN cond THEN res ... [ELSE e] END
+    if tok_is_kw(p.sql, tk, "case") {
+        p.pos += 1u64
+        let operand: Option<ExprId> = if !p_is_kw(p, "when") {
+            .Some(p_parse_expr(mut p, mut arena)?)
+        } else {
+            .None
+        }
+        let whens: Vec<CaseWhen> = []
+        while p_eat_kw(mut p, "when") {
+            let cond: ExprId = p_parse_expr(mut p, mut arena)?
+            p_expect_kw(mut p, "then")?
+            let res: ExprId = p_parse_expr(mut p, mut arena)?
+            whens.push(CaseWhen { cond, result: res })
+        }
+        let else_expr: Option<ExprId> = if p_eat_kw(mut p, "else") {
+            .Some(p_parse_expr(mut p, mut arena)?)
+        } else {
+            .None
+        }
+        p_expect_kw(mut p, "end")?
+        return expr_arena_push(mut arena, .Case { operand, whens, else_expr })
+    }
+
+    // Literals & $N Parameters
+    if tk.kind == .IntLit {
+        p.pos += 1u64
+        let raw: str = tok_raw(p.sql, tk)
+        let v_opt: Option<i64> = try std.num.parse_i64(raw)
+        let .Some(v) = v_opt else { fail syn_err("integer literal out of range: $raw") }
+        return expr_arena_push(mut arena, .Int(v))
+    }
+    if tk.kind == .FloatLit {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .Float(tok_raw(p.sql, tk)))
+    }
+    if tk.kind == .StrLit {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .Str(decode_str_lit(p.sql, tk)))
+    }
+    if tk.kind == .Param {
+        p.pos += 1u64
+        let s: u64 = tk.start.to_u64() + 1u64
+        let e: u64 = tk.start.to_u64() + tk.len.to_u64()
+        let sub: view str = p.sql[s..e]
+        let n_opt: Option<u64> = try std.num.parse_u64(sub)
+        let .Some(num) = n_opt else { fail syn_err("invalid parameter placeholder") }
+        return expr_arena_push(mut arena, .Param(num.to_u32()))
+    }
+
+    // Identifier: function call `fn(...)` OR column ref `[table.]col`
+    if tk.kind == .Ident || tk.kind == .QuotedIdent {
+        p.pos += 1u64
+        let name: str = decode_ident(p.sql, tk)
+        if p_eat_kind(mut p, .LParen) {
+            let star: bool = false
+            let distinct: bool = false
+            let args: Vec<ExprId> = []
+            if !p_eat_kind(mut p, .RParen) {
+                if p_eat_kind(mut p, .Star) {
+                    star = true
+                    p_expect_kind(mut p, .RParen, "')'")?
+                } else {
+                    distinct = p_eat_kw(mut p, "distinct")
+                    while true {
+                        args.push(p_parse_expr(mut p, mut arena)?)
+                        if !p_eat_kind(mut p, .Comma) { break }
+                    }
+                    p_expect_kind(mut p, .RParen, "')'")?
+                }
+            }
+            return expr_arena_push(mut arena, .FuncCall { name, args, star, distinct })
+        }
+        if p_eat_kind(mut p, .Dot) {
+            let col: str = p_expect_ident(mut p)?
+            return expr_arena_push(mut arena, .Column { table: .Some(name), name: col })
+        }
+        return expr_arena_push(mut arena, .Column { table: .None, name })
+    }
+
+    fail syn_err("unexpected token in expression")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Statement Parsers (DDL, DML, Transactions, Branches, SELECT, EXPLAIN)
+// ---------------------------------------------------------------------------
+
+fn p_parse_select_items(mut p: Parser, mut arena: ExprArena) -> Vec<SelectItem> fails { SqlError } {
+    let items: Vec<SelectItem> = []
+    while true {
+        if p_eat_kind(mut p, .Star) {
+            items.push(SelectItem { is_star: true, star_table: .None, expr: .None, alias: .None })
+        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+            && p_peek_at(p, 1u64).kind == .Dot
+            && p_peek_at(p, 2u64).kind == .Star
+        {
+            let tbl: str = p_expect_ident(mut p)?
+            p.pos += 2u64
+            items.push(SelectItem { is_star: true, star_table: .Some(tbl), expr: .None, alias: .None })
+        } else {
+            let e: ExprId = p_parse_expr(mut p, mut arena)?
+            let alias: Option<str> = if p_eat_kw(mut p, "as") {
+                .Some(p_expect_ident(mut p)?)
+            } else if p_peek(p).kind == .QuotedIdent || (p_peek(p).kind == .Ident
+                && !p_is_kw(p, "from")
+                && !p_is_kw(p, "where")
+                && !p_is_kw(p, "limit")
+                && !p_is_kw(p, "offset")
+                && !p_is_kw(p, "order")
+                && !p_is_kw(p, "group")
+                && !p_is_kw(p, "with"))
+            {
+                .Some(p_expect_ident(mut p)?)
+            } else {
+                .None
+            }
+            items.push(SelectItem { is_star: false, star_table: .None, expr: .Some(e), alias })
+        }
+        if !p_eat_kind(mut p, .Comma) { break }
+    }
+    items
+}
+
+fn p_parse_returning(mut p: Parser, mut arena: ExprArena) -> Vec<SelectItem> fails { SqlError } {
+    if !p_eat_kw(mut p, "returning") { return [] }
+    p_parse_select_items(mut p, mut arena)?
+}
+
+fn p_parse_col_def(mut p: Parser, mut arena: ExprArena) -> AstColDef fails { SqlError } {
+    let name: str = p_expect_ident(mut p)?
+    let sql_type: SqlType = p_parse_sql_type(mut p)?
+    let not_null: bool = false
+    let is_pk: bool = false
+    let default_expr: Option<ExprId> = .None
+
+    while p_peek(p).kind != .Comma && p_peek(p).kind != .RParen && p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+        if p_eat_kw(mut p, "primary") {
+            p_expect_kw(mut p, "key")?
+            is_pk = true
+            not_null = true
+            continue
+        }
+        if p_eat_kw(mut p, "not") {
+            p_expect_kw(mut p, "null")?
+            not_null = true
+            continue
+        }
+        if p_eat_kw(mut p, "null") || p_eat_kw(mut p, "unique") {
+            continue
+        }
+        if p_eat_kw(mut p, "default") {
+            default_expr = .Some(p_parse_expr(mut p, mut arena)?)
+            continue
+        }
+        // Skip constraint clauses (CHECK (...), REFERENCES ..., CONSTRAINT name ...) cleanly
+        if p_eat_kw(mut p, "constraint") {
+            let _ = p_expect_ident(mut p)?
+            continue
+        }
+        if p_eat_kw(mut p, "check") {
+            p_skip_balanced_parens(mut p)?
+            continue
+        }
+        if p_eat_kw(mut p, "references") {
+            let _ = p_parse_table_name(mut p)?
+            if p_peek(p).kind == .LParen { p_skip_balanced_parens(mut p)? }
+            while p_eat_kw(mut p, "on") {
+                let _ = p_bump(mut p) // DELETE / UPDATE
+                let _ = p_bump(mut p) // CASCADE / RESTRICT / SET / NO
+                if p_eat_kw(mut p, "null") || p_eat_kw(mut p, "default") || p_eat_kw(mut p, "action") {}
+            }
+            continue
+        }
+        // Skip unknown trailing constraint token safely
+        p.pos += 1u64
+    }
+
+    AstColDef { name, sql_type, not_null, is_pk, default_expr }
+}
+
+fn p_skip_balanced_parens(mut p: Parser) fails { SqlError } {
+    p_expect_kind(mut p, .LParen, "'('")?
+    let depth: u64 = 1u64
+    while depth > 0u64 {
+        let tk: Token = p_bump(mut p)
+        if tk.kind == .Eof { fail syn_err("unterminated '('") }
+        if tk.kind == .LParen { depth += 1u64 }
+        else if tk.kind == .RParen { depth -= 1u64 }
+    }
+}
+
+fn p_skip_table_constraint(mut p: Parser) {
+    let depth: u64 = 0u64
+    while p_peek(p).kind != .Eof {
+        let k: TokKind = p_peek(p).kind
+        if k == .LParen {
+            depth += 1u64
+            p.pos += 1u64
+        } else if k == .RParen {
+            if depth == 0u64 { break }
+            depth -= 1u64
+            p.pos += 1u64
+        } else if k == .Comma && depth == 0u64 {
+            break
+        } else {
+            p.pos += 1u64
+        }
+    }
+}
+
+fn p_parse_plan_contract(mut p: Parser) -> PlanContract fails { SqlError } {
+    let no_seq_scan: bool = false
+    let max_est_rows: u64 = 0u64
+    if p_is_kw(p, "with") && p_is_kw_at(p, 1u64, "plan") && p_is_kw_at(p, 2u64, "contract") {
+        p.pos += 3u64
+        p_expect_kind(mut p, .LParen, "'(' after WITH PLAN CONTRACT")?
+        while !p_eat_kind(mut p, .RParen) {
+            if p_eat_kw(mut p, "no_seq_scan") {
+                no_seq_scan = true
+            } else if p_eat_kw(mut p, "max_est_rows") {
+                p_expect_kind(mut p, .Eq, "'=' after max_est_rows")?
+                let tk: Token = p_bump(mut p)
+                if tk.kind != .IntLit { fail syn_err("expected integer for max_est_rows") }
+                let v_opt: Option<u64> = try std.num.parse_u64(tok_raw(p.sql, tk))
+                let .Some(v) = v_opt else { fail syn_err("invalid max_est_rows") }
+                max_est_rows = v
+            } else {
+                fail syn_err("unknown PLAN CONTRACT option")
+            }
+            let _ = p_eat_kind(mut p, .Comma)
+        }
+    }
+    PlanContract { no_seq_scan, max_est_rows }
+}
+
+fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } {
+    if p_peek(p).kind == .Eof || p_peek(p).kind == .Semi {
+        return .Empty
+    }
+
+    // Transactions
+    if p_eat_kw(mut p, "begin") {
+        let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .Begin
+    }
+    if p_is_kw(p, "start") && p_is_kw_at(p, 1u64, "transaction") {
+        p.pos += 2u64
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .Begin
+    }
+    if p_eat_kw(mut p, "commit") || p_eat_kw(mut p, "end") {
+        let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
+        return .Commit
+    }
+    if p_eat_kw(mut p, "rollback") || p_eat_kw(mut p, "abort") {
+        let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
+        return .Rollback
+    }
+
+    // Session GUCs / DEALLOCATE / DISCARD
+    if p_eat_kw(mut p, "set") {
+        let _ = p_eat_kw(mut p, "local") || p_eat_kw(mut p, "session")
+        let name: str = if p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent {
+            p_expect_ident(mut p)?
+        } else {
+            ""
+        }
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .SetGuc { name, val: "" }
+    }
+    if p_eat_kw(mut p, "deallocate") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .Deallocate
+    }
+    if p_eat_kw(mut p, "discard") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .Discard
+    }
+
+    // SHOW BRANCHES | SHOW STATS | SHOW <guc>
+    if p_eat_kw(mut p, "show") {
+        if p_eat_kw(mut p, "branches") { return .ShowBranches }
+        if p_eat_kw(mut p, "stats") { return .ShowStats }
+        let name: str = p_expect_ident(mut p)?
+        return .ShowGuc { name }
+    }
+
+    // USE BRANCH <name>
+    if p_eat_kw(mut p, "use") {
+        p_expect_kw(mut p, "branch")?
+        let name: str = p_expect_ident(mut p)?
+        return .UseBranch { name }
+    }
+
+    // CREATE ...
+    if p_eat_kw(mut p, "create") {
+        if p_eat_kw(mut p, "branch") {
+            let name: str = p_expect_ident(mut p)?
+            let parent: Option<str> = if p_eat_kw(mut p, "from") {
+                .Some(p_expect_ident(mut p)?)
+            } else {
+                .None
+            }
+            return .CreateBranch { name, parent }
+        }
+        if p_eat_kw(mut p, "database") {
+            let name: str = p_expect_ident(mut p)?
+            let template: Option<str> = .None
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "template") {
+                    let _ = p_eat_kind(mut p, .Eq)
+                    template = .Some(p_expect_ident(mut p)?)
+                } else {
+                    p.pos += 1u64
+                }
+            }
+            return .CreateDatabase { name, template }
+        }
+        if p_eat_kw(mut p, "table") {
+            let if_not_exists: bool = false
+            if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                if_not_exists = true
+                p.pos += 3u64
+            }
+            let (schema, name) = p_parse_table_name(mut p)?
+            p_expect_kind(mut p, .LParen, "'(' in CREATE TABLE")?
+            let cols: Vec<AstColDef> = []
+            while !p_eat_kind(mut p, .RParen) {
+                if p_peek(p).kind == .Eof { fail syn_err("unterminated CREATE TABLE") }
+                if p_is_kw(p, "primary") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "constraint") || p_is_kw(p, "foreign") {
+                    p_skip_table_constraint(mut p)
+                } else {
+                    cols.push(p_parse_col_def(mut p, mut arena)?)
+                }
+                let _ = p_eat_kind(mut p, .Comma)
+            }
+            return .CreateTable { if_not_exists, schema, name, cols }
+        }
+        fail syn_err("unsupported CREATE statement")
+    }
+
+    // DROP ...
+    if p_eat_kw(mut p, "drop") {
+        if p_eat_kw(mut p, "branch") {
+            let name: str = p_expect_ident(mut p)?
+            return .DropBranch { name }
+        }
+        if p_eat_kw(mut p, "database") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let name: str = p_expect_ident(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropDatabase { name, if_exists }
+        }
+        if p_eat_kw(mut p, "table") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let (schema, name) = p_parse_table_name(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropTable { if_exists, schema, name }
+        }
+        fail syn_err("unsupported DROP statement")
+    }
+
+    // ALTER TABLE <tbl> ADD [COLUMN] [IF NOT EXISTS] <col_def>
+    if p_eat_kw(mut p, "alter") {
+        p_expect_kw(mut p, "table")?
+        let (schema, name) = p_parse_table_name(mut p)?
+        p_expect_kw(mut p, "add")?
+        let _ = p_eat_kw(mut p, "column")
+        let if_not_exists: bool = false
+        if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+            if_not_exists = true
+            p.pos += 3u64
+        }
+        let col: AstColDef = p_parse_col_def(mut p, mut arena)?
+        return .AlterTableAddCol { schema, name, if_not_exists, col }
+    }
+
+    // INSERT INTO <tbl> [(cols)] VALUES (...), ... [ON CONFLICT ... DO NOTHING] [RETURNING ...]
+    if p_eat_kw(mut p, "insert") {
+        p_expect_kw(mut p, "into")?
+        let (schema, table) = p_parse_table_name(mut p)?
+        let cols: Vec<str> = []
+        if p_eat_kind(mut p, .LParen) {
+            while !p_eat_kind(mut p, .RParen) {
+                cols.push(p_expect_ident(mut p)?)
+                if !p_eat_kind(mut p, .Comma) {
+                    p_expect_kind(mut p, .RParen, "')' closing INSERT column list")?
+                    break
+                }
+            }
+        }
+        p_expect_kw(mut p, "values")?
+        let rows: Vec<Vec<ExprId>> = []
+        while true {
+            p_expect_kind(mut p, .LParen, "'(' in VALUES")?
+            let row: Vec<ExprId> = []
+            if !p_eat_kind(mut p, .RParen) {
+                while true {
+                    row.push(p_parse_expr(mut p, mut arena)?)
+                    if !p_eat_kind(mut p, .Comma) { break }
+                }
+                p_expect_kind(mut p, .RParen, "')' in VALUES")?
+            }
+            rows.push(row)
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        let on_conflict_do_nothing: bool = false
+        if p_eat_kw(mut p, "on") {
+            p_expect_kw(mut p, "conflict")?
+            if p_peek(p).kind == .LParen { p_skip_balanced_parens(mut p)? }
+            p_expect_kw(mut p, "do")?
+            p_expect_kw(mut p, "nothing")?
+            on_conflict_do_nothing = true
+        }
+        let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
+        return .Insert { schema, table, cols, rows, on_conflict_do_nothing, returning }
+    }
+
+    // UPDATE <tbl> [AS alias] SET col = expr, ... [WHERE ...] [RETURNING ...]
+    if p_eat_kw(mut p, "update") {
+        let (schema, table) = p_parse_table_name(mut p)?
+        let alias: Option<str> = if p_eat_kw(mut p, "as") {
+            .Some(p_expect_ident(mut p)?)
+        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent) && !p_is_kw(p, "set") {
+            .Some(p_expect_ident(mut p)?)
+        } else {
+            .None
+        }
+        p_expect_kw(mut p, "set")?
+        let sets: Vec<SetAssign> = []
+        while true {
+            let col: str = p_expect_ident(mut p)?
+            p_expect_kind(mut p, .Eq, "'=' in UPDATE SET")?
+            let expr: ExprId = p_parse_expr(mut p, mut arena)?
+            sets.push(SetAssign { col, expr })
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
+            .Some(p_parse_expr(mut p, mut arena)?)
+        } else {
+            .None
+        }
+        let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
+        return .Update { schema, table, alias, sets, where_expr, returning }
+    }
+
+    // DELETE FROM <tbl> [AS alias] [WHERE ...] [RETURNING ...]
+    if p_eat_kw(mut p, "delete") {
+        p_expect_kw(mut p, "from")?
+        let (schema, table) = p_parse_table_name(mut p)?
+        let alias: Option<str> = if p_eat_kw(mut p, "as") {
+            .Some(p_expect_ident(mut p)?)
+        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+            && !p_is_kw(p, "where")
+            && !p_is_kw(p, "returning")
+        {
+            .Some(p_expect_ident(mut p)?)
+        } else {
+            .None
+        }
+        let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
+            .Some(p_parse_expr(mut p, mut arena)?)
+        } else {
+            .None
+        }
+        let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
+        return .Delete { schema, table, alias, where_expr, returning }
+    }
+
+    // EXPLAIN [FORMAT JSON] SELECT ...
+    if p_eat_kw(mut p, "explain") {
+        while p_peek(p).kind != .Eof && !p_is_kw(p, "select") {
+            p.pos += 1u64
+        }
+        if p_is_kw(p, "select") {
+            let sub: Stmt = p_parse_stmt(mut p, mut arena)?
+            match sub {
+                .Select { from_schema, from_table, where_expr, .. } => {
+                    return .Explain { from_schema, from_table, where_expr }
+                }
+                _ => return .Explain { from_schema: .None, from_table: .None, where_expr: .None },
+            }
+        }
+        return .Explain { from_schema: .None, from_table: .None, where_expr: .None }
+    }
+
+    // SELECT ... [FROM tbl [alias]] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [WITH PLAN CONTRACT (...)]
+    if p_eat_kw(mut p, "select") {
+        let items: Vec<SelectItem> = p_parse_select_items(mut p, mut arena)?
+        let from_schema: Option<str> = .None
+        let from_table: Option<str> = .None
+        let from_alias: Option<str> = .None
+        if p_eat_kw(mut p, "from") {
+            let (sch, tbl) = p_parse_table_name(mut p)?
+            from_schema = .Some(sch)
+            from_table = .Some(tbl)
+            if p_eat_kw(mut p, "as") {
+                from_alias = .Some(p_expect_ident(mut p)?)
+            } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+                && !p_is_kw(p, "where")
+                && !p_is_kw(p, "order")
+                && !p_is_kw(p, "group")
+                && !p_is_kw(p, "having")
+                && !p_is_kw(p, "limit")
+                && !p_is_kw(p, "offset")
+                && !p_is_kw(p, "with")
+                && !p_is_kw(p, "join")
+                && !p_is_kw(p, "inner")
+                && !p_is_kw(p, "left")
+                && !p_is_kw(p, "right")
+                && !p_is_kw(p, "full")
+                && !p_is_kw(p, "cross")
+            {
+                from_alias = .Some(p_expect_ident(mut p)?)
+            }
+            // Accept JOIN ... ON ... clauses (full JOIN executor lands in M2b)
+            while p_is_kw(p, "join")
+                || p_is_kw(p, "inner")
+                || p_is_kw(p, "left")
+                || p_is_kw(p, "right")
+                || p_is_kw(p, "full")
+                || p_is_kw(p, "cross")
+            {
+                let _ = p_eat_kw(mut p, "inner") || p_eat_kw(mut p, "left") || p_eat_kw(mut p, "right") || p_eat_kw(mut p, "full") || p_eat_kw(mut p, "cross")
+                let _ = p_eat_kw(mut p, "outer")
+                p_expect_kw(mut p, "join")?
+                let _ = p_parse_table_name(mut p)?
+                if p_eat_kw(mut p, "as") {
+                    let _ = p_expect_ident(mut p)?
+                } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+                    && !p_is_kw(p, "on")
+                    && !p_is_kw(p, "using")
+                    && !p_is_kw(p, "where")
+                    && !p_is_kw(p, "join")
+                {
+                    let _ = p_expect_ident(mut p)?
+                }
+                if p_eat_kw(mut p, "on") {
+                    let _ = p_parse_expr(mut p, mut arena)?
+                } else if p_eat_kw(mut p, "using") {
+                    p_skip_balanced_parens(mut p)?
+                }
+            }
+        }
+        let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
+            .Some(p_parse_expr(mut p, mut arena)?)
+        } else {
+            .None
+        }
+        // Accept GROUP BY ... [HAVING ...] (full aggregate executor lands in M2b)
+        if p_is_kw(p, "group") && p_is_kw_at(p, 1u64, "by") {
+            p.pos += 2u64
+            while true {
+                let _ = p_parse_expr(mut p, mut arena)?
+                if !p_eat_kind(mut p, .Comma) { break }
+            }
+            if p_eat_kw(mut p, "having") {
+                let _ = p_parse_expr(mut p, mut arena)?
+            }
+        }
+        let order_by: Vec<OrderItem> = []
+        if p_is_kw(p, "order") && p_is_kw_at(p, 1u64, "by") {
+            p.pos += 2u64
+            while true {
+                let oe: ExprId = p_parse_expr(mut p, mut arena)?
+                let desc: bool = if p_eat_kw(mut p, "desc") { true } else { let _ = p_eat_kw(mut p, "asc"); false }
+                let nulls_first: Option<bool> = if p_eat_kw(mut p, "nulls") {
+                    if p_eat_kw(mut p, "first") { .Some(true) }
+                    else { p_expect_kw(mut p, "last")?; .Some(false) }
+                } else {
+                    .None
+                }
+                order_by.push(OrderItem { expr: oe, desc, nulls_first })
+                if !p_eat_kind(mut p, .Comma) { break }
+            }
+        }
+        let limit: Option<ExprId> = .None
+        let offset: Option<ExprId> = .None
+        while p_is_kw(p, "limit") || p_is_kw(p, "offset") {
+            if p_eat_kw(mut p, "limit") {
+                if !p_eat_kw(mut p, "all") {
+                    limit = .Some(p_parse_expr(mut p, mut arena)?)
+                }
+            } else if p_eat_kw(mut p, "offset") {
+                offset = .Some(p_parse_expr(mut p, mut arena)?)
+            }
+        }
+        let contract: PlanContract = p_parse_plan_contract(mut p)?
+        return .Select { items, from_schema, from_table, from_alias, where_expr, order_by, limit, offset, contract }
+    }
+
+    fail syn_err("unsupported SQL statement")
+}
+
+/// Parses a (possibly multi-statement, `;`-separated) SQL string into a `Vec<Stmt>`
+/// allocating all expressions into `arena` (reusable across Simple Query calls).
+pub fn parse_sql_into(sql: str, mut arena: ExprArena) -> Vec<Stmt> fails { SqlError } {
+    let toks: Vec<Token> = lex_sql(sql)?
+    let p = Parser { sql: sql.clone(), toks, pos: 0u64 }
+    let stmts: Vec<Stmt> = []
+
+    while p_peek(p).kind != .Eof {
+        if p_eat_kind(mut p, .Semi) { continue }
+        let st: Stmt = p_parse_stmt(mut p, mut arena)?
+        if !(st is .Empty) {
+            stmts.push(move st)
+        }
+        if p_peek(p).kind == .Semi {
+            p.pos += 1u64
+        } else if p_peek(p).kind != .Eof {
+            fail syn_err("unexpected trailing tokens in SQL statement")
+        }
+    }
+    stmts
+}
+
+/// Convenience entry point returning an owned `ParsedScript` (used by `PreparedStmt` caching & tests).
+pub fn parse_sql(sql: str) -> ParsedScript fails { SqlError } {
+    let arena: ExprArena = expr_arena_with_capacity(32u64)
+    let stmts: Vec<Stmt> = parse_sql_into(sql, mut arena)?
+    ParsedScript { stmts, arena }
+}

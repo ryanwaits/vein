@@ -1,9 +1,16 @@
 namespace vein
 
+// ===========================================================================
+// Vein M1b AST-Driven SQL Dispatcher & Multi-Statement Implicit Tx (sql.blood)
+// - Routes 100% of queries through pure `parse_sql_into` / cached `PreparedStmt`
+// - Multi-statement Simple Query runs inside an implicit transaction (atomic rollback on error)
+// - Supports expression-only SELECT (e.g. `SELECT 1 + 2 * 3, now(), version()`)
+// ===========================================================================
+
 @derive(std.Eq, std.Show)
 pub struct QueryColumn {
     pub name: str
-    pub type_oid: i32 // 20 = int8, 25 = text
+    pub type_oid: i32
 }
 
 @derive(std.Eq, std.Show)
@@ -44,96 +51,6 @@ pub fn session_new() -> SessionState {
         active_tx_id: .None,
         tx_now_us: 0i64,
     }
-}
-
-fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-fn is_ident_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '-'
-}
-
-fn tokenize_sql(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let n: u64 = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = raw.byte(i)
-        if is_ws(b) {
-            i += 1u64
-            continue
-        }
-        if b == '\'' {
-            let start: u64 = i + 1u64
-            i += 1u64
-            while i < n && raw.byte(i) != '\'' {
-                i += 1u64
-            }
-            out.push(raw[start..i].clone())
-            if i < n { i += 1u64 }
-            continue
-        }
-        if b == '(' || b == ')' || b == ',' || b == ';' || b == '=' || b == '*' || b == '.' {
-            out.push(raw[i..(i + 1u64)].clone())
-            i += 1u64
-            continue
-        }
-        let start: u64 = i
-        while i < n && is_ident_char(raw.byte(i)) {
-            i += 1u64
-        }
-        if i == start {
-            out.push(raw[i..(i + 1u64)].clone())
-            i += 1u64
-        } else {
-            out.push(raw[start..i].clone())
-        }
-    }
-    out
-}
-
-fn tok_upper(tokens: Vec<str>, idx: u64) -> str {
-    if idx >= tokens.len() { return "" }
-    let s: str = tokens[idx]
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if c >= 'a' && c <= 'z' {
-            b.push_byte(c - 32u8)
-        } else {
-            b.push_byte(c)
-        }
-    }
-    (try b.to_str()).ok() ?? s.clone()
-}
-
-fn parse_u64_tok(tok: str) -> u64 fails { SqlError } {
-    let r: Option<u64> = try std.num.parse_u64(tok)
-    let .Some(v) = r else {
-        fail SqlError {
-            sqlstate: "22P02",
-            message: "invalid integer literal: $tok",
-            hint: "",
-        }
-    }
-    v
-}
-
-fn parse_i64_tok(tok: str) -> i64 fails { SqlError } {
-    let r: Option<i64> = try std.num.parse_i64(tok)
-    let .Some(v) = r else {
-        fail SqlError {
-            sqlstate: "22P02",
-            message: "invalid signed integer literal: $tok",
-            hint: "",
-        }
-    }
-    v
 }
 
 pub fn map_engine_err(e: EngineError) -> SqlError {
@@ -200,135 +117,232 @@ fn ensure_session_branch(eng: VeinEngine, mut sess: SessionState) fails { SqlErr
     sess.branch_id = bid
 }
 
-fn exec_single_tokens_raw(
+fn extract_builtin_filters(
+    arena: ExprArena,
+    where_opt: Option<ExprId>,
+    mut tid: Option<u64>,
+    mut aid: Option<u64>,
+) {
+    let .Some(eid) = where_opt else { return }
+    match arena.nodes[eid.idx.to_u64()] {
+        .Binary { op: .And, left, right } => {
+            extract_builtin_filters(arena, .Some(left), mut tid, mut aid)
+            extract_builtin_filters(arena, .Some(right), mut tid, mut aid)
+        }
+        .Binary { op: .Eq, left, right } => {
+            match arena.nodes[left.idx.to_u64()] {
+                .Column { name, .. } => match arena.nodes[right.idx.to_u64()] {
+                    .Int(v) => {
+                        if v >= 0i64 {
+                            if name == "tenant_id" { tid = .Some(v.to_u64()) }
+                            else if name == "account_id" { aid = .Some(v.to_u64()) }
+                        }
+                    }
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+        _ => (),
+    }
+}
+
+fn eval_const_int_expr(arena: ExprArena, eid: ExprId, params: Vec<DynCell>) -> i64 fails { SqlError } {
+    match arena.nodes[eid.idx.to_u64()] {
+        .Int(v) => v,
+        .Unary { op: .Neg, expr } => -eval_const_int_expr(arena, expr, params)?,
+        .Unary { op: .Pos, expr } => eval_const_int_expr(arena, expr, params)?,
+        .Param(pnum) => {
+            if pnum == 0u32 || pnum.to_u64() > params.len() {
+                fail SqlError { sqlstate: "08P01", message: "parameter $$$pnum out of range", hint: "" }
+            }
+            let v_opt: Option<i64> = try std.num.parse_i64(params[pnum.to_u64() - 1u64].text)
+            let .Some(v) = v_opt else {
+                fail SqlError { sqlstate: "22P02", message: "invalid integer parameter", hint: "" }
+            }
+            v
+        }
+        _ => fail SqlError { sqlstate: "22P02", message: "expected integer literal in built-in query", hint: "" },
+    }
+}
+
+fn exec_constant_select(
     mut eng: VeinEngine,
-    mut sess: SessionState,
-    tokens: Vec<str>,
-) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, EngineError, SqlError } {
-    if tokens.len() == 0u64 {
-        return QueryResult { tag: "", columns: [], rows: [] }
+    sess: SessionState,
+    items: Vec<SelectItem>,
+    arena: ExprArena,
+    params: Vec<DynCell>,
+) -> QueryResult needs { std.sys.Clock, std.sys.Random } fails { SqlError } {
+    let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
+    let uuid_nonce: u64 = eng.uuid_nonce
+    defer { eng.uuid_nonce = uuid_nonce }
+
+    let out_cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
+    let row_vals: Vec<str> = Vec.with_capacity(items.len())
+    let row_nulls: Vec<bool> = Vec.with_capacity(items.len())
+
+    for i in 0..items.len() {
+        let it: SelectItem = items[i]
+        let .Some(eid) = it.expr else {
+            out_cols.push(QueryColumn { name: "?column?", type_oid: OID_TEXT })
+            row_vals.push("")
+            row_nulls.push(true)
+            continue
+        }
+        let handled_builtin: bool = false
+        match arena.nodes[eid.idx.to_u64()] {
+            .FuncCall { name, .. } => {
+                if name == "version" {
+                    let cname: str = match it.alias { .Some(a) => a.clone(), .None => "version" }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
+                    row_vals.push("vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)")
+                    row_nulls.push(false)
+                    handled_builtin = true
+                } else if name == "current_database" || name == "current_branch" {
+                    let cname: str = match it.alias { .Some(a) => a.clone(), .None => "current_database" }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
+                    row_vals.push(sess.branch_name.clone())
+                    row_nulls.push(false)
+                    handled_builtin = true
+                }
+            }
+            _ => (),
+        }
+        if handled_builtin { continue }
+
+        let dv: DynVal = eval_expr_ast(arena, eid, eng.dyn_store, 0u32, 0u32, false, now_us, mut uuid_nonce, params)?
+        let oid: i32 = match dv {
+            .Bool(_) => OID_BOOL,
+            .Int(_) => OID_INT8,
+            .TimestampUs(_) => OID_TIMESTAMPTZ,
+            .Uuid(_, _) => OID_UUID,
+            .Jsonb(_) => OID_JSONB,
+            _ => OID_TEXT,
+        }
+        let cell: DynCell = dyn_val_to_cell(dv)
+        let cname: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
+        out_cols.push(QueryColumn { name: cname, type_oid: oid })
+        row_vals.push(cell.text)
+        row_nulls.push(cell.is_null)
     }
 
-    let kw0: str = tok_upper(tokens, 0u64)
+    QueryResult {
+        tag: "SELECT 1",
+        columns: out_cols,
+        rows: [row_vals],
+        row_nulls: [row_nulls],
+    }
+}
+
+fn exec_single_stmt_raw(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    stmt: Stmt,
+    arena: ExprArena,
+    params: Vec<DynCell>,
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
+    if stmt is .Empty {
+        return QueryResult { tag: "", columns: [], rows: [], row_nulls: [] }
+    }
 
     // Aborted transaction rejects everything except ROLLBACK / COMMIT
     if sess.tx_status == .Aborted {
-        if kw0 == "ROLLBACK" || kw0 == "ABORT" || kw0 == "COMMIT" || kw0 == "END" {
+        match stmt {
+            .Rollback | .Commit => {
+                if sess.active_tx_id is .Some(tid) {
+                    engine_tx_rollback(mut eng, tid)
+                }
+                sess.tx_status = .Idle
+                sess.active_tx_id = .None
+                return QueryResult { tag: "ROLLBACK", columns: [], rows: [], row_nulls: [] }
+            }
+            _ => fail SqlError {
+                sqlstate: "25P02",
+                message: "current transaction is aborted, commands ignored until end of transaction block",
+                hint: "run ROLLBACK to end the failed transaction",
+            },
+        }
+    }
+
+    // Transaction control
+    match stmt {
+        .Begin => {
+            if sess.tx_status == .Active {
+                return QueryResult { tag: "BEGIN", columns: [], rows: [], row_nulls: [] }
+            }
+            ensure_session_branch(eng, mut sess)?
+            let now_us: i64 = engine_alloc_now_us(mut eng)
+            let tid: u64 = engine_tx_begin(mut eng, sess.branch_id, now_us)?
+            sess.tx_status = .Active
+            sess.active_tx_id = .Some(tid)
+            sess.tx_now_us = now_us
+            return QueryResult { tag: "BEGIN", columns: [], rows: [], row_nulls: [] }
+        }
+        .Commit => {
+            if sess.active_tx_id is .Some(tid) {
+                sess.tx_status = .Idle
+                sess.active_tx_id = .None
+                engine_tx_commit(mut eng, tid)?
+            } else {
+                sess.tx_status = .Idle
+            }
+            return QueryResult { tag: "COMMIT", columns: [], rows: [], row_nulls: [] }
+        }
+        .Rollback => {
             if sess.active_tx_id is .Some(tid) {
                 engine_tx_rollback(mut eng, tid)
             }
             sess.tx_status = .Idle
             sess.active_tx_id = .None
-            return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
+            return QueryResult { tag: "ROLLBACK", columns: [], rows: [], row_nulls: [] }
         }
-        fail SqlError {
-            sqlstate: "25P02",
-            message: "current transaction is aborted, commands ignored until end of transaction block",
-            hint: "run ROLLBACK to end the failed transaction",
-        }
-    }
-
-    // Transaction commands
-    if kw0 == "BEGIN" || (kw0 == "START" && tok_upper(tokens, 1u64) == "TRANSACTION") {
-        if sess.tx_status == .Active {
-            // Nested BEGIN is a no-op in PostgreSQL
-            return QueryResult { tag: "BEGIN", columns: [], rows: [] }
-        }
-        ensure_session_branch(eng, mut sess)?
-        let now_us: i64 = engine_alloc_now_us(mut eng)
-        let tid: u64 = engine_tx_begin(mut eng, sess.branch_id, now_us)?
-        sess.tx_status = .Active
-        sess.active_tx_id = .Some(tid)
-        sess.tx_now_us = now_us
-        return QueryResult { tag: "BEGIN", columns: [], rows: [] }
-    }
-    if kw0 == "COMMIT" || kw0 == "END" {
-        if sess.active_tx_id is .Some(tid) {
-            sess.tx_status = .Idle
-            sess.active_tx_id = .None
-            engine_tx_commit(mut eng, tid)?
-        } else {
-            sess.tx_status = .Idle
-        }
-        return QueryResult { tag: "COMMIT", columns: [], rows: [] }
-    }
-    if kw0 == "ROLLBACK" || kw0 == "ABORT" {
-        if sess.active_tx_id is .Some(tid) {
-            engine_tx_rollback(mut eng, tid)
-        }
-        sess.tx_status = .Idle
-        sess.active_tx_id = .None
-        return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
-    }
-    if kw0 == "SET" || kw0 == "DEALLOCATE" || kw0 == "DISCARD" {
-        return QueryResult { tag: kw0, columns: [], rows: [] }
+        .SetGuc { .. } => return QueryResult { tag: "SET", columns: [], rows: [], row_nulls: [] },
+        .Deallocate => return QueryResult { tag: "DEALLOCATE", columns: [], rows: [], row_nulls: [] },
+        .Discard => return QueryResult { tag: "DISCARD", columns: [], rows: [], row_nulls: [] },
+        _ => (),
     }
 
     ensure_session_branch(eng, mut sess)?
 
-    // CREATE BRANCH <name> [FROM <parent>]
-    if kw0 == "CREATE" && tok_upper(tokens, 1u64) == "BRANCH" {
-        if sess.tx_status == .Active {
-            fail .ActiveTransaction
-        }
-        if tokens.len() < 3u64 {
-            fail SqlError { sqlstate: "42601", message: "expected branch name after CREATE BRANCH", hint: "CREATE BRANCH agent_1 [FROM main]" }
-        }
-        let name: str = tokens[2u64].clone()
-        let parent: str = if tokens.len() >= 5u64 && tok_upper(tokens, 3u64) == "FROM" {
-            tokens[4u64].clone()
-        } else {
-            sess.branch_name.clone()
-        }
-        let new_id: u32 = engine_create_branch(mut eng, name, parent)?
-        return QueryResult {
-            tag: "CREATE BRANCH",
-            columns: [
-                QueryColumn { name: "branch_id", type_oid: 20i32 },
-                QueryColumn { name: "branch", type_oid: 25i32 },
-            ],
-            rows: [["$new_id", name]],
-        }
+    // Try dynamic CoW table / CREATE DATABASE / DROP DATABASE path FIRST (user tables win!)
+    if dyn_exec_stmt(mut eng, mut sess, stmt, arena, params)? is .Some(res) {
+        return res
     }
 
-    // USE BRANCH <name>
-    if kw0 == "USE" && tok_upper(tokens, 1u64) == "BRANCH" {
-        if sess.tx_status == .Active {
-            fail .ActiveTransaction
+    // Built-in branch / stats / explain / vein.events / vein.balance_rollup / constant SELECT
+    match stmt {
+        .CreateBranch { name, parent } => {
+            if sess.tx_status == .Active { fail .ActiveTransaction }
+            let par: str = parent ?? sess.branch_name.clone()
+            let new_id: u32 = engine_create_branch(mut eng, name, par)?
+            QueryResult {
+                tag: "CREATE BRANCH",
+                columns: [
+                    QueryColumn { name: "branch_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "branch", type_oid: OID_TEXT },
+                ],
+                rows: [["$new_id", name.clone()]],
+            }
         }
-        if tokens.len() < 3u64 {
-            fail SqlError { sqlstate: "42601", message: "expected branch name after USE BRANCH", hint: "" }
+        .UseBranch { name } => {
+            if sess.tx_status == .Active { fail .ActiveTransaction }
+            let target: u32 = engine_resolve_branch(eng, name)?
+            sess.branch_name = name.clone()
+            sess.branch_id = target
+            QueryResult {
+                tag: "USE BRANCH",
+                columns: [QueryColumn { name: "branch", type_oid: OID_TEXT }],
+                rows: [[name.clone()]],
+            }
         }
-        let name: str = tokens[2u64].clone()
-        let target: u32 = engine_resolve_branch(eng, name)?
-        sess.branch_name = name.clone()
-        sess.branch_id = target
-        return QueryResult {
-            tag: "USE BRANCH",
-            columns: [QueryColumn { name: "branch", type_oid: 25i32 }],
-            rows: [[name]],
+        .DropBranch { name } => {
+            if sess.tx_status == .Active { fail .ActiveTransaction }
+            engine_drop_branch(mut eng, name)?
+            QueryResult { tag: "DROP BRANCH", columns: [], rows: [] }
         }
-    }
-
-    // DROP BRANCH <name>
-    if kw0 == "DROP" && tok_upper(tokens, 1u64) == "BRANCH" {
-        if sess.tx_status == .Active {
-            fail .ActiveTransaction
-        }
-        if tokens.len() < 3u64 {
-            fail SqlError { sqlstate: "42601", message: "expected branch name after DROP BRANCH", hint: "" }
-        }
-        let name: str = tokens[2u64].clone()
-        engine_drop_branch(mut eng, name)?
-        return QueryResult { tag: "DROP BRANCH", columns: [], rows: [] }
-    }
-
-    // SHOW BRANCHES | SHOW STATS | SHOW <pg_guc>
-    if kw0 == "SHOW" {
-        let kw1: str = tok_upper(tokens, 1u64)
-        if kw1 == "BRANCHES" {
+        .ShowBranches => {
             let list: Vec<BranchInfo> = engine_list_branches(eng)
-            let rows: Vec<Vec<str>> = []
+            let rows: Vec<Vec<str>> = Vec.with_capacity(list.len())
             for i in 0..list.len() {
                 let b: BranchInfo = list[i]
                 rows.push([
@@ -342,117 +356,175 @@ fn exec_single_tokens_raw(
                     "${b.pages_cow_dirty}",
                 ])
             }
-            return QueryResult {
+            QueryResult {
                 tag: "SELECT ${rows.len()}",
                 columns: [
-                    QueryColumn { name: "id", type_oid: 20i32 },
-                    QueryColumn { name: "name", type_oid: 25i32 },
-                    QueryColumn { name: "parent_id", type_oid: 20i32 },
-                    QueryColumn { name: "fork_lsn", type_oid: 20i32 },
-                    QueryColumn { name: "row_count", type_oid: 20i32 },
-                    QueryColumn { name: "pages_total", type_oid: 20i32 },
-                    QueryColumn { name: "pages_shared", type_oid: 20i32 },
-                    QueryColumn { name: "pages_cow_dirty", type_oid: 20i32 },
+                    QueryColumn { name: "id", type_oid: OID_INT8 },
+                    QueryColumn { name: "name", type_oid: OID_TEXT },
+                    QueryColumn { name: "parent_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "fork_lsn", type_oid: OID_INT8 },
+                    QueryColumn { name: "row_count", type_oid: OID_INT8 },
+                    QueryColumn { name: "pages_total", type_oid: OID_INT8 },
+                    QueryColumn { name: "pages_shared", type_oid: OID_INT8 },
+                    QueryColumn { name: "pages_cow_dirty", type_oid: OID_INT8 },
                 ],
                 rows,
             }
         }
-        if kw1 == "STATS" {
+        .ShowStats => {
             let st: EngineStats = engine_stats(eng)
             let j: str = std.json.encode(st)
-            return QueryResult {
+            QueryResult {
                 tag: "SELECT 1",
-                columns: [QueryColumn { name: "stats_json", type_oid: 25i32 }],
+                columns: [QueryColumn { name: "stats_json", type_oid: OID_TEXT }],
                 rows: [[j]],
             }
         }
-        return QueryResult {
+        .ShowGuc { name } => QueryResult {
             tag: "SHOW",
-            columns: [QueryColumn { name: kw1, type_oid: 25i32 }],
+            columns: [QueryColumn { name: name.clone(), type_oid: OID_TEXT }],
             rows: [["on"]],
-        }
-    }
-
-    // INSERT INTO [vein.]events [(...)] VALUES (t, s, a, d), ...
-    if kw0 == "INSERT" {
-        let pos: u64 = 0u64
-        while pos < tokens.len() && tok_upper(tokens, pos) != "VALUES" {
-            pos += 1u64
-        }
-        if pos >= tokens.len() {
-            fail SqlError { sqlstate: "42601", message: "missing VALUES in INSERT", hint: "INSERT INTO events VALUES (tenant_id, seq, account_id, delta)" }
-        }
-        pos += 1u64
-        let batch: Vec<EventRow> = []
-        while pos < tokens.len() {
-            if tokens[pos] == "," {
-                pos += 1u64
-                continue
+        },
+        .Insert { table, rows, .. } => {
+            if table != "events" {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
-            if tokens[pos] != "(" {
-                fail SqlError { sqlstate: "42601", message: "expected '(' in VALUES tuple", hint: "" }
+            let batch: Vec<EventRow> = Vec.with_capacity(rows.len())
+            for r in 0..rows.len() {
+                if rows[r].len() != 4u64 {
+                    fail SqlError { sqlstate: "42601", message: "expected 4 values (tenant_id, seq, account_id, delta)", hint: "" }
+                }
+                let tenant_id: u64 = eval_const_int_expr(arena, rows[r][0u64], params)?.to_u64()
+                let seq: u64 = eval_const_int_expr(arena, rows[r][1u64], params)?.to_u64()
+                let account_id: u64 = eval_const_int_expr(arena, rows[r][2u64], params)?.to_u64()
+                let delta: i64 = eval_const_int_expr(arena, rows[r][3u64], params)?
+                batch.push(EventRow { tenant_id, seq, account_id, delta })
             }
-            pos += 1u64
-            if pos + 7u64 >= tokens.len() {
-                fail SqlError { sqlstate: "42601", message: "expected 4 values (tenant_id, seq, account_id, delta)", hint: "" }
+            if batch.len() == 1u64 {
+                let _ = engine_insert(mut eng, sess.branch_id, batch[0u64])?
+            } else if batch.len() > 1u64 {
+                let _ = engine_insert_batch(mut eng, sess.branch_id, batch.view_of())?
             }
-            let tenant_id: u64 = parse_u64_tok(tokens[pos])?
-            let seq: u64 = parse_u64_tok(tokens[pos + 2u64])?
-            let account_id: u64 = parse_u64_tok(tokens[pos + 4u64])?
-            let delta: i64 = parse_i64_tok(tokens[pos + 6u64])?
-            pos += 7u64
-            if pos >= tokens.len() || tokens[pos] != ")" {
-                fail SqlError { sqlstate: "42601", message: "expected ')' closing VALUES tuple", hint: "" }
+            QueryResult { tag: "INSERT 0 ${batch.len()}", columns: [], rows: [] }
+        }
+        .Explain { from_table, where_expr, .. } => {
+            let tid: Option<u64> = .None
+            let aid: Option<u64> = .None
+            extract_builtin_filters(arena, where_expr, mut tid, mut aid)
+            let tbl: str = from_table ?? ""
+            let row_cnt: u64 = eng.branches[sess.branch_id.to_u64()].row_count
+            let plan: ExplainPlan = if tbl == "balance_rollup" {
+                let is_pt: bool = tid.is_some() && aid.is_some()
+                let node: str = if is_pt { "IvmPointLookup(balance_rollup)" } else { "IvmScan(balance_rollup)" }
+                engine_explain(eng, sess.branch_id, node, is_pt, true, if is_pt { 1u64 } else { 64u64 })?
+            } else if tbl == "events" {
+                let is_idx: bool = tid.is_some() && aid.is_some()
+                let node: str = if is_idx { "CoWIndexScan(idx_tenant_account)" } else { "SeqScan(events)" }
+                engine_explain(eng, sess.branch_id, node, is_idx, false, if is_idx { 8u64 } else { row_cnt })?
+            } else {
+                engine_explain(eng, sess.branch_id, "ConstantEval", false, false, 1u64)?
             }
-            pos += 1u64
-            batch.push(EventRow { tenant_id, seq, account_id, delta })
+            let j: str = std.json.encode(plan)
+            QueryResult {
+                tag: "EXPLAIN",
+                columns: [QueryColumn { name: "QUERY PLAN", type_oid: OID_TEXT }],
+                rows: [[j]],
+            }
         }
-        if batch.len() == 1u64 {
-            let _ = engine_insert(mut eng, sess.branch_id, batch[0u64])?
-        } else if batch.len() > 1u64 {
-            let _ = engine_insert_batch(mut eng, sess.branch_id, batch.view_of())?
-        }
-        return QueryResult {
-            tag: "INSERT 0 ${batch.len()}",
-            columns: [],
-            rows: [],
-        }
-    }
+        .Select { items, from_table, where_expr, limit, contract, .. } => {
+            let .Some(tbl) = from_table else {
+                return exec_constant_select(mut eng, sess, items, arena, params)?
+            }
+            let tid: Option<u64> = .None
+            let aid: Option<u64> = .None
+            extract_builtin_filters(arena, where_expr, mut tid, mut aid)
+            let lim: u64 = match limit {
+                .Some(le) => {
+                    let v: i64 = eval_const_int_expr(arena, le, params)?
+                    if v < 0i64 { 0u64 } else { v.to_u64() }
+                }
+                .None => 0u64,
+            }
 
-    // EXPLAIN [FORMAT JSON] SELECT ...
-    if kw0 == "EXPLAIN" {
-        let sel_idx: u64 = 1u64
-        while sel_idx < tokens.len() && tok_upper(tokens, sel_idx) != "SELECT" {
-            sel_idx += 1u64
-        }
-        let sub: Vec<str> = tokens.slice(sel_idx, tokens.len())
-        let plan: ExplainPlan = plan_select(eng, sess.branch_id, sub)?
-        let j: str = std.json.encode(plan)
-        return QueryResult {
-            tag: "EXPLAIN",
-            columns: [QueryColumn { name: "QUERY PLAN", type_oid: 25i32 }],
-            rows: [[j]],
-        }
-    }
+            if tbl == "balance_rollup" {
+                if tid is .Some(t_id) && aid is .Some(a_id) {
+                    let st_opt: Option<RollupState> = engine_query_rollup(
+                        mut eng,
+                        sess.branch_id,
+                        AcctKey { tenant_id: t_id, account_id: a_id },
+                    )?
+                    let rows: Vec<Vec<str>> = []
+                    if st_opt is .Some(st) {
+                        rows.push(["$t_id", "$a_id", "${st.balance}", "${st.tx_count}"])
+                    }
+                    return QueryResult {
+                        tag: "SELECT ${rows.len()}",
+                        columns: [
+                            QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                            QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                            QueryColumn { name: "balance", type_oid: OID_INT8 },
+                            QueryColumn { name: "tx_count", type_oid: OID_INT8 },
+                        ],
+                        rows,
+                    }
+                }
+                let scanned: Vec<RollupRow> = engine_scan_rollups(mut eng, sess.branch_id, tid)?
+                let cap: u64 = if lim > 0u64 && lim < scanned.len() { lim } else { scanned.len() }
+                let rows: Vec<Vec<str>> = Vec.with_capacity(cap)
+                for i in 0..cap {
+                    let r: RollupRow = scanned[i]
+                    rows.push(["${r.key.tenant_id}", "${r.key.account_id}", "${r.state.balance}", "${r.state.tx_count}"])
+                }
+                return QueryResult {
+                    tag: "SELECT ${rows.len()}",
+                    columns: [
+                        QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "balance", type_oid: OID_INT8 },
+                        QueryColumn { name: "tx_count", type_oid: OID_INT8 },
+                    ],
+                    rows,
+                }
+            }
 
-    // SELECT ...
-    if kw0 == "SELECT" {
-        return exec_select(mut eng, sess, tokens)?
-    }
+            if tbl == "events" {
+                let evs: Vec<EventRow> = if tid is .Some(t_id) && aid is .Some(a_id) {
+                    engine_query_events_indexed(eng, sess.branch_id, AcctKey { tenant_id: t_id, account_id: a_id }, lim)?
+                } else {
+                    engine_scan_events(eng, sess.branch_id, tid, lim, contract)?
+                }
+                let rows: Vec<Vec<str>> = Vec.with_capacity(evs.len())
+                for i in 0..evs.len() {
+                    let e: EventRow = evs[i]
+                    rows.push(["${e.tenant_id}", "${e.seq}", "${e.account_id}", "${e.delta}"])
+                }
+                return QueryResult {
+                    tag: "SELECT ${rows.len()}",
+                    columns: [
+                        QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "seq", type_oid: OID_INT8 },
+                        QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                        QueryColumn { name: "delta", type_oid: OID_INT8 },
+                    ],
+                    rows,
+                }
+            }
 
-    fail SqlError {
-        sqlstate: "42601",
-        message: "unsupported SQL command: $kw0",
-        hint: "supported: DDL/DML on dynamic tables, vein.events, vein.balance_rollup, CREATE|USE|DROP BRANCH, SHOW BRANCHES|STATS, EXPLAIN",
+            // Temporary M1b fallback for pg_catalog / psql startup probes (replaced in M2a/M3)
+            QueryResult { tag: "SELECT 0", columns: [], rows: [] }
+        }
+        _ => fail SqlError { sqlstate: "42601", message: "unsupported SQL statement", hint: "" },
     }
 }
 
-fn exec_single_tokens(
+fn exec_single_stmt(
     mut eng: VeinEngine,
     mut sess: SessionState,
-    tokens: Vec<str>,
-) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SqlError } {
-    exec_single_tokens_raw(mut eng, mut sess, tokens) catch {
+    stmt: Stmt,
+    arena: ExprArena,
+    params: Vec<DynCell>,
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    exec_single_stmt_raw(mut eng, mut sess, stmt, arena, params) catch {
         EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
         EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
@@ -465,219 +537,77 @@ fn exec_single_tokens(
     }
 }
 
-struct ParsedSelect {
-    table: str
-    tenant_id: Option<u64>
-    account_id: Option<u64>
-    limit: u64
-    contract: PlanContract
-}
-
-fn parse_select_clauses(tokens: Vec<str>) -> ParsedSelect fails { SqlError } {
-    let table: str = ""
-    let tenant_id: Option<u64> = .None
-    let account_id: Option<u64> = .None
-    let limit: u64 = 0u64
-    let no_seq_scan: bool = false
-    let max_est_rows: u64 = 0u64
-
-    let i: u64 = 0u64
-    while i < tokens.len() {
-        let kw: str = tok_upper(tokens, i)
-        if kw == "FROM" && i + 1u64 < tokens.len() {
-            if i + 3u64 < tokens.len() && tokens[i + 2u64] == "." {
-                table = tok_upper(tokens, i + 3u64)
-                i += 4u64
-            } else {
-                table = tok_upper(tokens, i + 1u64)
-                i += 2u64
+fn needs_no_implicit_tx(stmts: Vec<Stmt>) -> bool {
+    for i in 0..stmts.len() {
+        match stmts[i] {
+            .Begin | .Commit | .Rollback | .CreateDatabase { .. } | .DropDatabase { .. } | .CreateBranch { .. } | .DropBranch { .. } | .UseBranch { .. } => {
+                return true
             }
-            continue
+            _ => (),
         }
-        if kw == "TENANT_ID" && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
-            tenant_id = .Some(parse_u64_tok(tokens[i + 2u64])?)
-            i += 3u64
-            continue
-        }
-        if kw == "ACCOUNT_ID" && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
-            account_id = .Some(parse_u64_tok(tokens[i + 2u64])?)
-            i += 3u64
-            continue
-        }
-        if kw == "LIMIT" && i + 1u64 < tokens.len() {
-            limit = parse_u64_tok(tokens[i + 1u64])?
-            i += 2u64
-            continue
-        }
-        if kw == "NO_SEQ_SCAN" {
-            no_seq_scan = true
-            i += 1u64
-            continue
-        }
-        if kw == "MAX_EST_ROWS" && i + 2u64 < tokens.len() && tokens[i + 1u64] == "=" {
-            max_est_rows = parse_u64_tok(tokens[i + 2u64])?
-            i += 3u64
-            continue
-        }
-        i += 1u64
     }
-
-    ParsedSelect {
-        table,
-        tenant_id,
-        account_id,
-        limit,
-        contract: PlanContract { no_seq_scan, max_est_rows },
-    }
+    false
 }
 
-fn plan_select(eng: VeinEngine, branch_id: u32, tokens: Vec<str>) -> ExplainPlan fails { SqlError } {
-    let p: ParsedSelect = parse_select_clauses(tokens)?
-    let row_cnt: u64 = eng.branches[branch_id.to_u64()].row_count
-    if p.table == "BALANCE_ROLLUP" {
-        let is_pt: bool = p.tenant_id.is_some() && p.account_id.is_some()
-        let node: str = if is_pt { "IvmPointLookup(balance_rollup)" } else { "IvmScan(balance_rollup)" }
-        let est: u64 = if is_pt { 1u64 } else { 64u64 }
-        return engine_explain(eng, branch_id, node, is_pt, true, est) catch {
-            e => fail map_engine_err(e),
-        }
-    }
-    if p.table == "EVENTS" {
-        let is_idx: bool = p.tenant_id.is_some() && p.account_id.is_some()
-        let node: str = if is_idx { "CoWIndexScan(idx_tenant_account)" } else { "SeqScan(events)" }
-        let est: u64 = if is_idx { 8u64 } else { row_cnt }
-        return engine_explain(eng, branch_id, node, is_idx, false, est) catch {
-            e => fail map_engine_err(e),
-        }
-    }
-    engine_explain(eng, branch_id, "ConstantEval", false, false, 1u64) catch {
-        e => fail map_engine_err(e),
-    }
-}
-
-fn exec_select(mut eng: VeinEngine, sess: SessionState, tokens: Vec<str>) -> QueryResult fails { SqlError } {
-    let kw1: str = tok_upper(tokens, 1u64)
-    if kw1 == "VERSION" {
-        return QueryResult {
-            tag: "SELECT 1",
-            columns: [QueryColumn { name: "version", type_oid: 25i32 }],
-            rows: [["vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)"]],
-        }
-    }
-    if kw1 == "CURRENT_DATABASE" || kw1 == "CURRENT_BRANCH" {
-        return QueryResult {
-            tag: "SELECT 1",
-            columns: [QueryColumn { name: "current_database", type_oid: 25i32 }],
-            rows: [[sess.branch_name.clone()]],
-        }
-    }
-    if kw1 == "1" && tokens.len() == 2u64 {
-        return QueryResult {
-            tag: "SELECT 1",
-            columns: [QueryColumn { name: "?column?", type_oid: 20i32 }],
-            rows: [["1"]],
-        }
-    }
-
-    let p: ParsedSelect = parse_select_clauses(tokens)?
-
-    if p.table == "BALANCE_ROLLUP" {
-        if p.tenant_id is .Some(tid) && p.account_id is .Some(aid) {
-            let st_opt: Option<RollupState> = engine_query_rollup(
-                mut eng,
-                sess.branch_id,
-                AcctKey { tenant_id: tid, account_id: aid },
-            ) catch { e => fail map_engine_err(e) }
-            let rows: Vec<Vec<str>> = []
-            if st_opt is .Some(st) {
-                rows.push(["$tid", "$aid", "${st.balance}", "${st.tx_count}"])
-            }
-            return QueryResult {
-                tag: "SELECT ${rows.len()}",
-                columns: [
-                    QueryColumn { name: "tenant_id", type_oid: 20i32 },
-                    QueryColumn { name: "account_id", type_oid: 20i32 },
-                    QueryColumn { name: "balance", type_oid: 20i32 },
-                    QueryColumn { name: "tx_count", type_oid: 20i32 },
-                ],
-                rows,
-            }
-        }
-        let scanned: Vec<RollupRow> = engine_scan_rollups(mut eng, sess.branch_id, p.tenant_id) catch {
-            e => fail map_engine_err(e),
-        }
-        let rows: Vec<Vec<str>> = []
-        let cap: u64 = if p.limit > 0u64 && p.limit < scanned.len() { p.limit } else { scanned.len() }
-        for i in 0..cap {
-            let r: RollupRow = scanned[i]
-            rows.push(["${r.key.tenant_id}", "${r.key.account_id}", "${r.state.balance}", "${r.state.tx_count}"])
-        }
-        return QueryResult {
-            tag: "SELECT ${rows.len()}",
-            columns: [
-                QueryColumn { name: "tenant_id", type_oid: 20i32 },
-                QueryColumn { name: "account_id", type_oid: 20i32 },
-                QueryColumn { name: "balance", type_oid: 20i32 },
-                QueryColumn { name: "tx_count", type_oid: 20i32 },
-            ],
-            rows,
-        }
-    }
-
-    if p.table == "EVENTS" {
-        let evs: Vec<EventRow> = if p.tenant_id is .Some(tid) && p.account_id is .Some(aid) {
-            engine_query_events_indexed(
-                eng,
-                sess.branch_id,
-                AcctKey { tenant_id: tid, account_id: aid },
-                p.limit,
-            ) catch { e => fail map_engine_err(e) }
-        } else {
-            engine_scan_events(
-                eng,
-                sess.branch_id,
-                p.tenant_id,
-                p.limit,
-                p.contract,
-            ) catch { e => fail map_engine_err(e) }
-        }
-        let rows: Vec<Vec<str>> = []
-        for i in 0..evs.len() {
-            let e: EventRow = evs[i]
-            rows.push(["${e.tenant_id}", "${e.seq}", "${e.account_id}", "${e.delta}"])
-        }
-        return QueryResult {
-            tag: "SELECT ${rows.len()}",
-            columns: [
-                QueryColumn { name: "tenant_id", type_oid: 20i32 },
-                QueryColumn { name: "seq", type_oid: 20i32 },
-                QueryColumn { name: "account_id", type_oid: 20i32 },
-                QueryColumn { name: "delta", type_oid: 20i32 },
-            ],
-            rows,
-        }
-    }
-
-    QueryResult {
-        tag: "SELECT 0",
-        columns: [],
-        rows: [],
-    }
-}
-
-/// Executes a SQL string with optional Extended Query `$1..$N` parameters.
-/// Marks explicit transactions `.Aborted` on error (except when already aborted).
-pub fn sql_exec_params(
+/// Executes already-parsed AST statements (used by both Simple Query scratch arena
+/// and Extended Query `PreparedStmt` cache with zero re-parsing!).
+pub fn sql_exec_parsed(
     mut eng: VeinEngine,
     mut sess: SessionState,
-    query: str,
+    stmts: Vec<Stmt>,
+    arena: ExprArena,
     params: Vec<DynCell>,
+    allow_implicit_tx: bool,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
-    if sess.tx_status != .Aborted {
-        let dyn_try: Option<QueryResult> = try {
-            ensure_session_branch(eng, mut sess)?
-            dyn_exec_sql(mut eng, mut sess, query, params)?
+    if stmts.len() == 0u64 { return [] }
+
+    // Multi-statement Simple Query runs inside an implicit transaction (rolls back on error!)
+    let use_implicit: bool = allow_implicit_tx
+        && stmts.len() > 1u64
+        && sess.tx_status == .Idle
+        && !needs_no_implicit_tx(stmts)
+
+    let implicit_tx_id: Option<u64> = .None
+    if use_implicit {
+        ensure_session_branch(eng, mut sess)?
+        let now_us: i64 = engine_alloc_now_us(mut eng)
+        let tid: u64 = engine_tx_begin(mut eng, sess.branch_id, now_us) catch {
+            e => fail map_engine_err(e),
+        }
+        sess.tx_status = .Active
+        sess.active_tx_id = .Some(tid)
+        sess.tx_now_us = now_us
+        implicit_tx_id = .Some(tid)
+    }
+
+    let results: Vec<QueryResult> = Vec.with_capacity(stmts.len())
+    for i in 0..stmts.len() {
+        let res: Result<QueryResult, SqlError> = try {
+            let r: QueryResult = exec_single_stmt(mut eng, mut sess, stmts[i], arena, params)?
+            Result.Ok(r)
         } catch {
+            SqlError { sqlstate, message, hint } => Result.Err(SqlError { sqlstate, message, hint }),
+            _ => ?,
+        }
+        match res {
+            .Ok(r) => results.push(move r),
+            .Err(se) => {
+                if implicit_tx_id is .Some(tid) {
+                    engine_tx_rollback(mut eng, tid)
+                    sess.tx_status = .Idle
+                    sess.active_tx_id = .None
+                } else if sess.tx_status == .Active {
+                    sess.tx_status = .Aborted
+                }
+                fail se
+            }
+        }
+    }
+
+    if implicit_tx_id is .Some(tid) {
+        sess.tx_status = .Idle
+        sess.active_tx_id = .None
+        engine_tx_commit(mut eng, tid) catch {
             EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
             EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
             EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
@@ -686,52 +616,48 @@ pub fn sql_exec_params(
             EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
             EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
             EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
-            SqlError { sqlstate, message, hint } => {
-                if sess.tx_status == .Active {
-                    sess.tx_status = .Aborted
-                }
-                fail SqlError { sqlstate, message, hint }
-            }
             _ => ?,
         }
-        if dyn_try is .Some(res) {
-            return [res]
-        }
     }
-    sql_exec(mut eng, mut sess, query) catch {
+    results
+}
+
+/// Parses and executes a SQL string using a caller-owned reusable `ExprArena`.
+pub fn sql_exec_with_arena(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    query: str,
+    params: Vec<DynCell>,
+    mut arena: ExprArena,
+    allow_implicit_tx: bool,
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    expr_arena_clear(mut arena)
+    let stmts: Vec<Stmt> = parse_sql_into(query, mut arena) catch {
         SqlError { sqlstate, message, hint } => {
             if sess.tx_status == .Active {
                 sess.tx_status = .Aborted
             }
             fail SqlError { sqlstate, message, hint }
         }
-        _ => ?,
     }
+    sql_exec_parsed(mut eng, mut sess, stmts, arena, params, allow_implicit_tx)?
 }
 
-/// Executes a SQL string (supporting `;`-separated statements) and returns
-/// the result of each non-empty statement.
+/// Convenience entry point for tests & callers without a persistent scratch arena.
+priv fn sql_exec_params(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    query: str,
+    params: Vec<DynCell>,
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let arena: ExprArena = expr_arena_with_capacity(32u64)
+    sql_exec_with_arena(mut eng, mut sess, query, params, mut arena, true)?
+}
+
 pub fn sql_exec(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
-) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, SqlError } {
-    let all_tokens: Vec<str> = tokenize_sql(query)
-    let results: Vec<QueryResult> = []
-    let cur: Vec<str> = []
-
-    for i in 0..all_tokens.len() {
-        if all_tokens[i] == ";" {
-            if cur.len() > 0u64 {
-                results.push(exec_single_tokens(mut eng, mut sess, cur.slice(0u64, cur.len()))?)
-                cur.clear()
-            }
-        } else {
-            cur.push(all_tokens[i].clone())
-        }
-    }
-    if cur.len() > 0u64 {
-        results.push(exec_single_tokens(mut eng, mut sess, cur)?)
-    }
-    results
+) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    sql_exec_params(mut eng, mut sess, query, [])?
 }

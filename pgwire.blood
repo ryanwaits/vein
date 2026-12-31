@@ -132,32 +132,50 @@ fn load_u16_be(data: [u8], off: u64) -> u16 {
     ((data[off].to_u16() << 8u16) | data[off + 1u64].to_u16())
 }
 
-fn count_sql_params(sql: str) -> u16 {
-    let max_n: u64 = 0u64
-    let n: u64 = sql.len()
-    let i: u64 = 0u64
-    let in_sq: bool = false
-    while i < n {
-        let b: u8 = sql.byte(i)
-        if b == '\'' {
-            in_sq = !in_sq
-            i += 1u64
-            continue
+const PG_MAX_PREPARED_STMTS: u64 = 1024u64
+
+struct PreparedEntry {
+    stmts: Vec<Stmt>
+    arena: ExprArena
+    max_param: u16
+}
+
+fn exec_parsed_under_lock(
+    shared_eng: std.sync.Mutex<VeinEngine>,
+    mut sess: SessionState,
+    stmts: Vec<Stmt>,
+    arena: ExprArena,
+    params: Vec<DynCell>,
+    allow_implicit_tx: bool,
+) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    shared_eng.with { mut eng =>
+        let r: Result<Vec<QueryResult>, SqlError> = try {
+            let v: Vec<QueryResult> = sql_exec_parsed(mut eng, mut sess, stmts, arena, params, allow_implicit_tx)?
+            Result.Ok(v)
+        } catch {
+            SqlError { sqlstate, message, hint } => Result.Err(SqlError { sqlstate, message, hint }),
+            _ => ?,
         }
-        if !in_sq && b == '$' && i + 1u64 < n && sql.byte(i + 1u64) >= '1' && sql.byte(i + 1u64) <= '9' {
-            let j: u64 = i + 1u64
-            let val: u64 = 0u64
-            while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
-                val = val * 10u64 + (sql.byte(j) - '0').to_u64()
-                j += 1u64
-            }
-            if val > max_n { max_n = val }
-            i = j
-            continue
-        }
-        i += 1u64
+        r
     }
-    max_n.to_u16()
+}
+
+fn exec_simple_under_lock(
+    shared_eng: std.sync.Mutex<VeinEngine>,
+    mut sess: SessionState,
+    query: str,
+    mut scratch_arena: ExprArena,
+) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    shared_eng.with { mut eng =>
+        let r: Result<Vec<QueryResult>, SqlError> = try {
+            let v: Vec<QueryResult> = sql_exec_with_arena(mut eng, mut sess, query, [], mut scratch_arena, true)?
+            Result.Ok(v)
+        } catch {
+            SqlError { sqlstate, message, hint } => Result.Err(SqlError { sqlstate, message, hint }),
+            _ => ?,
+        }
+        r
+    }
 }
 
 fn parse_bind_message(raw: [u8]) -> (str, Vec<DynCell>) {
@@ -216,24 +234,6 @@ fn parse_bind_message(raw: [u8]) -> (str, Vec<DynCell>) {
         }
     }
     (stmt_name, params)
-}
-
-fn exec_under_lock(
-    shared_eng: std.sync.Mutex<VeinEngine>,
-    mut sess: SessionState,
-    query: str,
-    params: Vec<DynCell>,
-) -> Result<Vec<QueryResult>, SqlError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    shared_eng.with { mut eng =>
-        let r: Result<Vec<QueryResult>, SqlError> = try {
-            let v: Vec<QueryResult> = sql_exec_params(mut eng, mut sess, query, params)?
-            Result.Ok(v)
-        } catch {
-            SqlError { sqlstate, message, hint } => Result.Err(SqlError { sqlstate, message, hint }),
-            _ => ?,
-        }
-        r
-    }
 }
 
 fn handle_pg_connection(
@@ -327,10 +327,12 @@ fn handle_pg_connection(
     write_ready(mut out, sess.tx_status)
     std.sys.Net.send(fd, out.view_of())?
 
-    // 2. Main PG Wire v3 Query Loop
-    let prepared: Map<str, str> = Map.new()
+    // 2. Main PG Wire v3 Query Loop (SecureMap PreparedStmt AST cache + reusable Simple Query arena)
+    let prepared: std.SecureMap<str, PreparedEntry> = std.SecureMap.new()?
+    let scratch_arena: ExprArena = expr_arena_with_capacity(64u64)
     let bound_stmt: str = ""
     let bound_params: Vec<DynCell> = []
+    let skip_until_sync: bool = false
     out.clear()
 
     while true {
@@ -346,9 +348,22 @@ fn handle_pg_connection(
 
         if tag == 'X' {
             break
+        } else if tag == 'S' {
+            skip_until_sync = false
+            write_ready(mut out, sess.tx_status)
+            std.sys.Net.send(fd, out.view_of())?
+            out.clear()
+        } else if tag == 'H' {
+            if !out.is_empty() {
+                std.sys.Net.send(fd, out.view_of())?
+                out.clear()
+            }
+        } else if skip_until_sync && (tag == 'P' || tag == 'B' || tag == 'D' || tag == 'E' || tag == 'C') {
+            continue
         } else if tag == 'Q' {
+            skip_until_sync = false
             let query: str = cstr_from_slice(body.view_of())
-            let exec_res: Result<Vec<QueryResult>, SqlError> = exec_under_lock(shared_eng, mut sess, query, [])?
+            let exec_res: Result<Vec<QueryResult>, SqlError> = exec_simple_under_lock(shared_eng, mut sess, query, mut scratch_arena)?
             match exec_res {
                 .Ok(list) => {
                     if list.len() == 0u64 {
@@ -372,9 +387,25 @@ fn handle_pg_connection(
             let sname: str = cstr_from_slice(raw)
             let qoff: u64 = sname.len() + 1u64
             let qstr: str = if qoff < raw.len { cstr_from_slice(raw[qoff..raw.len]) } else { "" }
-            prepared.insert(sname, qstr)
-            let empty = std.bytes.Bytes.new()
-            push_pg_frame(mut out, '1', empty.view_of())
+            if prepared.len() >= PG_MAX_PREPARED_STMTS && !prepared.contains(sname) {
+                skip_until_sync = true
+                write_error(mut out, "53200", "prepared statement cache limit (1024) exceeded", "close unused statements")
+                continue
+            }
+            let parsed_res: Result<ParsedScript, SqlError> = try parse_sql(qstr)
+            match parsed_res {
+                .Ok(ps) => {
+                    let mp: u16 = lex_max_param(qstr)
+                    prepared.insert(sname, PreparedEntry { stmts: ps.stmts, arena: ps.arena, max_param: mp })
+                    let empty = std.bytes.Bytes.new()
+                    push_pg_frame(mut out, '1', empty.view_of())
+                }
+                .Err(se) => {
+                    skip_until_sync = true
+                    if sess.tx_status == .Active { sess.tx_status = .Aborted }
+                    write_error(mut out, se.sqlstate, se.message, se.hint)
+                }
+            }
         } else if tag == 'B' {
             let (sname, params) = parse_bind_message(body.view_of())
             bound_stmt = sname
@@ -386,8 +417,10 @@ fn handle_pg_connection(
             let kind: u8 = if raw.len > 0u64 { raw[0u64] } else { 'P' }
             if kind == 'S' {
                 let sname: str = if raw.len > 1u64 { cstr_from_slice(raw[1u64..raw.len]) } else { "" }
-                let qstr: str = prepared.lookup(sname) ?? ""
-                let nparams: u16 = count_sql_params(qstr)
+                let nparams: u16 = match prepared.get_view(sname) {
+                    .Some(entry) => entry.max_param,
+                    .None => 0u16,
+                }
                 let pd = std.bytes.Bytes.new()
                 pd.push_u16_be(nparams)
                 for _ in 0..nparams.to_u64() {
@@ -398,30 +431,41 @@ fn handle_pg_connection(
             let empty = std.bytes.Bytes.new()
             push_pg_frame(mut out, 'n', empty.view_of())
         } else if tag == 'E' {
-            let qstr: str = prepared.lookup(bound_stmt) ?? ""
-            let exec_res: Result<Vec<QueryResult>, SqlError> = exec_under_lock(shared_eng, mut sess, qstr, bound_params)?
-            match exec_res {
-                .Ok(list) => {
-                    for i in 0..list.len() {
-                        write_query_result(mut out, list[i])
+            match prepared.get_view(bound_stmt) {
+                .Some(entry) => {
+                    let exec_res: Result<Vec<QueryResult>, SqlError> = exec_parsed_under_lock(
+                        shared_eng,
+                        mut sess,
+                        entry.stmts,
+                        entry.arena,
+                        bound_params,
+                        false,
+                    )?
+                    match exec_res {
+                        .Ok(list) => {
+                            for i in 0..list.len() {
+                                write_query_result(mut out, list[i])
+                            }
+                        }
+                        .Err(se) => {
+                            skip_until_sync = true
+                            write_error(mut out, se.sqlstate, se.message, se.hint)
+                        }
                     }
                 }
-                .Err(se) => {
-                    write_error(mut out, se.sqlstate, se.message, se.hint)
+                .None => {
+                    skip_until_sync = true
+                    write_error(mut out, "26000", "prepared statement '$bound_stmt' does not exist", "")
                 }
             }
         } else if tag == 'C' {
+            let raw: [u8] = body.view_of()
+            if raw.len > 1u64 && raw[0u64] == 'S' {
+                let sname: str = cstr_from_slice(raw[1u64..raw.len])
+                let _ = prepared.remove(sname)
+            }
             let empty = std.bytes.Bytes.new()
             push_pg_frame(mut out, '3', empty.view_of())
-        } else if tag == 'H' {
-            if !out.is_empty() {
-                std.sys.Net.send(fd, out.view_of())?
-                out.clear()
-            }
-        } else if tag == 'S' {
-            write_ready(mut out, sess.tx_status)
-            std.sys.Net.send(fd, out.view_of())?
-            out.clear()
         }
     }
 }

@@ -1,12 +1,25 @@
 namespace vein
 
+// ===========================================================================
+// Vein M1b AST Expression Evaluator & Dynamic Table Executor (dyn_table.blood)
+// - Evaluates flat ExprArena AST with SQL 3-Valued Logic (TriBool) & typed DynVal ops
+// - Zero string-splitting SQL parsing; zero per-row dyn_table_clone
+// - User tables resolve strictly before built-in vein.events / vein.balance_rollup
+// ===========================================================================
+
 /// PostgreSQL type OIDs recognized by `postgres.js`, `bun SQL`, and `psql`.
 pub const OID_BOOL: i32 = 16i32
 pub const OID_BYTEA: i32 = 17i32
 pub const OID_INT8: i32 = 20i32
+pub const OID_INT2: i32 = 21i32
 pub const OID_INT4: i32 = 23i32
 pub const OID_TEXT: i32 = 25i32
+pub const OID_OID: i32 = 26i32
+pub const OID_FLOAT8: i32 = 701i32
+pub const OID_VARCHAR: i32 = 1043i32
+pub const OID_TIMESTAMP: i32 = 1114i32
 pub const OID_TIMESTAMPTZ: i32 = 1184i32
+pub const OID_NUMERIC: i32 = 1700i32
 pub const OID_UUID: i32 = 2950i32
 pub const OID_JSONB: i32 = 3802i32
 
@@ -30,205 +43,145 @@ pub fn cell_val(s: str) -> DynCell {
     DynCell { is_null: false, text: s.clone() }
 }
 
-fn eval_default_val(col: DynColDef, now_us: i64, mut uuid_nonce: u64) -> DynVal needs { std.sys.Random } {
-    if col.default_kind == DEF_GEN_UUID {
-        let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
-        return .Uuid(hi, lo)
-    }
-    if col.default_kind == DEF_NOW {
-        return .TimestampUs(now_us)
-    }
-    if col.default_kind == DEF_LITERAL {
-        return dyn_val_from_cell(cell_val(col.default_lit), col.type_oid)
-    }
-    .Null
-}
+// ---------------------------------------------------------------------------
+// 1. Typed DynVal Comparisons, Casts, LIKE/ILIKE & SQL 3VL Evaluator
+// ---------------------------------------------------------------------------
 
-fn parse_type_oid(tok_up: str) -> i32 {
-    if tok_up == "UUID" { return OID_UUID }
-    if tok_up == "TIMESTAMPTZ" || tok_up == "TIMESTAMP" { return OID_TIMESTAMPTZ }
-    if tok_up == "BIGINT" || tok_up == "INT8" || tok_up == "BIGSERIAL" { return OID_INT8 }
-    if tok_up == "INT" || tok_up == "INTEGER" || tok_up == "INT4" || tok_up == "SERIAL" { return OID_INT4 }
-    if tok_up == "BOOL" || tok_up == "BOOLEAN" { return OID_BOOL }
-    if tok_up == "JSONB" || tok_up == "JSON" { return OID_JSONB }
-    if tok_up == "BYTEA" { return OID_BYTEA }
-    OID_TEXT
-}
-
-/// SQL token for M1a dynamic SQL (replaced by pure arena AST/Pratt parser in M1b).
-pub struct SqlTok {
-    pub text: str
-    pub is_str: bool
-    pub is_ident: bool
-}
-
-fn is_dyn_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
-}
-
-fn is_dyn_ident_cont(b: u8) -> bool {
-    is_dyn_ident_start(b) || (b >= '0' && b <= '9')
-}
-
-pub fn dyn_tokenize(raw: str) -> Vec<SqlTok> {
-    let out: Vec<SqlTok> = []
-    let n: u64 = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = raw.byte(i)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            i += 1u64
-            continue
+pub fn dyn_val_to_tribool(v: DynVal) -> TriBool {
+    match v {
+        .Null => .Unknown,
+        .Bool(b) => if b { .True } else { .False },
+        .Int(n) => if n != 0i64 { .True } else { .False },
+        .Text(s) => {
+            let lo: str = std.text.ascii_lower_str(s)
+            if lo == "t" || lo == "true" || lo == "1" || lo == "yes" || lo == "on" { .True } else { .False }
         }
-        if b == '-' && i + 1u64 < n && raw.byte(i + 1u64) == '-' {
-            while i < n && raw.byte(i) != '\n' { i += 1u64 }
-            continue
+        _ => .False,
+    }
+}
+
+pub fn tribool_to_dyn_val(tb: TriBool) -> DynVal {
+    match tb {
+        .True => .Bool(true),
+        .False => .Bool(false),
+        .Unknown => .Null,
+    }
+}
+
+fn dyn_val_as_i64(v: DynVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Text(s) => try std.num.parse_i64(s),
+        _ => .None,
+    }
+}
+
+/// Type-aware comparison returning `-1`, `0`, `1`, or `.None` if either side is `Null`.
+pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
+    if (a is .Null) || (b is .Null) { return .None }
+    match a {
+        .Int(x) => {
+            if dyn_val_as_i64(b) is .Some(y) {
+                if x < y { return .Some(-1i32) }
+                if x > y { return .Some(1i32) }
+                return .Some(0i32)
+            }
         }
-        if b == '\'' {
-            i += 1u64
-            let buf = std.bytes.Bytes.new()
-            while i < n {
-                if raw.byte(i) == '\'' {
-                    if i + 1u64 < n && raw.byte(i + 1u64) == '\'' {
-                        buf.push_byte('\'')
-                        i += 2u64
-                        continue
-                    }
-                    i += 1u64
-                    break
+        .TimestampUs(x) => match b {
+            .TimestampUs(y) => {
+                if x < y { return .Some(-1i32) }
+                if x > y { return .Some(1i32) }
+                return .Some(0i32)
+            }
+            .Text(s) => {
+                if dyn_val_from_cell(cell_val(s), 1184u32) is .TimestampUs(y) {
+                    if x < y { return .Some(-1i32) }
+                    if x > y { return .Some(1i32) }
+                    return .Some(0i32)
                 }
-                buf.push_byte(raw.byte(i))
-                i += 1u64
             }
-            let s: str = (try buf.to_str()).ok() ?? ""
-            out.push(SqlTok { text: s, is_str: true, is_ident: false })
-            continue
-        }
-        if b == '"' {
-            i += 1u64
-            let buf = std.bytes.Bytes.new()
-            while i < n {
-                if raw.byte(i) == '"' {
-                    if i + 1u64 < n && raw.byte(i + 1u64) == '"' {
-                        buf.push_byte('"')
-                        i += 2u64
-                        continue
-                    }
-                    i += 1u64
-                    break
+            _ => (),
+        },
+        .Bool(x) => match b {
+            .Bool(y) => {
+                if x == y { return .Some(0i32) }
+                return .Some(if !x { -1i32 } else { 1i32 })
+            }
+            .Text(_) => {
+                let tb: TriBool = dyn_val_to_tribool(b)
+                if tb != .Unknown {
+                    let y: bool = tb == .True
+                    if x == y { return .Some(0i32) }
+                    return .Some(if !x { -1i32 } else { 1i32 })
                 }
-                buf.push_byte(raw.byte(i))
-                i += 1u64
             }
-            let s: str = (try buf.to_str()).ok() ?? ""
-            out.push(SqlTok { text: s, is_str: false, is_ident: true })
-            continue
-        }
-        if i + 1u64 < n {
-            let b2: u8 = raw.byte(i + 1u64)
-            if (b == '!' && b2 == '=')
-                || (b == '<' && b2 == '>')
-                || (b == '<' && b2 == '=')
-                || (b == '>' && b2 == '=')
-                || (b == ':' && b2 == ':')
-            {
-                out.push(SqlTok { text: raw[i..(i + 2u64)].clone(), is_str: false, is_ident: false })
-                i += 2u64
-                continue
+            _ => (),
+        },
+        .Uuid(hi1, lo1) => match b {
+            .Uuid(hi2, lo2) => {
+                if hi1 < hi2 { return .Some(-1i32) }
+                if hi1 > hi2 { return .Some(1i32) }
+                if lo1 < lo2 { return .Some(-1i32) }
+                if lo1 > lo2 { return .Some(1i32) }
+                return .Some(0i32)
             }
-        }
-        if (b >= '0' && b <= '9') || (b == '-' && i + 1u64 < n && raw.byte(i + 1u64) >= '0' && raw.byte(i + 1u64) <= '9') {
-            let start: u64 = i
-            i += 1u64
-            while i < n && ((raw.byte(i) >= '0' && raw.byte(i) <= '9') || raw.byte(i) == '.') {
-                i += 1u64
+            .Text(s) => {
+                if parse_uuid_u64s(s) is .Some((hi2, lo2)) {
+                    if hi1 < hi2 { return .Some(-1i32) }
+                    if hi1 > hi2 { return .Some(1i32) }
+                    if lo1 < lo2 { return .Some(-1i32) }
+                    if lo1 > lo2 { return .Some(1i32) }
+                    return .Some(0i32)
+                }
             }
-            out.push(SqlTok { text: raw[start..i].clone(), is_str: false, is_ident: false })
-            continue
-        }
-        if is_dyn_ident_start(b) {
-            let start: u64 = i
-            i += 1u64
-            while i < n && is_dyn_ident_cont(raw.byte(i)) {
-                i += 1u64
-            }
-            out.push(SqlTok { text: raw[start..i].clone(), is_str: false, is_ident: false })
-            continue
-        }
-        out.push(SqlTok { text: raw[i..(i + 1u64)].clone(), is_str: false, is_ident: false })
-        i += 1u64
+            _ => (),
+        },
+        _ => (),
     }
-    out
+    // Symmetric Int/Timestamp/Uuid check when RHS is typed and LHS is Text
+    if b is .Int(_) {
+        if dyn_val_as_i64(a) is .Some(_) {
+            if dyn_val_cmp(b, a) is .Some(c) { return .Some(-c) }
+        }
+    }
+    if (b is .TimestampUs(_)) || (b is .Uuid(_, _)) || (b is .Bool(_)) {
+        if a is .Text(_) {
+            if dyn_val_cmp(b, a) is .Some(c) { return .Some(-c) }
+        }
+    }
+    let ca: DynCell = dyn_val_to_cell(a)
+    let cb: DynCell = dyn_val_to_cell(b)
+    if ca.text == cb.text { return .Some(0i32) }
+    if ca.text < cb.text { .Some(-1i32) } else { .Some(1i32) }
 }
 
-fn dtok_up(toks: Vec<SqlTok>, idx: u64) -> str {
-    if idx >= toks.len() { return "" }
-    if toks[idx].is_str || toks[idx].is_ident { return toks[idx].text.clone() }
-    let s: str = toks[idx].text
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if c >= 'a' && c <= 'z' { b.push_byte(c - 32u8) } else { b.push_byte(c) }
-    }
-    (try b.to_str()).ok() ?? s.clone()
-}
-
-fn skip_type_casts(toks: Vec<SqlTok>, pos_in: u64) -> u64 {
-    let pos: u64 = pos_in
-    while pos + 1u64 < toks.len() && toks[pos].text == "::" {
-        pos += 2u64
-        if pos + 1u64 < toks.len() && toks[pos].text == "[" && toks[pos + 1u64].text == "]" {
-            pos += 2u64
+fn sql_like_match(text: str, pat: str, case_insensitive: bool) -> bool {
+    let t: str = if case_insensitive { std.text.ascii_lower_str(text) } else { text.clone() }
+    let p: str = if case_insensitive { std.text.ascii_lower_str(pat) } else { pat.clone() }
+    let ti: u64 = 0u64
+    let pi: u64 = 0u64
+    let star_p: u64 = 0xFFFF_FFFFu64
+    let star_t: u64 = 0u64
+    while ti < t.len() {
+        if pi < p.len() && (p.byte(pi) == '_' || p.byte(pi) == t.byte(ti)) {
+            ti += 1u64
+            pi += 1u64
+        } else if pi < p.len() && p.byte(pi) == '%' {
+            star_p = pi
+            star_t = ti
+            pi += 1u64
+        } else if star_p != 0xFFFF_FFFFu64 {
+            pi = star_p + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
         }
     }
-    pos
-}
-
-/// Evaluates a scalar value expression using local `now_us`, `uuid_nonce` + `std.sys.Random` (never borrows `mut eng`!).
-fn eval_value_expr(
-    now_us: i64,
-    mut uuid_nonce: u64,
-    toks: Vec<SqlTok>,
-    pos_in: u64,
-    params: Vec<DynCell>,
-) -> (DynCell, u64) needs { std.sys.Random } fails { SqlError } {
-    let pos: u64 = pos_in
-    if pos >= toks.len() {
-        fail SqlError { sqlstate: "42601", message: "unexpected end of value expression", hint: "" }
+    while pi < p.len() && p.byte(pi) == '%' {
+        pi += 1u64
     }
-    let tk = toks[pos]
-    let up: str = dtok_up(toks, pos)
-
-    if !tk.is_str && !tk.is_ident && tk.text.len() >= 2u64 && tk.text.byte(0u64) == '$' {
-        let idx_str: str = tk.text[1u64..tk.text.len()].clone()
-        let p_num: u64 = (try std.num.parse_u64(idx_str)).ok() ?? 0u64
-        if p_num == 0u64 || p_num > params.len() {
-            fail SqlError { sqlstate: "08P01", message: "parameter ${tk.text} out of range", hint: "" }
-        }
-        let val: DynCell = params[p_num - 1u64]
-        let next: u64 = skip_type_casts(toks, pos + 1u64)
-        return (DynCell { is_null: val.is_null, text: val.text.clone() }, next)
-    }
-
-    if !tk.is_str && !tk.is_ident && up == "NULL" {
-        return (cell_null(), skip_type_casts(toks, pos + 1u64))
-    }
-    if !tk.is_str && !tk.is_ident && (up == "TRUE" || up == "FALSE") {
-        let bval: str = if up == "TRUE" { "t" } else { "f" }
-        return (cell_val(bval), skip_type_casts(toks, pos + 1u64))
-    }
-    if !tk.is_str && !tk.is_ident && up == "CURRENT_TIMESTAMP" {
-        return (cell_val(format_pg_timestamp_us(now_us)), skip_type_casts(toks, pos + 1u64))
-    }
-    if !tk.is_str && !tk.is_ident && up == "NOW" && pos + 2u64 < toks.len() && toks[pos + 1u64].text == "(" && toks[pos + 2u64].text == ")" {
-        return (cell_val(format_pg_timestamp_us(now_us)), skip_type_casts(toks, pos + 3u64))
-    }
-    if !tk.is_str && !tk.is_ident && up == "GEN_RANDOM_UUID" && pos + 2u64 < toks.len() && toks[pos + 1u64].text == "(" && toks[pos + 2u64].text == ")" {
-        let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
-        return (cell_val(format_uuid_u64s(hi, lo)), skip_type_casts(toks, pos + 3u64))
-    }
-    let next: u64 = skip_type_casts(toks, pos + 1u64)
-    (cell_val(tk.text), next)
+    pi == p.len()
 }
 
 fn parse_pg_array_text(raw: str) -> Vec<str> {
@@ -274,31 +227,53 @@ fn parse_pg_array_text(raw: str) -> Vec<str> {
     out
 }
 
-fn sql_like_match(text: str, pat: str) -> bool {
-    let ti: u64 = 0u64
-    let pi: u64 = 0u64
-    let star_p: u64 = 0xFFFF_FFFFu64
-    let star_t: u64 = 0u64
-    while ti < text.len() {
-        if pi < pat.len() && (pat.byte(pi) == '_' || pat.byte(pi) == text.byte(ti)) {
-            ti += 1u64
-            pi += 1u64
-        } else if pi < pat.len() && pat.byte(pi) == '%' {
-            star_p = pi
-            star_t = ti
-            pi += 1u64
-        } else if star_p != 0xFFFF_FFFFu64 {
-            pi = star_p + 1u64
-            star_t += 1u64
-            ti = star_t
-        } else {
-            return false
+fn cast_dyn_val(v: DynVal, target_oid: u32) -> DynVal {
+    if v is .Null { return .Null }
+    if target_oid == 25u32 || target_oid == 1043u32 {
+        return .Text(dyn_val_to_cell(v).text)
+    }
+    if target_oid == 16u32 {
+        let tb: TriBool = dyn_val_to_tribool(v)
+        return tribool_to_dyn_val(tb)
+    }
+    if target_oid == 20u32 || target_oid == 23u32 || target_oid == 21u32 || target_oid == 26u32 {
+        if dyn_val_as_i64(v) is .Some(n) { return .Int(n) }
+        return dyn_val_clone(v)
+    }
+    if target_oid == 2950u32 || target_oid == 1184u32 || target_oid == 1114u32 || target_oid == 3802u32 {
+        return dyn_val_from_cell(dyn_val_to_cell(v), target_oid)
+    }
+    dyn_val_clone(v)
+}
+
+fn eval_cmp_op(op: BinOp, a: DynVal, b: DynVal) -> TriBool {
+    if op == .IsDistinctFrom {
+        if (a is .Null) && (b is .Null) { return .False }
+        if (a is .Null) || (b is .Null) { return .True }
+        return match dyn_val_cmp(a, b) {
+            .Some(0i32) => .False,
+            _ => .True,
         }
     }
-    while pi < pat.len() && pat.byte(pi) == '%' {
-        pi += 1u64
+    if op == .IsNotDistinctFrom {
+        if (a is .Null) && (b is .Null) { return .True }
+        if (a is .Null) || (b is .Null) { return .False }
+        return match dyn_val_cmp(a, b) {
+            .Some(0i32) => .True,
+            _ => .False,
+        }
     }
-    pi == pat.len()
+    let .Some(c) = dyn_val_cmp(a, b) else { return .Unknown }
+    let ok: bool = match op {
+        .Eq => c == 0i32,
+        .Neq => c != 0i32,
+        .Lt => c < 0i32,
+        .Lte => c <= 0i32,
+        .Gt => c > 0i32,
+        .Gte => c >= 0i32,
+        _ => false,
+    }
+    if ok { .True } else { .False }
 }
 
 fn schema_find_col(sch: TableSchema, name: str) -> Option<u64> {
@@ -309,191 +284,375 @@ fn schema_find_col(sch: TableSchema, name: str) -> Option<u64> {
     }
 }
 
-/// Evaluates WHERE directly against immutable RowStore slots (ZERO table/row cloning!).
-fn eval_where_or(
+/// Evaluates an AST expression node in `arena` against an optional row in `ds`.
+/// Zero table/row cloning; supports SQL 3VL (`TriBool`), typed comparisons, casts,
+/// arithmetic, `CASE`, `COALESCE`, `NULLIF`, `LEAST`, `GREATEST`, `LIKE`/`ILIKE`, `= ANY($n)`.
+pub fn eval_expr_ast(
+    arena: ExprArena,
+    eid: ExprId,
     ds: DynStore,
     schema_id: u32,
     row_slot: u32,
+    has_row: bool,
     now_us: i64,
     mut uuid_nonce: u64,
-    toks: Vec<SqlTok>,
-    pos_in: u64,
-    end: u64,
     params: Vec<DynCell>,
-) -> (bool, u64) needs { std.sys.Random } fails { SqlError } {
-    let pos: u64 = pos_in
-    let (res, next_p) = eval_where_and(ds, schema_id, row_slot, now_us, mut uuid_nonce, toks, pos, end, params)?
-    pos = next_p
-    let acc: bool = res
-    while pos < end && dtok_up(toks, pos) == "OR" {
-        let (rhs, np2) = eval_where_and(ds, schema_id, row_slot, now_us, mut uuid_nonce, toks, pos + 1u64, end, params)?
-        acc = acc || rhs
-        pos = np2
-    }
-    (acc, pos)
-}
-
-fn eval_where_and(
-    ds: DynStore,
-    schema_id: u32,
-    row_slot: u32,
-    now_us: i64,
-    mut uuid_nonce: u64,
-    toks: Vec<SqlTok>,
-    pos_in: u64,
-    end: u64,
-    params: Vec<DynCell>,
-) -> (bool, u64) needs { std.sys.Random } fails { SqlError } {
-    let pos: u64 = pos_in
-    let (res, next_p) = eval_where_atom(ds, schema_id, row_slot, now_us, mut uuid_nonce, toks, pos, end, params)?
-    pos = next_p
-    let acc: bool = res
-    while pos < end && dtok_up(toks, pos) == "AND" {
-        let (rhs, np2) = eval_where_atom(ds, schema_id, row_slot, now_us, mut uuid_nonce, toks, pos + 1u64, end, params)?
-        acc = acc && rhs
-        pos = np2
-    }
-    (acc, pos)
-}
-
-fn eval_where_atom(
-    ds: DynStore,
-    schema_id: u32,
-    row_slot: u32,
-    now_us: i64,
-    mut uuid_nonce: u64,
-    toks: Vec<SqlTok>,
-    pos_in: u64,
-    end: u64,
-    params: Vec<DynCell>,
-) -> (bool, u64) needs { std.sys.Random } fails { SqlError } {
-    let pos: u64 = pos_in
-    if pos >= end {
-        return (true, pos)
-    }
-    if toks[pos].text == "(" {
-        let (inner, np) = eval_where_or(ds, schema_id, row_slot, now_us, mut uuid_nonce, toks, pos + 1u64, end, params)?
-        let close_pos: u64 = if np < end && toks[np].text == ")" { np + 1u64 } else { np }
-        return (inner, close_pos)
-    }
-    let col_name: str = toks[pos].text.clone()
-    pos += 1u64
-    if pos + 1u64 < end && toks[pos].text == "." {
-        col_name = toks[pos + 1u64].text.clone()
-        pos += 2u64
-    }
-    pos = skip_type_casts(toks, pos)
-    let .Some(ci) = schema_find_col(ds.schemas[schema_id.to_u64()], col_name) else {
-        fail SqlError { sqlstate: "42703", message: "column '$col_name' does not exist", hint: "" }
-    }
-    let lhs_val: DynVal = dyn_row_cell_val(ds, schema_id, row_slot, ci)
-    let lhs: DynCell = dyn_val_to_cell(lhs_val)
-    if pos >= end {
-        return (!lhs.is_null, pos)
-    }
-    let op_up: str = dtok_up(toks, pos)
-
-    if op_up == "IS" {
-        pos += 1u64
-        let neg: bool = false
-        if pos < end && dtok_up(toks, pos) == "NOT" {
-            neg = true
-            pos += 1u64
-        }
-        if pos < end && dtok_up(toks, pos) == "NULL" {
-            pos += 1u64
-        }
-        let m: bool = if neg { !lhs.is_null } else { lhs.is_null }
-        return (m, pos)
-    }
-
-    if op_up == "IN" {
-        pos += 1u64
-        if pos < end && toks[pos].text == "(" { pos += 1u64 }
-        let matched: bool = false
-        while pos < end && toks[pos].text != ")" {
-            let (v, np) = eval_value_expr(now_us, mut uuid_nonce, toks, pos, params)?
-            if !lhs.is_null && !v.is_null && lhs.text == v.text {
-                matched = true
+) -> DynVal needs { std.sys.Random } fails { SqlError } {
+    let node: ExprNode = arena.nodes[eid.idx.to_u64()]
+    match node {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(s) => .Text(s.clone()),
+        .Str(s) => .Text(s.clone()),
+        .Param(pnum) => {
+            if pnum == 0u32 || pnum.to_u64() > params.len() {
+                fail SqlError { sqlstate: "08P01", message: "parameter $$$pnum out of range", hint: "" }
             }
-            pos = np
-            if pos < end && toks[pos].text == "," { pos += 1u64 }
+            let c: DynCell = params[pnum.to_u64() - 1u64]
+            if c.is_null { .Null } else { .Text(c.text.clone()) }
         }
-        if pos < end && toks[pos].text == ")" { pos += 1u64 }
-        return (matched, pos)
-    }
-
-    if op_up == "LIKE" {
-        let (v, np) = eval_value_expr(now_us, mut uuid_nonce, toks, pos + 1u64, params)?
-        let matched: bool = !lhs.is_null && !v.is_null && sql_like_match(lhs.text, v.text)
-        return (matched, np)
-    }
-
-    if toks[pos].text == "=" || toks[pos].text == "!=" || toks[pos].text == "<>" {
-        let is_eq: bool = toks[pos].text == "="
-        pos += 1u64
-        if is_eq && pos < end && dtok_up(toks, pos) == "ANY" {
-            pos += 1u64
-            if pos < end && toks[pos].text == "(" { pos += 1u64 }
-            let (arr_cell, np) = eval_value_expr(now_us, mut uuid_nonce, toks, pos, params)?
-            pos = np
-            if pos < end && toks[pos].text == ")" { pos += 1u64 }
-            if lhs.is_null || arr_cell.is_null {
-                return (false, pos)
+        .Column { name, .. } => {
+            if !has_row {
+                fail SqlError { sqlstate: "42703", message: "column '$name' cannot be resolved without FROM", hint: "" }
             }
-            let elems: Vec<str> = parse_pg_array_text(arr_cell.text)
+            let .Some(ci) = schema_find_col(ds.schemas[schema_id.to_u64()], name) else {
+                fail SqlError { sqlstate: "42703", message: "column '$name' does not exist", hint: "" }
+            }
+            dyn_row_cell_val(ds, schema_id, row_slot, ci)
+        }
+        .Unary { op, expr } => {
+            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            match op {
+                .Not => tribool_to_dyn_val(tri_not(dyn_val_to_tribool(v))),
+                .Pos => v,
+                .Neg => {
+                    if v is .Null { return .Null }
+                    let .Some(n) = dyn_val_as_i64(v) else {
+                        fail SqlError { sqlstate: "22P02", message: "unary '-' requires numeric operand", hint: "" }
+                    }
+                    .Int(-n)
+                }
+            }
+        }
+        .IsNull { expr, negated } => {
+            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let is_n: bool = v is .Null
+            .Bool(if negated { !is_n } else { is_n })
+        }
+        .Cast { expr, target } => {
+            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            cast_dyn_val(v, target.oid)
+        }
+        .Binary { op, left, right } => {
+            // Short-circuit 3VL AND / OR
+            if op == .And {
+                let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let lt: TriBool = dyn_val_to_tribool(lv)
+                if lt == .False { return .Bool(false) }
+                let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                return tribool_to_dyn_val(tri_and(lt, dyn_val_to_tribool(rv)))
+            }
+            if op == .Or {
+                let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let lt: TriBool = dyn_val_to_tribool(lv)
+                if lt == .True { return .Bool(true) }
+                let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                return tribool_to_dyn_val(tri_or(lt, dyn_val_to_tribool(rv)))
+            }
+            let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            match op {
+                .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .IsDistinctFrom | .IsNotDistinctFrom => {
+                    tribool_to_dyn_val(eval_cmp_op(op, lv, rv))
+                }
+                .Like | .ILike | .NotLike | .NotILike => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let ci: bool = op == .ILike || op == .NotILike
+                    let m: bool = sql_like_match(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text, ci)
+                    let neg: bool = op == .NotLike || op == .NotILike
+                    .Bool(if neg { !m } else { m })
+                }
+                .Concat => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let ls: str = dyn_val_to_cell(lv).text
+                    let rs: str = dyn_val_to_cell(rv).text
+                    .Text("$ls$rs")
+                }
+                .Add | .Sub | .Mul | .Div | .Mod => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let .Some(a) = dyn_val_as_i64(lv) else {
+                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
+                    }
+                    let .Some(b) = dyn_val_as_i64(rv) else {
+                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
+                    }
+                    match op {
+                        .Add => .Int(a + b),
+                        .Sub => .Int(a - b),
+                        .Mul => .Int(a * b),
+                        .Div => {
+                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                            .Int(a / b)
+                        }
+                        .Mod => {
+                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                            .Int(a % b)
+                        }
+                        _ => .Null,
+                    }
+                }
+                _ => .Null,
+            }
+        }
+        .InList { expr, list, negated } => {
+            let lv: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            if lv is .Null { return .Null }
+            let saw_null: bool = false
+            let matched: bool = false
+            for i in 0..list.len() {
+                let rv: DynVal = eval_expr_ast(arena, list[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                if rv is .Null {
+                    saw_null = true
+                } else if eval_cmp_op(.Eq, lv, rv) == .True {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                return .Bool(!negated)
+            }
+            if saw_null {
+                return .Null
+            }
+            .Bool(negated)
+        }
+        .AnyOp { op, left, array_expr } => {
+            let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let av: DynVal = eval_expr_ast(arena, array_expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            if (lv is .Null) || (av is .Null) { return .Null }
+            let elems: Vec<str> = parse_pg_array_text(dyn_val_to_cell(av).text)
             let matched: bool = for k in 0..elems.len() {
-                if lhs.text == elems[k] { break true }
+                if eval_cmp_op(op, lv, .Text(elems[k].clone())) == .True { break true }
             } else {
                 false
             }
-            return (matched, pos)
+            .Bool(matched)
         }
-        let (rhs, np) = eval_value_expr(now_us, mut uuid_nonce, toks, pos, params)?
-        if lhs.is_null || rhs.is_null {
-            return (false, np)
+        .Between { expr, low, high, negated } => {
+            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let lo: DynVal = eval_expr_ast(arena, low, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let hi: DynVal = eval_expr_ast(arena, high, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let c1: TriBool = eval_cmp_op(.Gte, v, lo)
+            let c2: TriBool = eval_cmp_op(.Lte, v, hi)
+            let tb: TriBool = tri_and(c1, c2)
+            tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
         }
-        let eq: bool = lhs.text == rhs.text
-        return (if is_eq { eq } else { !eq }, np)
+        .FuncCall { name, args, .. } => {
+            if name == "now" || name == "current_timestamp" {
+                return .TimestampUs(now_us)
+            }
+            if name == "gen_random_uuid" {
+                let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
+                return .Uuid(hi, lo)
+            }
+            if name == "coalesce" {
+                for i in 0..args.len() {
+                    let av: DynVal = eval_expr_ast(arena, args[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    if !(av is .Null) { return av }
+                }
+                return .Null
+            }
+            if name == "nullif" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ast(arena, args[1u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                if eval_cmp_op(.Eq, a, b) == .True { return .Null }
+                return a
+            }
+            if name == "least" || name == "greatest" {
+                // PG LEAST/GREATEST ignore NULLs unless ALL arguments are NULL!
+                let want_min: bool = name == "least"
+                let best: Option<DynVal> = .None
+                for i in 0..args.len() {
+                    let av: DynVal = eval_expr_ast(arena, args[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    if av is .Null { continue }
+                    match best {
+                        .None => best = .Some(av),
+                        .Some(cur) => {
+                            if dyn_val_cmp(av, cur) is .Some(c) {
+                                if (want_min && c < 0i32) || (!want_min && c > 0i32) {
+                                    best = .Some(av)
+                                }
+                            }
+                        }
+                    }
+                }
+                return best ?? .Null
+            }
+            if name == "lower" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return .Text(std.text.ascii_lower_str(dyn_val_to_cell(a).text))
+            }
+            if name == "upper" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let b = std.bytes.Bytes.with_capacity(s.len())
+                for k in 0..s.len() {
+                    let ch: u8 = s.byte(k)
+                    b.push_byte(if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch })
+                }
+                return .Text((try b.to_str()).ok() ?? s)
+            }
+            if name == "length" || name == "char_length" {
+                if args.len() == 1u64 {
+                    let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    if a is .Null { return .Null }
+                    return .Int(dyn_val_to_cell(a).text.len().to_i64())
+                }
+            }
+            fail SqlError { sqlstate: "42883", message: "function $name() does not exist", hint: "" }
+        }
+        .Case { operand, whens, else_expr } => {
+            let op_val: Option<DynVal> = match operand {
+                .Some(oe) => .Some(eval_expr_ast(arena, oe, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?),
+                .None => .None,
+            }
+            for i in 0..whens.len() {
+                let cv: DynVal = eval_expr_ast(arena, whens[i].cond, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let hit: bool = match op_val {
+                    .Some(ov) => eval_cmp_op(.Eq, ov, cv) == .True,
+                    .None => dyn_val_to_tribool(cv) == .True,
+                }
+                if hit {
+                    return eval_expr_ast(arena, whens[i].result, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                }
+            }
+            match else_expr {
+                .Some(ee) => eval_expr_ast(arena, ee, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?,
+                .None => .Null,
+            }
+        }
     }
-
-    fail SqlError { sqlstate: "42601", message: "unsupported WHERE operator: ${toks[pos].text}", hint: "" }
 }
 
-fn project_val_rows(
-    sch: TableSchema,
-    matched_rows: Vec<Vec<DynVal>>,
-    proj_cols: Vec<str>,
-    tag: str,
-) -> QueryResult fails { SqlError } {
-    let col_indices: Vec<u64> = []
-    let out_cols: Vec<QueryColumn> = []
-    if proj_cols.len() == 0u64 || (proj_cols.len() == 1u64 && proj_cols[0u64] == "*") {
-        for i in 0..sch.cols.len() {
-            col_indices.push(i)
-            out_cols.push(QueryColumn { name: sch.cols[i].name.clone(), type_oid: sch.cols[i].type_oid.to_i32() })
-        }
-    } else {
-        for i in 0..proj_cols.len() {
-            let cname: str = proj_cols[i]
-            let .Some(ci) = schema_find_col(sch, cname) else {
-                fail SqlError { sqlstate: "42703", message: "column '$cname' does not exist", hint: "" }
+// ---------------------------------------------------------------------------
+// 2. Column Default Classification & Projection Helpers
+// ---------------------------------------------------------------------------
+
+fn classify_ast_default(
+    arena: ExprArena,
+    def_opt: Option<ExprId>,
+    type_oid: u32,
+    ds: DynStore,
+    now_us: i64,
+    mut uuid_nonce: u64,
+) -> (u8, str, DynVal) needs { std.sys.Random } fails { SqlError } {
+    let .Some(eid) = def_opt else {
+        return (DEF_NONE, "", .Null)
+    }
+    match arena.nodes[eid.idx.to_u64()] {
+        .FuncCall { name, .. } => {
+            if name == "gen_random_uuid" {
+                return (DEF_GEN_UUID, "", .Null)
             }
-            col_indices.push(ci)
-            out_cols.push(QueryColumn { name: sch.cols[ci].name.clone(), type_oid: sch.cols[ci].type_oid.to_i32() })
+            if name == "now" || name == "current_timestamp" {
+                return (DEF_NOW, "", .TimestampUs(now_us))
+            }
+        }
+        _ => (),
+    }
+    let val: DynVal = eval_expr_ast(arena, eid, ds, 0u32, 0u32, false, now_us, mut uuid_nonce, [])?
+    let coerced: DynVal = cast_dyn_val(val, type_oid)
+    let lit: str = dyn_val_to_cell(coerced).text
+    (DEF_LITERAL, lit, coerced)
+}
+
+fn eval_col_default_val(col: DynColDef, now_us: i64, mut uuid_nonce: u64) -> DynVal needs { std.sys.Random } {
+    if col.default_kind == DEF_GEN_UUID {
+        let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
+        return .Uuid(hi, lo)
+    }
+    if col.default_kind == DEF_NOW {
+        return .TimestampUs(now_us)
+    }
+    if col.default_kind == DEF_LITERAL {
+        return dyn_val_clone(col.missing_val)
+    }
+    .Null
+}
+
+fn project_select_items(
+    sch: TableSchema,
+    arena: ExprArena,
+    ds: DynStore,
+    schema_id: u32,
+    matched_rows: Vec<Vec<DynVal>>,
+    items: Vec<SelectItem>,
+    tag: str,
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynCell>,
+) -> QueryResult needs { std.sys.Random } fails { SqlError } {
+    // Expand `*` and resolve column indices once before row loop
+    let out_cols: Vec<QueryColumn> = []
+    let col_idx_map: Vec<Option<u64>> = []
+    let expr_map: Vec<Option<ExprId>> = []
+
+    for i in 0..items.len() {
+        let it: SelectItem = items[i]
+        if it.is_star {
+            for c in 0..sch.cols.len() {
+                out_cols.push(QueryColumn { name: sch.cols[c].name.clone(), type_oid: sch.cols[c].type_oid.to_i32() })
+                col_idx_map.push(.Some(c))
+                expr_map.push(.None)
+            }
+        } else if it.expr is .Some(eid) {
+            match arena.nodes[eid.idx.to_u64()] {
+                .Column { name, .. } => {
+                    let .Some(ci) = schema_find_col(sch, name) else {
+                        fail SqlError { sqlstate: "42703", message: "column '$name' does not exist", hint: "" }
+                    }
+                    let col_label: str = match it.alias {
+                        .Some(al) => al.clone(),
+                        .None => sch.cols[ci].name.clone(),
+                    }
+                    out_cols.push(QueryColumn { name: col_label, type_oid: sch.cols[ci].type_oid.to_i32() })
+                    col_idx_map.push(.Some(ci))
+                    expr_map.push(.None)
+                }
+                _ => {
+                    let col_label: str = match it.alias {
+                        .Some(al) => al.clone(),
+                        .None => "?column?",
+                    }
+                    out_cols.push(QueryColumn { name: col_label, type_oid: OID_TEXT })
+                    col_idx_map.push(.None)
+                    expr_map.push(.Some(eid))
+                }
+            }
         }
     }
+
     let out_rows: Vec<Vec<str>> = Vec.with_capacity(matched_rows.len())
     let out_nulls: Vec<Vec<bool>> = Vec.with_capacity(matched_rows.len())
     for r in 0..matched_rows.len() {
-        let vals: Vec<str> = Vec.with_capacity(col_indices.len())
-        let nulls: Vec<bool> = Vec.with_capacity(col_indices.len())
-        for k in 0..col_indices.len() {
-            let ci: u64 = col_indices[k]
-            let dv: DynVal = if ci < matched_rows[r].len() {
-                dyn_val_clone(matched_rows[r][ci])
-            } else {
-                dyn_val_clone(sch.cols[ci].missing_val)
+        let vals: Vec<str> = Vec.with_capacity(out_cols.len())
+        let nulls: Vec<bool> = Vec.with_capacity(out_cols.len())
+        for k in 0..out_cols.len() {
+            let dv: DynVal = match col_idx_map[k] {
+                .Some(ci) => {
+                    if ci < matched_rows[r].len() {
+                        dyn_val_clone(matched_rows[r][ci])
+                    } else {
+                        dyn_val_clone(sch.cols[ci].missing_val)
+                    }
+                }
+                .None => match expr_map[k] {
+                    .Some(eid) => eval_expr_ast(arena, eid, ds, schema_id, 0u32, false, now_us, mut uuid_nonce, params)?,
+                    .None => .Null,
+                },
             }
             let cell: DynCell = dyn_val_to_cell(dv)
             vals.push(cell.text)
@@ -505,703 +664,418 @@ fn project_val_rows(
     QueryResult { tag: tag.clone(), columns: out_cols, rows: out_rows, row_nulls: out_nulls }
 }
 
-fn parse_returning_cols(toks: Vec<SqlTok>, pos_in: u64) -> Vec<str> {
-    let pos: u64 = pos_in
-    let cols: Vec<str> = []
-    if pos >= toks.len() || dtok_up(toks, pos) != "RETURNING" { return cols }
-    pos += 1u64
-    while pos < toks.len() && toks[pos].text != ";" {
-        if toks[pos].text == "," {
-            pos += 1u64
-            continue
-        }
-        cols.push(toks[pos].text.clone())
-        pos += 1u64
-    }
-    cols
-}
+// ---------------------------------------------------------------------------
+// 3. Dynamic Table AST Executor (CREATE/DROP/ALTER TABLE, INSERT/UPDATE/DELETE/SELECT)
+// ---------------------------------------------------------------------------
 
-fn parse_table_ref(toks: Vec<SqlTok>, pos_in: u64) -> (str, str, u64) {
-    let pos: u64 = pos_in
-    let s1: str = toks[pos].text.clone()
-    pos += 1u64
-    if pos + 1u64 < toks.len() && toks[pos].text == "." {
-        let s2: str = toks[pos + 1u64].text.clone()
-        return (s1, s2, pos + 2u64)
-    }
-    ("public", s1, pos)
-}
-
-/// Executes dynamic DDL/DML backed by WAL v2 + flat-SoA CoW DynStore + private TxOverlay.
-pub fn dyn_exec_sql(
+pub fn dyn_exec_stmt(
     mut eng: VeinEngine,
     mut sess: SessionState,
-    raw_sql: str,
+    stmt: Stmt,
+    arena: ExprArena,
     params: Vec<DynCell>,
 ) -> Option<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
-    let toks: Vec<SqlTok> = dyn_tokenize(raw_sql)
-    if toks.len() == 0u64 { return .None }
-    let kw0: str = dtok_up(toks, 0u64)
-    let kw1: str = dtok_up(toks, 1u64)
     let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
     let uuid_nonce: u64 = eng.uuid_nonce
     defer { eng.uuid_nonce = uuid_nonce }
 
-    // CREATE DATABASE <name> [WITH] [TEMPLATE <parent>] -> True O(1) CoW Branch!
-    if kw0 == "CREATE" && kw1 == "DATABASE" {
-        if sess.tx_status == .Active {
-            fail SqlError { sqlstate: "25001", message: "CREATE DATABASE cannot run inside a transaction block", hint: "" }
-        }
-        if toks.len() < 3u64 {
-            fail SqlError { sqlstate: "42601", message: "expected database name", hint: "" }
-        }
-        let db_name: str = toks[2u64].text.clone()
-        let parent: str = "main"
-        let i: u64 = 3u64
-        while i < toks.len() {
-            if dtok_up(toks, i) == "TEMPLATE" && i + 1u64 < toks.len() {
-                let cand: str = toks[i + 1u64].text.clone()
-                if cand != "postgres" { parent = cand }
-                break
+    match stmt {
+        .CreateDatabase { name, template } => {
+            if sess.tx_status == .Active {
+                fail SqlError { sqlstate: "25001", message: "CREATE DATABASE cannot run inside a transaction block", hint: "" }
             }
-            i += 1u64
+            let parent: str = match template {
+                .Some(t) => if t == "postgres" { "main" } else { t },
+                .None => "main",
+            }
+            let _ = engine_create_branch(mut eng, name, parent)?
+            return .Some(QueryResult { tag: "CREATE DATABASE", columns: [], rows: [], row_nulls: [] })
         }
-        let _ = engine_create_branch(mut eng, db_name, parent)?
-        return .Some(QueryResult { tag: "CREATE DATABASE", columns: [], rows: [], row_nulls: [] })
-    }
-
-    // DROP DATABASE [IF EXISTS] <name> [WITH (FORCE)]
-    if kw0 == "DROP" && kw1 == "DATABASE" {
-        if sess.tx_status == .Active {
-            fail SqlError { sqlstate: "25001", message: "DROP DATABASE cannot run inside a transaction block", hint: "" }
-        }
-        let pos: u64 = 2u64
-        let if_exists: bool = false
-        if pos + 1u64 < toks.len() && dtok_up(toks, pos) == "IF" && dtok_up(toks, pos + 1u64) == "EXISTS" {
-            if_exists = true
-            pos += 2u64
-        }
-        if pos < toks.len() {
-            let db_name: str = toks[pos].text.clone()
+        .DropDatabase { name, if_exists } => {
+            if sess.tx_status == .Active {
+                fail SqlError { sqlstate: "25001", message: "DROP DATABASE cannot run inside a transaction block", hint: "" }
+            }
             if if_exists {
                 let _dropped: bool = try {
-                    engine_drop_branch(mut eng, db_name)?
+                    engine_drop_branch(mut eng, name)?
                     true
                 } catch {
                     EngineError.BranchNotFound { .. } => false,
                     _ => ?,
                 }
             } else {
-                engine_drop_branch(mut eng, db_name)?
+                engine_drop_branch(mut eng, name)?
             }
+            return .Some(QueryResult { tag: "DROP DATABASE", columns: [], rows: [], row_nulls: [] })
         }
-        return .Some(QueryResult { tag: "DROP DATABASE", columns: [], rows: [], row_nulls: [] })
-    }
-
-    let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
-
-    // CREATE TABLE [IF NOT EXISTS] [schema.]<name> (col def, ...)
-    if kw0 == "CREATE" && kw1 == "TABLE" {
-        let pos: u64 = 2u64
-        let if_not_exists: bool = false
-        if pos + 2u64 < toks.len() && dtok_up(toks, pos) == "IF" && dtok_up(toks, pos + 1u64) == "NOT" && dtok_up(toks, pos + 2u64) == "EXISTS" {
-            if_not_exists = true
-            pos += 3u64
-        }
-        if pos >= toks.len() {
-            fail SqlError { sqlstate: "42601", message: "expected table name", hint: "" }
-        }
-        let (sch_name, tname, p_after) = parse_table_ref(toks, pos)
-        pos = p_after
-        if dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) is .Some(_) {
-            if if_not_exists {
-                return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [], row_nulls: [] })
-            }
-            fail SqlError { sqlstate: "42P07", message: "relation '$tname' already exists", hint: "" }
-        }
-        if pos >= toks.len() || toks[pos].text != "(" {
-            fail SqlError { sqlstate: "42601", message: "expected '(' in CREATE TABLE", hint: "" }
-        }
-        pos += 1u64
-        let wal_cols: Vec<WalColSpec> = []
-        let next_att: u16 = 1u16
-        let depth: i64 = 1i64
-        while pos < toks.len() && depth > 0i64 {
-            if toks[pos].text == ")" {
-                depth -= 1i64
-                pos += 1u64
-                break
-            }
-            if toks[pos].text == "," {
-                pos += 1u64
-                continue
-            }
-            let first_up: str = dtok_up(toks, pos)
-            if first_up == "PRIMARY" || first_up == "UNIQUE" || first_up == "CHECK" || first_up == "CONSTRAINT" || first_up == "FOREIGN" {
-                let cd: i64 = 0i64
-                while pos < toks.len() {
-                    if toks[pos].text == "(" { cd += 1i64 }
-                    else if toks[pos].text == ")" {
-                        if cd == 0i64 { break }
-                        cd -= 1i64
-                    } else if toks[pos].text == "," && cd == 0i64 {
-                        break
-                    }
-                    pos += 1u64
+        .CreateTable { if_not_exists, schema, name, cols } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            if dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) is .Some(_) {
+                if if_not_exists {
+                    return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [], row_nulls: [] })
                 }
-                continue
+                fail SqlError { sqlstate: "42P07", message: "relation '$name' already exists", hint: "" }
             }
-            let cname: str = toks[pos].text.clone()
-            pos += 1u64
-            let type_oid: i32 = OID_TEXT
-            if pos < toks.len() {
-                type_oid = parse_type_oid(dtok_up(toks, pos))
-                pos += 1u64
-                if pos < toks.len() && toks[pos].text == "(" {
-                    let pd: i64 = 1i64
-                    pos += 1u64
-                    while pos < toks.len() && pd > 0i64 {
-                        if toks[pos].text == "(" { pd += 1i64 }
-                        else if toks[pos].text == ")" { pd -= 1i64 }
-                        pos += 1u64
+            let wal_cols: Vec<WalColSpec> = Vec.with_capacity(cols.len())
+            for i in 0..cols.len() {
+                let c: AstColDef = cols[i]
+                let toid: u32 = c.sql_type.oid
+                let (dkind, dlit, mval) = classify_ast_default(arena, c.default_expr, toid, eng.dyn_store, now_us, mut uuid_nonce)?
+                wal_cols.push(WalColSpec {
+                    attnum: (i + 1u64).to_u16(),
+                    name: c.name.clone(),
+                    type_oid: toid,
+                    not_null: c.not_null,
+                    is_pk: c.is_pk,
+                    default_kind: dkind,
+                    default_lit: dlit,
+                    missing_val: mval,
+                })
+            }
+            let new_oid: u32 = eng.dyn_store.next_table_oid
+            eng.dyn_store.next_table_oid += 1u32
+            let ops: Vec<WalOp> = [.CreateTable {
+                table_oid: new_oid,
+                schema_name: schema.clone(),
+                table_name: name.clone(),
+                cols: wal_cols,
+            }]
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [], row_nulls: [] })
+        }
+        .DropTable { if_exists, schema, name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            match dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) {
+                .Some(table_oid) => {
+                    engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropTable { table_oid }])?
+                }
+                .None => {
+                    if !if_exists {
+                        fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
                     }
                 }
-                if pos + 2u64 < toks.len() && dtok_up(toks, pos) == "WITH" && dtok_up(toks, pos + 1u64) == "TIME" {
-                    type_oid = OID_TIMESTAMPTZ
-                    pos += 3u64
+            }
+            return .Some(QueryResult { tag: "DROP TABLE", columns: [], rows: [], row_nulls: [] })
+        }
+        .AlterTableAddCol { schema, name, if_not_exists, col } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            if schema_find_col(eng.dyn_store.schemas[ts.schema_id.to_u64()], col.name) is .Some(_) {
+                if if_not_exists {
+                    return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [], row_nulls: [] })
+                }
+                fail SqlError { sqlstate: "42701", message: "column '${col.name}' already exists", hint: "" }
+            }
+            let toid: u32 = col.sql_type.oid
+            let (dkind, dlit, mval) = classify_ast_default(arena, col.default_expr, toid, eng.dyn_store, now_us, mut uuid_nonce)?
+            if col.not_null && dkind == DEF_NONE && ts.live_rows > 0u64 {
+                fail SqlError {
+                    sqlstate: "23502",
+                    message: "column '${col.name}' of relation '$name' contains null values",
+                    hint: "add a DEFAULT value or omit NOT NULL",
                 }
             }
-            let not_null: bool = false
-            let is_pk: bool = false
-            let default_kind: u8 = DEF_NONE
-            let default_lit: str = ""
-            let cd: i64 = 0i64
-            while pos < toks.len() {
-                if toks[pos].text == ")" && cd == 0i64 { break }
-                if toks[pos].text == "," && cd == 0i64 { break }
-                let cu: str = dtok_up(toks, pos)
-                if cu == "PRIMARY" && pos + 1u64 < toks.len() && dtok_up(toks, pos + 1u64) == "KEY" {
-                    is_pk = true
-                    not_null = true
-                    pos += 2u64
-                    continue
-                }
-                if cu == "NOT" && pos + 1u64 < toks.len() && dtok_up(toks, pos + 1u64) == "NULL" {
-                    not_null = true
-                    pos += 2u64
-                    continue
-                }
-                if cu == "DEFAULT" && pos + 1u64 < toks.len() {
-                    pos += 1u64
-                    let du: str = dtok_up(toks, pos)
-                    if du == "GEN_RANDOM_UUID" {
-                        default_kind = DEF_GEN_UUID
-                        pos += 1u64
-                        if pos + 1u64 < toks.len() && toks[pos].text == "(" && toks[pos + 1u64].text == ")" { pos += 2u64 }
-                    } else if du == "NOW" || du == "CURRENT_TIMESTAMP" {
-                        default_kind = DEF_NOW
-                        pos += 1u64
-                        if pos + 1u64 < toks.len() && toks[pos].text == "(" && toks[pos + 1u64].text == ")" { pos += 2u64 }
-                    } else {
-                        default_kind = DEF_LITERAL
-                        default_lit = toks[pos].text.clone()
-                        pos = skip_type_casts(toks, pos + 1u64)
+            let new_attnum: u16 = eng.dyn_store.schemas[ts.schema_id.to_u64()].next_attnum
+            let ops: Vec<WalOp> = [.AlterAddCol {
+                table_oid,
+                col: WalColSpec {
+                    attnum: new_attnum,
+                    name: col.name.clone(),
+                    type_oid: toid,
+                    not_null: col.not_null,
+                    is_pk: col.is_pk,
+                    default_kind: dkind,
+                    default_lit: dlit,
+                    missing_val: mval,
+                },
+            }]
+            if dkind == DEF_GEN_UUID && ts.live_rows > 0u64 {
+                for rid in 0..ts.next_row_id {
+                    let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                    if rslot != DYN_NO_NODE {
+                        let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
+                        ops.push(.DynUpdate {
+                            table_oid,
+                            row_id: rid,
+                            diffs: [WalColDiff { attnum: new_attnum, val: .Uuid(hi, lo) }],
+                        })
                     }
-                    continue
-                }
-                if toks[pos].text == "(" { cd += 1i64 }
-                else if toks[pos].text == ")" { cd -= 1i64 }
-                pos += 1u64
-            }
-            let missing_val: DynVal = if default_kind == DEF_LITERAL {
-                dyn_val_from_cell(cell_val(default_lit), type_oid.to_u32())
-            } else {
-                .Null
-            }
-            wal_cols.push(WalColSpec {
-                attnum: next_att,
-                name: cname,
-                type_oid: type_oid.to_u32(),
-                not_null,
-                is_pk,
-                default_kind,
-                default_lit,
-                missing_val,
-            })
-            next_att += 1u16
-        }
-
-        let new_oid: u32 = eng.dyn_store.next_table_oid
-        eng.dyn_store.next_table_oid += 1u32
-        let ops: Vec<WalOp> = [.CreateTable {
-            table_oid: new_oid,
-            schema_name: sch_name,
-            table_name: tname,
-            cols: wal_cols,
-        }]
-        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-        return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [], row_nulls: [] })
-    }
-
-    // DROP TABLE [IF EXISTS] [schema.]<name> [CASCADE]
-    if kw0 == "DROP" && kw1 == "TABLE" {
-        let pos: u64 = 2u64
-        let if_exists: bool = false
-        if pos + 1u64 < toks.len() && dtok_up(toks, pos) == "IF" && dtok_up(toks, pos + 1u64) == "EXISTS" {
-            if_exists = true
-            pos += 2u64
-        }
-        if pos >= toks.len() {
-            fail SqlError { sqlstate: "42601", message: "expected table name in DROP TABLE", hint: "" }
-        }
-        let (sch_name, tname, _) = parse_table_ref(toks, pos)
-        match dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) {
-            .Some(table_oid) => {
-                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropTable { table_oid }])?
-            }
-            .None => {
-                if !if_exists {
-                    fail SqlError { sqlstate: "42P01", message: "table '$tname' does not exist", hint: "" }
                 }
             }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [], row_nulls: [] })
         }
-        return .Some(QueryResult { tag: "DROP TABLE", columns: [], rows: [], row_nulls: [] })
-    }
-
-    // ALTER TABLE [schema.]<name> ADD [COLUMN] [IF NOT EXISTS] <col> <type> [NOT NULL] [DEFAULT <expr>]
-    if kw0 == "ALTER" && kw1 == "TABLE" {
-        if toks.len() < 5u64 {
-            fail SqlError { sqlstate: "42601", message: "incomplete ALTER TABLE", hint: "" }
-        }
-        let (sch_name, tname, p_after) = parse_table_ref(toks, 2u64)
-        let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) else {
-            fail SqlError { sqlstate: "42P01", message: "table '$tname' does not exist", hint: "" }
-        }
-        let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-            fail SqlError { sqlstate: "42P01", message: "table '$tname' does not exist", hint: "" }
-        }
-        let pos: u64 = p_after
-        if pos < toks.len() && dtok_up(toks, pos) == "ADD" { pos += 1u64 }
-        if pos < toks.len() && dtok_up(toks, pos) == "COLUMN" { pos += 1u64 }
-        let if_not_exists: bool = false
-        if pos + 2u64 < toks.len() && dtok_up(toks, pos) == "IF" && dtok_up(toks, pos + 1u64) == "NOT" && dtok_up(toks, pos + 2u64) == "EXISTS" {
-            if_not_exists = true
-            pos += 3u64
-        }
-        let cname: str = toks[pos].text.clone()
-        pos += 1u64
-        if schema_find_col(eng.dyn_store.schemas[ts.schema_id.to_u64()], cname) is .Some(_) {
-            if if_not_exists {
-                return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [], row_nulls: [] })
+        .Insert { schema, table, cols, rows, returning, .. } => {
+            if schema == "vein" && table == "events" { return .None }
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let found_oid: Option<u32> = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table)
+            if found_oid.is_none() {
+                if table == "events" { return .None }
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
-            fail SqlError { sqlstate: "42701", message: "column '$cname' already exists", hint: "" }
-        }
-        let type_oid: i32 = if pos < toks.len() { parse_type_oid(dtok_up(toks, pos)) } else { OID_TEXT }
-        if pos < toks.len() { pos += 1u64 }
-        let not_null: bool = false
-        let default_kind: u8 = DEF_NONE
-        let default_lit: str = ""
-        while pos < toks.len() {
-            let cu: str = dtok_up(toks, pos)
-            if cu == "NOT" && pos + 1u64 < toks.len() && dtok_up(toks, pos + 1u64) == "NULL" {
-                not_null = true
-                pos += 2u64
-                continue
+            let .Some(table_oid) = found_oid else { return .None }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
-            if cu == "DEFAULT" && pos + 1u64 < toks.len() {
-                pos += 1u64
-                let du: str = dtok_up(toks, pos)
-                if du == "GEN_RANDOM_UUID" { default_kind = DEF_GEN_UUID }
-                else if du == "NOW" || du == "CURRENT_TIMESTAMP" { default_kind = DEF_NOW }
-                else {
-                    default_kind = DEF_LITERAL
-                    default_lit = toks[pos].text.clone()
+            let sid: u64 = ts.schema_id.to_u64()
+            let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
+            let target_idx: Vec<u64> = Vec.with_capacity(cols.len())
+            for v_i in 0..cols.len() {
+                let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], cols[v_i]) else {
+                    fail SqlError { sqlstate: "42703", message: "column '${cols[v_i]}' does not exist", hint: "" }
                 }
-                pos += 1u64
-                continue
+                target_idx.push(ci)
             }
-            pos += 1u64
-        }
-        // PG 23502: adding NOT NULL column without DEFAULT to non-empty table fails!
-        if not_null && default_kind == DEF_NONE && ts.live_rows > 0u64 {
-            fail SqlError {
-                sqlstate: "23502",
-                message: "column '$cname' of relation '$tname' contains null values",
-                hint: "add a DEFAULT value or omit NOT NULL",
+
+            let ops: Vec<WalOp> = Vec.with_capacity(rows.len())
+            let inserted: Vec<Vec<DynVal>> = Vec.with_capacity(rows.len())
+            let next_rid: u64 = ts.next_row_id
+
+            for r in 0..rows.len() {
+                if next_rid >= DYN_MAX_ROWS {
+                    fail SqlError { sqlstate: "53100", message: "table '$table' row capacity exceeded", hint: "" }
+                }
+                let row_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+                for c in 0..ncols {
+                    row_vals.push(eval_col_default_val(eng.dyn_store.schemas[sid].cols[c], now_us, mut uuid_nonce))
+                }
+                let exprs: Vec<ExprId> = rows[r]
+                if target_idx.len() == 0u64 {
+                    for v_i in 0..exprs.len() {
+                        if v_i < ncols {
+                            let ev: DynVal = eval_expr_ast(arena, exprs[v_i], eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                            row_vals[v_i] = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[v_i].type_oid)
+                        }
+                    }
+                } else {
+                    for v_i in 0..target_idx.len() {
+                        if v_i < exprs.len() {
+                            let ci: u64 = target_idx[v_i]
+                            let ev: DynVal = eval_expr_ast(arena, exprs[v_i], eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                            row_vals[ci] = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[ci].type_oid)
+                        }
+                    }
+                }
+                let ret_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+                for c in 0..ncols {
+                    ret_vals.push(dyn_val_clone(row_vals[c]))
+                }
+                ops.push(.DynInsert { table_oid, row_id: next_rid, vals: row_vals })
+                inserted.push(ret_vals)
+                next_rid += 1u64
             }
+
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            let tag: str = "INSERT 0 ${inserted.len()}"
+            if returning.len() > 0u64 {
+                return .Some(project_select_items(
+                    eng.dyn_store.schemas[sid],
+                    arena,
+                    eng.dyn_store,
+                    ts.schema_id,
+                    inserted,
+                    returning,
+                    tag,
+                    now_us,
+                    mut uuid_nonce,
+                    params,
+                )?)
+            }
+            return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
         }
-        let new_attnum: u16 = eng.dyn_store.schemas[ts.schema_id.to_u64()].next_attnum
-        let missing_val: DynVal = if default_kind == DEF_LITERAL {
-            dyn_val_from_cell(cell_val(default_lit), type_oid.to_u32())
-        } else if default_kind == DEF_NOW {
-            .TimestampUs(now_us)
-        } else {
-            .Null
-        }
-        let ops: Vec<WalOp> = [.AlterAddCol {
-            table_oid,
-            col: WalColSpec {
-                attnum: new_attnum,
-                name: cname,
-                type_oid: type_oid.to_u32(),
-                not_null,
-                is_pk: false,
-                default_kind,
-                default_lit,
-                missing_val,
-            },
-        }]
-        // For volatile defaults (gen_random_uuid()), emit one sparse DynUpdate per live row in the same atomic tx!
-        if default_kind == DEF_GEN_UUID && ts.live_rows > 0u64 {
+        .Update { schema, table, sets, where_expr, returning, .. } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let set_col_idx: Vec<u64> = Vec.with_capacity(sets.len())
+            for s_i in 0..sets.len() {
+                let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], sets[s_i].col) else {
+                    fail SqlError { sqlstate: "42703", message: "column '${sets[s_i].col}' does not exist", hint: "" }
+                }
+                set_col_idx.push(ci)
+            }
+
+            let ops: Vec<WalOp> = []
+            let updated_rows: Vec<Vec<DynVal>> = []
+            let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
             for rid in 0..ts.next_row_id {
                 let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
-                if rslot != DYN_NO_NODE {
-                    let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
-                    ops.push(.DynUpdate {
-                        table_oid,
-                        row_id: rid,
-                        diffs: [WalColDiff { attnum: new_attnum, val: .Uuid(hi, lo) }],
-                    })
+                if rslot == DYN_NO_NODE { continue }
+                let matches: bool = match where_expr {
+                    .Some(we) => {
+                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        tri_is_true(dyn_val_to_tribool(wv))
+                    }
+                    .None => true,
+                }
+                if matches {
+                    let diffs: Vec<WalColDiff> = Vec.with_capacity(sets.len())
+                    let post_row: Vec<DynVal> = Vec.with_capacity(ncols)
+                    for c in 0..ncols {
+                        post_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
+                    }
+                    for s_i in 0..sets.len() {
+                        let ci: u64 = set_col_idx[s_i]
+                        let ev: DynVal = eval_expr_ast(arena, sets[s_i].expr, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        let dv: DynVal = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[ci].type_oid)
+                        let att: u16 = eng.dyn_store.schemas[sid].cols[ci].attnum
+                        post_row[ci] = dyn_val_clone(dv)
+                        diffs.push(WalColDiff { attnum: att, val: dv })
+                    }
+                    ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
+                    updated_rows.push(post_row)
                 }
             }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            let tag: str = "UPDATE ${updated_rows.len()}"
+            if returning.len() > 0u64 {
+                return .Some(project_select_items(
+                    eng.dyn_store.schemas[sid],
+                    arena,
+                    eng.dyn_store,
+                    ts.schema_id,
+                    updated_rows,
+                    returning,
+                    tag,
+                    now_us,
+                    mut uuid_nonce,
+                    params,
+                )?)
+            }
+            return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
         }
-        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-        return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [], row_nulls: [] })
-    }
-
-    // INSERT INTO [schema.]<dyn_table> [(cols)] VALUES (...) [ON CONFLICT ... DO NOTHING] [RETURNING ...]
-    if kw0 == "INSERT" && kw1 == "INTO" && toks.len() >= 4u64 {
-        let (sch_name, tname, p_after) = parse_table_ref(toks, 2u64)
-        let lower_sch: str = std.text.ascii_lower_str(sch_name)
-        let lower_t: str = std.text.ascii_lower_str(tname)
-        // Explicit `vein.events` routes directly to built-in; otherwise user tables win first!
-        if lower_sch == "vein" && lower_t == "events" { return .None }
-        let found_oid: Option<u32> = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname)
-        if found_oid.is_none() {
-            if lower_t == "events" { return .None }
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-        let .Some(table_oid) = found_oid else { return .None }
-        let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-
-        let pos: u64 = p_after
-        let target_cols: Vec<str> = []
-        if pos < toks.len() && toks[pos].text == "(" {
-            pos += 1u64
-            while pos < toks.len() && toks[pos].text != ")" {
-                if toks[pos].text != "," {
-                    target_cols.push(toks[pos].text.clone())
+        .Delete { schema, table, where_expr, returning, .. } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let ops: Vec<WalOp> = []
+            let deleted_rows: Vec<Vec<DynVal>> = []
+            let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
+            for rid in 0..ts.next_row_id {
+                let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                if rslot == DYN_NO_NODE { continue }
+                let matches: bool = match where_expr {
+                    .Some(we) => {
+                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        tri_is_true(dyn_val_to_tribool(wv))
+                    }
+                    .None => true,
                 }
-                pos += 1u64
+                if matches {
+                    let pre_row: Vec<DynVal> = Vec.with_capacity(ncols)
+                    for c in 0..ncols {
+                        pre_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
+                    }
+                    ops.push(.DynDelete { table_oid, row_id: rid })
+                    deleted_rows.push(pre_row)
+                }
             }
-            if pos < toks.len() && toks[pos].text == ")" { pos += 1u64 }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            let tag: str = "DELETE ${deleted_rows.len()}"
+            if returning.len() > 0u64 {
+                return .Some(project_select_items(
+                    eng.dyn_store.schemas[sid],
+                    arena,
+                    eng.dyn_store,
+                    ts.schema_id,
+                    deleted_rows,
+                    returning,
+                    tag,
+                    now_us,
+                    mut uuid_nonce,
+                    params,
+                )?)
+            }
+            return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
         }
-        while pos < toks.len() && dtok_up(toks, pos) != "VALUES" { pos += 1u64 }
-        if pos >= toks.len() {
-            fail SqlError { sqlstate: "42601", message: "expected VALUES in INSERT", hint: "" }
-        }
-        pos += 1u64
-
-        let sid: u64 = ts.schema_id.to_u64()
-        let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-        // Resolve target column indices ONCE before the row loop!
-        let target_idx: Vec<u64> = Vec.with_capacity(target_cols.len())
-        for v_i in 0..target_cols.len() {
-            let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], target_cols[v_i]) else {
-                fail SqlError { sqlstate: "42703", message: "column '${target_cols[v_i]}' does not exist", hint: "" }
+        .Select { items, from_schema, from_table, where_expr, limit, offset, .. } => {
+            let .Some(tbl) = from_table else { return .None }
+            let sch: str = from_schema ?? "public"
+            if sch == "vein" && (tbl == "events" || tbl == "balance_rollup") { return .None }
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch, tbl) else {
+                return .None
             }
-            target_idx.push(ci)
-        }
-
-        let ops: Vec<WalOp> = []
-        let inserted: Vec<Vec<DynVal>> = []
-        let next_rid: u64 = ts.next_row_id
-
-        while pos < toks.len() {
-            if toks[pos].text == "," {
-                pos += 1u64
-                continue
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                return .None
             }
-            if toks[pos].text != "(" { break }
-            if next_rid >= DYN_MAX_ROWS {
-                fail SqlError { sqlstate: "53100", message: "table '$tname' row capacity exceeded", hint: "" }
-            }
-            pos += 1u64
-            let parsed_cells: Vec<DynCell> = []
-            while pos < toks.len() && toks[pos].text != ")" {
-                let (v, np) = eval_value_expr(now_us, mut uuid_nonce, toks, pos, params)?
-                parsed_cells.push(v)
-                pos = np
-                if pos < toks.len() && toks[pos].text == "," { pos += 1u64 }
-            }
-            if pos < toks.len() && toks[pos].text == ")" { pos += 1u64 }
-
-            let row_vals: Vec<DynVal> = Vec.with_capacity(ncols)
-            for c in 0..ncols {
-                row_vals.push(eval_default_val(eng.dyn_store.schemas[sid].cols[c], now_us, mut uuid_nonce))
-            }
-            if target_idx.len() == 0u64 {
-                for v_i in 0..parsed_cells.len() {
-                    if v_i < ncols {
-                        let toid: u32 = eng.dyn_store.schemas[sid].cols[v_i].type_oid
-                        row_vals[v_i] = dyn_val_from_cell(parsed_cells[v_i], toid)
+            let sid: u64 = ts.schema_id.to_u64()
+            let limit_n: u64 = match limit {
+                .Some(le) => {
+                    let lv: DynVal = eval_expr_ast(arena, le, eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                    match dyn_val_as_i64(lv) {
+                        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+                        .None => 0xFFFF_FFFFu64,
                     }
                 }
-            } else {
-                for v_i in 0..target_idx.len() {
-                    if v_i < parsed_cells.len() {
-                        let ci: u64 = target_idx[v_i]
-                        let toid: u32 = eng.dyn_store.schemas[sid].cols[ci].type_oid
-                        row_vals[ci] = dyn_val_from_cell(parsed_cells[v_i], toid)
+                .None => 0xFFFF_FFFFu64,
+            }
+            let offset_n: u64 = match offset {
+                .Some(oe) => {
+                    let ov: DynVal = eval_expr_ast(arena, oe, eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                    match dyn_val_as_i64(ov) {
+                        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+                        .None => 0u64,
                     }
                 }
+                .None => 0u64,
             }
-            let ret_vals: Vec<DynVal> = Vec.with_capacity(ncols)
-            for c in 0..ncols {
-                ret_vals.push(dyn_val_clone(row_vals[c]))
-            }
-            ops.push(.DynInsert { table_oid, row_id: next_rid, vals: row_vals })
-            inserted.push(ret_vals)
-            next_rid += 1u64
-        }
 
-        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-
-        let ret_pos: u64 = pos
-        while ret_pos < toks.len() && dtok_up(toks, ret_pos) != "RETURNING" {
-            ret_pos += 1u64
-        }
-        let ret_cols: Vec<str> = parse_returning_cols(toks, ret_pos)
-        let tag: str = "INSERT 0 ${inserted.len()}"
-        if ret_cols.len() > 0u64 {
-            return .Some(project_val_rows(eng.dyn_store.schemas[sid], inserted, ret_cols, tag)?)
-        }
-        return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
-    }
-
-    // UPDATE [schema.]<dyn_table> SET c1 = e1, ... [WHERE ...] [RETURNING ...]
-    if kw0 == "UPDATE" && toks.len() >= 4u64 {
-        let (sch_name, tname, p_after) = parse_table_ref(toks, 1u64)
-        let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) else {
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-        let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-        let sid: u64 = ts.schema_id.to_u64()
-        let pos: u64 = p_after
-        if pos >= toks.len() || dtok_up(toks, pos) != "SET" {
-            fail SqlError { sqlstate: "42601", message: "expected SET in UPDATE", hint: "" }
-        }
-        pos += 1u64
-        // Record SET assignment ranges so volatile expressions evaluate per matched row!
-        let set_col_idx: Vec<u64> = []
-        let set_expr_pos: Vec<u64> = []
-        while pos < toks.len() {
-            let up: str = dtok_up(toks, pos)
-            if up == "WHERE" || up == "RETURNING" || toks[pos].text == ";" { break }
-            if toks[pos].text == "," {
-                pos += 1u64
-                continue
-            }
-            let cname: str = toks[pos].text
-            let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], cname) else {
-                fail SqlError { sqlstate: "42703", message: "column '$cname' does not exist", hint: "" }
-            }
-            pos += 1u64
-            if pos >= toks.len() || toks[pos].text != "=" {
-                fail SqlError { sqlstate: "42601", message: "expected '=' in UPDATE SET", hint: "" }
-            }
-            let expr_start: u64 = pos + 1u64
-            let (_, np) = eval_value_expr(now_us, mut uuid_nonce, toks, expr_start, params)?
-            set_col_idx.push(ci)
-            set_expr_pos.push(expr_start)
-            pos = np
-        }
-
-        let where_start: u64 = toks.len()
-        let where_end: u64 = toks.len()
-        let ret_pos: u64 = toks.len()
-        if pos < toks.len() && dtok_up(toks, pos) == "WHERE" {
-            where_start = pos + 1u64
-            let scan: u64 = where_start
-            while scan < toks.len() && dtok_up(toks, scan) != "RETURNING" && toks[scan].text != ";" {
-                scan += 1u64
-            }
-            where_end = scan
-            ret_pos = scan
-        } else if pos < toks.len() && dtok_up(toks, pos) == "RETURNING" {
-            ret_pos = pos
-        }
-
-        let ops: Vec<WalOp> = []
-        let updated_rows: Vec<Vec<DynVal>> = []
-        let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-        for rid in 0..ts.next_row_id {
-            let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
-            if rslot == DYN_NO_NODE { continue }
-            let matches: bool = if where_start < where_end {
-                let (m, _) = eval_where_or(eng.dyn_store, ts.schema_id, rslot, now_us, mut uuid_nonce, toks, where_start, where_end, params)?
-                m
-            } else {
-                true
-            }
-            if matches {
-                let diffs: Vec<WalColDiff> = Vec.with_capacity(set_col_idx.len())
-                let post_row: Vec<DynVal> = Vec.with_capacity(ncols)
-                for c in 0..ncols {
-                    post_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
+            let matched: Vec<Vec<DynVal>> = []
+            let skipped: u64 = 0u64
+            let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
+            for rid in 0..ts.next_row_id {
+                if matched.len() >= limit_n { break }
+                let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                if rslot == DYN_NO_NODE { continue }
+                let ok: bool = match where_expr {
+                    .Some(we) => {
+                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        tri_is_true(dyn_val_to_tribool(wv))
+                    }
+                    .None => true,
                 }
-                for s_i in 0..set_col_idx.len() {
-                    let ci: u64 = set_col_idx[s_i]
-                    let (sv_cell, _) = eval_value_expr(now_us, mut uuid_nonce, toks, set_expr_pos[s_i], params)?
-                    let toid: u32 = eng.dyn_store.schemas[sid].cols[ci].type_oid
-                    let dv: DynVal = dyn_val_from_cell(sv_cell, toid)
-                    let att: u16 = eng.dyn_store.schemas[sid].cols[ci].attnum
-                    post_row[ci] = dyn_val_clone(dv)
-                    diffs.push(WalColDiff { attnum: att, val: dv })
+                if ok {
+                    if skipped < offset_n {
+                        skipped += 1u64
+                        continue
+                    }
+                    let row_out: Vec<DynVal> = Vec.with_capacity(ncols)
+                    for c in 0..ncols {
+                        row_out.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
+                    }
+                    matched.push(row_out)
                 }
-                ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
-                updated_rows.push(post_row)
             }
+            let tag: str = "SELECT ${matched.len()}"
+            return .Some(project_select_items(
+                eng.dyn_store.schemas[sid],
+                arena,
+                eng.dyn_store,
+                ts.schema_id,
+                matched,
+                items,
+                tag,
+                now_us,
+                mut uuid_nonce,
+                params,
+            )?)
         }
-        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-        let ret_cols: Vec<str> = parse_returning_cols(toks, ret_pos)
-        let tag: str = "UPDATE ${updated_rows.len()}"
-        if ret_cols.len() > 0u64 {
-            return .Some(project_val_rows(eng.dyn_store.schemas[sid], updated_rows, ret_cols, tag)?)
-        }
-        return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
+        _ => .None,
     }
-
-    // DELETE FROM [schema.]<dyn_table> [WHERE ...] [RETURNING ...]
-    if kw0 == "DELETE" && kw1 == "FROM" && toks.len() >= 3u64 {
-        let (sch_name, tname, p_after) = parse_table_ref(toks, 2u64)
-        let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) else {
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-        let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-            fail SqlError { sqlstate: "42P01", message: "relation '$tname' does not exist", hint: "" }
-        }
-        let sid: u64 = ts.schema_id.to_u64()
-        let pos: u64 = p_after
-        let where_start: u64 = toks.len()
-        let where_end: u64 = toks.len()
-        let ret_pos: u64 = toks.len()
-        if pos < toks.len() && dtok_up(toks, pos) == "WHERE" {
-            where_start = pos + 1u64
-            let scan: u64 = where_start
-            while scan < toks.len() && dtok_up(toks, scan) != "RETURNING" && toks[scan].text != ";" {
-                scan += 1u64
-            }
-            where_end = scan
-            ret_pos = scan
-        } else if pos < toks.len() && dtok_up(toks, pos) == "RETURNING" {
-            ret_pos = pos
-        }
-
-        let ops: Vec<WalOp> = []
-        let deleted_rows: Vec<Vec<DynVal>> = []
-        let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-        for rid in 0..ts.next_row_id {
-            let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
-            if rslot == DYN_NO_NODE { continue }
-            let matches: bool = if where_start < where_end {
-                let (m, _) = eval_where_or(eng.dyn_store, ts.schema_id, rslot, now_us, mut uuid_nonce, toks, where_start, where_end, params)?
-                m
-            } else {
-                true
-            }
-            if matches {
-                let pre_row: Vec<DynVal> = Vec.with_capacity(ncols)
-                for c in 0..ncols {
-                    pre_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
-                }
-                ops.push(.DynDelete { table_oid, row_id: rid })
-                deleted_rows.push(pre_row)
-            }
-        }
-        engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-        let ret_cols: Vec<str> = parse_returning_cols(toks, ret_pos)
-        let tag: str = "DELETE ${deleted_rows.len()}"
-        if ret_cols.len() > 0u64 {
-            return .Some(project_val_rows(eng.dyn_store.schemas[sid], deleted_rows, ret_cols, tag)?)
-        }
-        return .Some(QueryResult { tag, columns: [], rows: [], row_nulls: [] })
-    }
-
-    // SELECT ... FROM [schema.]<dyn_table> [WHERE ...] [LIMIT n]
-    if kw0 == "SELECT" {
-        let from_pos: u64 = 1u64
-        while from_pos < toks.len() && dtok_up(toks, from_pos) != "FROM" {
-            from_pos += 1u64
-        }
-        if from_pos + 1u64 >= toks.len() { return .None }
-        let (sch_name, tname, p_after) = parse_table_ref(toks, from_pos + 1u64)
-        let lower_sch: str = std.text.ascii_lower_str(sch_name)
-        let lower_t: str = std.text.ascii_lower_str(tname)
-        if lower_sch == "vein" && (lower_t == "events" || lower_t == "balance_rollup") {
-            return .None
-        }
-        let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tname) else {
-            return .None
-        }
-        let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-            return .None
-        }
-        let sid: u64 = ts.schema_id.to_u64()
-        let proj: Vec<str> = []
-        for k in 1..from_pos {
-            if toks[k].text != "," {
-                proj.push(toks[k].text.clone())
-            }
-        }
-        let pos: u64 = p_after
-        let where_start: u64 = toks.len()
-        let where_end: u64 = toks.len()
-        let limit_n: u64 = 0xFFFF_FFFFu64
-        if pos < toks.len() && dtok_up(toks, pos) == "WHERE" {
-            where_start = pos + 1u64
-            let scan: u64 = where_start
-            while scan < toks.len() && dtok_up(toks, scan) != "LIMIT" && dtok_up(toks, scan) != "ORDER" && toks[scan].text != ";" {
-                scan += 1u64
-            }
-            where_end = scan
-            pos = scan
-        }
-        while pos < toks.len() {
-            if dtok_up(toks, pos) == "LIMIT" && pos + 1u64 < toks.len() {
-                limit_n = (try std.num.parse_u64(toks[pos + 1u64].text)).ok() ?? 0xFFFF_FFFFu64
-                break
-            }
-            pos += 1u64
-        }
-
-        let matched: Vec<Vec<DynVal>> = []
-        let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-        for rid in 0..ts.next_row_id {
-            if matched.len() >= limit_n { break }
-            let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
-            if rslot == DYN_NO_NODE { continue }
-            let ok: bool = if where_start < where_end {
-                let (m, _) = eval_where_or(eng.dyn_store, ts.schema_id, rslot, now_us, mut uuid_nonce, toks, where_start, where_end, params)?
-                m
-            } else {
-                true
-            }
-            if ok {
-                let row_out: Vec<DynVal> = Vec.with_capacity(ncols)
-                for c in 0..ncols {
-                    row_out.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
-                }
-                matched.push(row_out)
-            }
-        }
-        let tag: str = "SELECT ${matched.len()}"
-        return .Some(project_val_rows(eng.dyn_store.schemas[sid], matched, proj, tag)?)
-    }
-
-    .None
 }

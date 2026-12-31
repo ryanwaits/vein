@@ -1,0 +1,292 @@
+namespace vein
+
+// ===========================================================================
+// Vein M1b Pure Arena-Indexed SQL AST & 3-Valued Logic (sql_ast.blood)
+// - 100% pure (needs {}, zero Fs/Net/Clock, zero unsafe)
+// - Flat ExprArena + Copy ExprId(u32) avoids Blood recursive enum deep clones
+// - No @derive(std.Show) on large AST enums to keep native binary lean
+// ===========================================================================
+
+@derive(Copy, std.Eq)
+pub struct ExprId {
+    pub idx: u32
+}
+
+pub const EXPR_NONE: ExprId = ExprId { idx: 0xFFFF_FFFFu32 }
+
+// ---------------------------------------------------------------------------
+// 1. SQL 3-Valued Logic (TriBool)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+pub fn tri_not(a: TriBool) -> TriBool {
+    match a {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+pub fn tri_and(a: TriBool, b: TriBool) -> TriBool {
+    match a {
+        .False => .False,
+        .True => b,
+        .Unknown => match b {
+            .False => .False,
+            _ => .Unknown,
+        },
+    }
+}
+
+pub fn tri_or(a: TriBool, b: TriBool) -> TriBool {
+    match a {
+        .True => .True,
+        .False => b,
+        .Unknown => match b {
+            .True => .True,
+            _ => .Unknown,
+        },
+    }
+}
+
+pub fn tri_is_true(a: TriBool) -> bool {
+    a == .True
+}
+
+/// PostgreSQL CHECK constraint semantics: fails ONLY on False; Unknown passes!
+pub fn tri_passes_check(a: TriBool) -> bool {
+    a != .False
+}
+
+// ---------------------------------------------------------------------------
+// 2. Types, Identifiers & Operators
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub enum SqlIdent {
+    Unquoted(str), // pre-lowercased
+    Quoted(str),   // verbatim case
+}
+
+pub fn sql_ident_text(id: SqlIdent) -> str {
+    match id {
+        .Unquoted(s) => s.clone(),
+        .Quoted(s) => s.clone(),
+    }
+}
+
+@derive(std.Eq)
+pub struct SqlType {
+    pub schema: Option<str>
+    pub name: str
+    pub params: Vec<i64>
+    pub is_array: bool
+    pub oid: u32
+}
+
+@derive(Copy, std.Eq)
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    Not,
+}
+
+@derive(Copy, std.Eq)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,       // ||
+    Eq,           // =
+    Neq,          // != or <>
+    Lt,           // <
+    Lte,          // <=
+    Gt,           // >
+    Gte,          // >=
+    And,
+    Or,
+    Like,
+    ILike,
+    NotLike,
+    NotILike,
+    JsonGet,      // ->
+    JsonGetText,  // ->>
+    JsonContains, // @>
+    JsonHasKey,   // ?
+    IsDistinctFrom,
+    IsNotDistinctFrom,
+}
+
+// ---------------------------------------------------------------------------
+// 3. Flat Arena Expressions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub struct CaseWhen {
+    pub cond: ExprId
+    pub result: ExprId
+}
+
+@derive(std.Eq)
+pub enum ExprNode {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(str),
+    Str(str),
+    Param(u32), // 1-based ($1 -> 1u32)
+    Column { table: Option<str>, name: str },
+    Unary { op: UnaryOp, expr: ExprId },
+    Binary { op: BinOp, left: ExprId, right: ExprId },
+    IsNull { expr: ExprId, negated: bool },
+    InList { expr: ExprId, list: Vec<ExprId>, negated: bool },
+    AnyOp { op: BinOp, left: ExprId, array_expr: ExprId },
+    Between { expr: ExprId, low: ExprId, high: ExprId, negated: bool },
+    Cast { expr: ExprId, target: SqlType },
+    FuncCall { name: str, args: Vec<ExprId>, star: bool, distinct: bool },
+    Case { operand: Option<ExprId>, whens: Vec<CaseWhen>, else_expr: Option<ExprId> },
+}
+
+pub struct ExprArena {
+    pub nodes: Vec<ExprNode>
+}
+
+pub fn expr_arena_new() -> ExprArena {
+    ExprArena { nodes: [] }
+}
+
+pub fn expr_arena_with_capacity(cap: u64) -> ExprArena {
+    ExprArena { nodes: Vec.with_capacity(cap) }
+}
+
+pub fn expr_arena_push(mut arena: ExprArena, move node: ExprNode) -> ExprId {
+    let id = ExprId { idx: arena.nodes.len().to_u32() }
+    arena.nodes.push(move node)
+    id
+}
+
+pub fn expr_arena_clear(mut arena: ExprArena) {
+    arena.nodes.clear()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Statements
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct AstColDef {
+    pub name: str
+    pub sql_type: SqlType
+    pub not_null: bool
+    pub is_pk: bool
+    pub default_expr: Option<ExprId>
+}
+
+@derive(std.Eq)
+pub struct SelectItem {
+    pub is_star: bool
+    pub star_table: Option<str>
+    pub expr: Option<ExprId>
+    pub alias: Option<str>
+}
+
+@derive(std.Eq)
+pub struct SetAssign {
+    pub col: str
+    pub expr: ExprId
+}
+
+@derive(Copy, std.Eq)
+pub struct OrderItem {
+    pub expr: ExprId
+    pub desc: bool
+    pub nulls_first: Option<bool>
+}
+
+@derive(std.Eq)
+pub enum Stmt {
+    Empty,
+    Begin,
+    Commit,
+    Rollback,
+    SetGuc { name: str, val: str },
+    Deallocate,
+    Discard,
+    CreateBranch { name: str, parent: Option<str> },
+    UseBranch { name: str },
+    DropBranch { name: str },
+    CreateDatabase { name: str, template: Option<str> },
+    DropDatabase { name: str, if_exists: bool },
+    ShowBranches,
+    ShowStats,
+    ShowGuc { name: str },
+    CreateTable {
+        if_not_exists: bool,
+        schema: str,
+        name: str,
+        cols: Vec<AstColDef>,
+    },
+    DropTable {
+        if_exists: bool,
+        schema: str,
+        name: str,
+    },
+    AlterTableAddCol {
+        schema: str,
+        name: str,
+        if_not_exists: bool,
+        col: AstColDef,
+    },
+    Insert {
+        schema: str,
+        table: str,
+        cols: Vec<str>,
+        rows: Vec<Vec<ExprId>>,
+        on_conflict_do_nothing: bool,
+        returning: Vec<SelectItem>,
+    },
+    Update {
+        schema: str,
+        table: str,
+        alias: Option<str>,
+        sets: Vec<SetAssign>,
+        where_expr: Option<ExprId>,
+        returning: Vec<SelectItem>,
+    },
+    Delete {
+        schema: str,
+        table: str,
+        alias: Option<str>,
+        where_expr: Option<ExprId>,
+        returning: Vec<SelectItem>,
+    },
+    Select {
+        items: Vec<SelectItem>,
+        from_schema: Option<str>,
+        from_table: Option<str>,
+        from_alias: Option<str>,
+        where_expr: Option<ExprId>,
+        order_by: Vec<OrderItem>,
+        limit: Option<ExprId>,
+        offset: Option<ExprId>,
+        contract: PlanContract,
+    },
+    Explain {
+        from_schema: Option<str>,
+        from_table: Option<str>,
+        where_expr: Option<ExprId>,
+    },
+}
+
+pub struct ParsedScript {
+    pub stmts: Vec<Stmt>
+    pub arena: ExprArena
+}

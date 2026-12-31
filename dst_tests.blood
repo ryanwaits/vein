@@ -625,3 +625,145 @@ test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs
         assert final_rows[0u64].rows[1u64][0u64] == "committed_a"
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. M1b: Pure Span Lexer, Pratt Precedence, i64::MIN, $tag$, Nested /* */, Quoted Keywords & 42601
+// ---------------------------------------------------------------------------
+
+fn assert_parse_fails_42601(sql: str) {
+    let code: str = try {
+        let _ = parse_sql(sql)?
+        ""
+    } catch {
+        SqlError { sqlstate, .. } => sqlstate,
+    }
+    assert code == "42601"
+}
+
+test "m1b: parser precedence, i64::MIN, dollar quotes, nested comments, quoted keywords & 42601" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("m1b_parse.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        // Precedence, left-associativity, unary minus, i64::MIN, nested /* /* */ */ comment
+        let res: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT /* outer /* inner */ still comment */ 1 + 2 * 3, (1 + 2) * 3, 10 - 3 - 2, -9223372036854775808",
+            [],
+        )?
+        assert res[0u64].rows[0u64][0u64] == "7"
+        assert res[0u64].rows[0u64][1u64] == "9"
+        assert res[0u64].rows[0u64][2u64] == "5"
+        assert res[0u64].rows[0u64][3u64] == "-9223372036854775808"
+
+        // Quoted SQL keywords as table/column names + embedded ';' inside '...' and $tag$...$tag$
+        let _ = sql_exec_params(
+            mut eng,
+            mut s,
+            r#"CREATE TABLE "select" ("order" int, "from" text); INSERT INTO "select" ("order", "from") VALUES (10-3, $$a;b'c$$), (2, $tag$foo; $$bar$$ 'baz'$tag$)"#,
+            [],
+        )?
+        let q: Vec<QueryResult> = sql_exec_params(mut eng, mut s, r#"SELECT "order", "from" FROM "select""#, [])?
+        assert q[0u64].rows.len() == 2u64
+        assert q[0u64].rows[0u64][0u64] == "7"
+        assert q[0u64].rows[0u64][1u64] == "a;b'c"
+        assert q[0u64].rows[1u64][0u64] == "2"
+        assert q[0u64].rows[1u64][1u64] == r"foo; $$bar$$ 'baz'"
+
+        // Shared lexer parameter counting ignores strings, dollar quotes, and comments
+        assert lex_max_param(r"SELECT $2, '$99', $$ $88 $$, /* $77 */ $1 -- $66") == 2u16
+
+        // Strict 42601 syntax rejections
+        assert_parse_fails_42601("SELECT 'unterminated")
+        assert_parse_fails_42601(r"SELECT $$unterminated")
+        assert_parse_fails_42601("SELECT \"unterminated")
+        assert_parse_fails_42601("SELECT /* outer /* inner */ 1")
+        assert_parse_fails_42601("SELECT café")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. M1b: SQL 3VL Truth Table, Typed Comparisons, Scalar Helpers & Multi-Stmt Implicit Tx
+// ---------------------------------------------------------------------------
+
+test "m1b: SQL 3VL, typed comparisons, LEAST/GREATEST/CASE & multi-stmt implicit tx rollback" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("m1b_3vl.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let r: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT NULL = NULL, NULL <> 'x', NOT (NULL = 1), (NULL = 1) OR true, (NULL = 1) AND false, NULL IS DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL",
+            [],
+        )?
+        assert r[0u64].row_nulls[0u64][0u64] == true
+        assert r[0u64].row_nulls[0u64][1u64] == true
+        assert r[0u64].row_nulls[0u64][2u64] == true
+        assert r[0u64].rows[0u64][3u64] == "t"
+        assert r[0u64].rows[0u64][4u64] == "f"
+        assert r[0u64].rows[0u64][5u64] == "t"
+        assert r[0u64].rows[0u64][6u64] == "t"
+
+        // Typed int comparison (10 > 2 is true, unlike string compare!) + COALESCE/LEAST/GREATEST/CASE
+        let r2: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT 10 > 2, COALESCE(NULL, 'ok'), LEAST(NULL, 5, 2), GREATEST(NULL, 5, 2), CASE WHEN 2 > 1 THEN 'yes' ELSE 'no' END",
+            [],
+        )?
+        assert r2[0u64].rows[0u64][0u64] == "t"
+        assert r2[0u64].rows[0u64][1u64] == "ok"
+        assert r2[0u64].rows[0u64][2u64] == "2"
+        assert r2[0u64].rows[0u64][3u64] == "5"
+        assert r2[0u64].rows[0u64][4u64] == "yes"
+
+        // Multi-statement Simple Query implicit transaction: stmt 2 error MUST roll back stmt 1!
+        let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE atomic_q (v int)", [])?
+        let err_code: str = try {
+            let _ = sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO atomic_q VALUES (1); INSERT INTO does_not_exist VALUES (2)",
+                [],
+            )?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert err_code == "42P01"
+        let chk: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT v FROM atomic_q", [])?
+        assert chk[0u64].rows.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. M1b: Property/Fuzz Target for Pure SQL Lexer & Parser (0 Panics/Traps)
+// ---------------------------------------------------------------------------
+
+test "m1b: fuzz sql lexer and parser never panic on arbitrary input" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let vocab: Vec<str> = [
+        "SELECT ", "FROM ", "WHERE ", "INSERT INTO ", "VALUES ", "UPDATE ", "SET ",
+        "DELETE ", "CREATE TABLE ", "ALTER TABLE ", "DROP ", "BEGIN", "COMMIT", "ROLLBACK",
+        "(", ")", ",", ";", ".", "*", "+", "-", "/", "%", "=", "!=", "<>", "<=", ">=",
+        "::int", "::text[]", "||", "->", "->>", "@>", "?", "$1", "$99",
+        "NULL", "TRUE", "FALSE", "AND ", "OR ", "NOT ", "IS ", "IN ", "LIKE ", "ANY",
+        r"'abc''d'", r#""select""#, r"$$a;b$$", r"$t$x$t$", "-- c\n", "/* /* nested */ */",
+        "9223372036854775808", "0", "42", " ", "'unterm", "/* unterm", r"$$unterm",
+    ]
+    let pieces: u64 = 1u64 + t.pick(16u64)
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    for _ in 0..pieces {
+        let idx: u64 = t.pick(vocab.len())
+        buf.push_str(vocab[idx])
+    }
+    let sql: str = (try buf.to_str()).ok() ?? ""
+    let _: Option<ParsedScript> = try parse_sql(sql)
+    let mp: u16 = lex_max_param(sql)
+    assert mp <= 99u16
+}
