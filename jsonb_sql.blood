@@ -711,6 +711,21 @@ fn pad4(n: i64) -> str {
     else { "$n" }
 }
 
+fn pad6(n: i64) -> str {
+    let s: str = "$n"
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    let pad: u64 = if s.len() < 6u64 { 6u64 - s.len() } else { 0u64 }
+    for _ in 0..pad { b.push_byte('0') }
+    b.push_str(s)
+    (try b.to_str()).ok() ?? s
+}
+
+fn pad3(n: i64) -> str {
+    if n < 10i64 { "00$n" }
+    else if n < 100i64 { "0$n" }
+    else { "$n" }
+}
+
 pub fn sql_to_char_ts(unix_us: i64, fmt: str) -> str {
     let day_us: i64 = 86_400_000_000i64
     let days: i64 = floor_div_i64(unix_us, day_us)
@@ -719,11 +734,16 @@ pub fn sql_to_char_ts(unix_us: i64, fmt: str) -> str {
     let hh: i64 = rem_us / 3_600_000_000i64
     let mi: i64 = (rem_us % 3_600_000_000i64) / 60_000_000i64
     let ss: i64 = (rem_us % 60_000_000i64) / 1_000_000i64
+    let us: i64 = rem_us % 1_000_000i64
+    let ms: i64 = us / 1_000i64
     let s: str = fmt.replace("YYYY", pad4(y))
     s = s.replace("MM", pad2(m))
     s = s.replace("DD", pad2(d))
     s = s.replace("HH24", pad2(hh))
     s = s.replace("MI", pad2(mi))
     s = s.replace("SS", pad2(ss))
+    s = s.replace("US", pad6(us))
+    s = s.replace("MS", pad3(ms))
+    s = s.replace("\"", "")
     s
 }

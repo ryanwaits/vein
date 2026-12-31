@@ -1997,7 +1997,7 @@ pub fn serve_pgwire_opts(
             .Batch => "batch",
             .Ephemeral => "ephemeral",
         }
-        std.sys.Stdio.write_out("vein 0.5.2-beta listening on $host:$bound_port (durability=$dur_label)\n")?
+        std.sys.Stdio.write_out("vein 0.5.3-beta listening on $host:$bound_port (durability=$dur_label)\n")?
         std.sys.Stdio.write_out("READY postgresql://postgres@$host:$bound_port/main\n")?
         std.sys.Stdio.write_out("connect: psql -h $host -p $bound_port -d main\n")?
     }

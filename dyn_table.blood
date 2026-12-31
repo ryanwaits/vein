@@ -368,6 +368,21 @@ pub fn eval_expr_ast(
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
 ) -> DynVal needs { std.sys.Random } fails { SqlError } {
+    eval_expr_ast_vals(arena, eid, ds, schema_id, row_slot, has_row, [], now_us, mut uuid_nonce, params)?
+}
+
+fn eval_expr_ast_vals(
+    arena: ExprArena,
+    eid: ExprId,
+    ds: DynStore,
+    schema_id: u32,
+    row_slot: u32,
+    has_row: bool,
+    row_vals: [DynVal],
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynVal>,
+) -> DynVal needs { std.sys.Random } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
         .Null | .DefaultVal | .RowStar { .. } => .Null,
@@ -382,16 +397,20 @@ pub fn eval_expr_ast(
             dyn_val_clone(params[pnum.to_u64() - 1u64])
         }
         .Column { name, .. } => {
-            if !has_row {
+            if !has_row && row_vals.len == 0u64 {
                 fail SqlError { sqlstate: "42703", message: "column '$name' cannot be resolved without FROM", hint: "" }
             }
             let .Some(ci) = schema_find_col(ds.schemas[schema_id.to_u64()], name) else {
                 fail SqlError { sqlstate: "42703", message: "column '$name' does not exist", hint: "" }
             }
-            dyn_row_cell_val(ds, schema_id, row_slot, ci)
+            if row_vals.len > 0u64 {
+                if ci < row_vals.len { dyn_val_clone(row_vals[ci]) } else { dyn_val_clone(ds.schemas[schema_id.to_u64()].cols[ci].missing_val) }
+            } else {
+                dyn_row_cell_val(ds, schema_id, row_slot, ci)
+            }
         }
         .Unary { op, expr } => {
-            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let v: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             match op {
                 .Not => tribool_to_dyn_val(tri_not(dyn_val_to_tribool(v))),
                 .Pos => v,
@@ -405,32 +424,32 @@ pub fn eval_expr_ast(
             }
         }
         .IsNull { expr, negated } => {
-            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let v: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             let is_n: bool = v is .Null
             .Bool(if negated { !is_n } else { is_n })
         }
         .Cast { expr, target } => {
-            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let v: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             cast_dyn_val(v, target.oid)
         }
         .Binary { op, left, right } => {
             // Short-circuit 3VL AND / OR
             if op == .And {
-                let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let lv: DynVal = eval_expr_ast_vals(arena, left, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 let lt: TriBool = dyn_val_to_tribool(lv)
                 if lt == .False { return .Bool(false) }
-                let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let rv: DynVal = eval_expr_ast_vals(arena, right, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 return tribool_to_dyn_val(tri_and(lt, dyn_val_to_tribool(rv)))
             }
             if op == .Or {
-                let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let lv: DynVal = eval_expr_ast_vals(arena, left, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 let lt: TriBool = dyn_val_to_tribool(lv)
                 if lt == .True { return .Bool(true) }
-                let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let rv: DynVal = eval_expr_ast_vals(arena, right, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 return tribool_to_dyn_val(tri_or(lt, dyn_val_to_tribool(rv)))
             }
-            let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
-            let rv: DynVal = eval_expr_ast(arena, right, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let lv: DynVal = eval_expr_ast_vals(arena, left, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let rv: DynVal = eval_expr_ast_vals(arena, right, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             match op {
                 .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .IsDistinctFrom | .IsNotDistinctFrom => {
                     tribool_to_dyn_val(eval_cmp_op(op, lv, rv))
@@ -543,12 +562,12 @@ pub fn eval_expr_ast(
             }
         }
         .InList { expr, list, negated } => {
-            let lv: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let lv: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             if lv is .Null { return .Null }
             let saw_null: bool = false
             let matched: bool = false
             for i in 0..list.len() {
-                let rv: DynVal = eval_expr_ast(arena, list[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let rv: DynVal = eval_expr_ast_vals(arena, list[i], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 if rv is .Null {
                     saw_null = true
                 } else if eval_cmp_op(.Eq, lv, rv) == .True {
@@ -565,8 +584,8 @@ pub fn eval_expr_ast(
             .Bool(negated)
         }
         .AnyOp { op, left, array_expr } => {
-            let lv: DynVal = eval_expr_ast(arena, left, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
-            let av: DynVal = eval_expr_ast(arena, array_expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let lv: DynVal = eval_expr_ast_vals(arena, left, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let av: DynVal = eval_expr_ast_vals(arena, array_expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             if (lv is .Null) || (av is .Null) { return .Null }
             match av {
                 .Array(elems) => {
@@ -591,14 +610,14 @@ pub fn eval_expr_ast(
         .ArrayLit { elems } => {
             let out: Vec<DynVal> = Vec.with_capacity(elems.len())
             for i in 0..elems.len() {
-                out.push(eval_expr_ast(arena, elems[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?)
+                out.push(eval_expr_ast_vals(arena, elems[i], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?)
             }
             .Array(out)
         }
         .Between { expr, low, high, negated } => {
-            let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
-            let lo: DynVal = eval_expr_ast(arena, low, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
-            let hi: DynVal = eval_expr_ast(arena, high, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            let v: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let lo: DynVal = eval_expr_ast_vals(arena, low, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let hi: DynVal = eval_expr_ast_vals(arena, high, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
             let c1: TriBool = eval_cmp_op(.Gte, v, lo)
             let c2: TriBool = eval_cmp_op(.Lte, v, hi)
             let tb: TriBool = tri_and(c1, c2)
@@ -612,16 +631,49 @@ pub fn eval_expr_ast(
                 let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
                 return .Uuid(hi, lo)
             }
+            if name == "to_char" && args.len() == 2u64 {
+                let tv: DynVal = eval_expr_ast_vals(arena, args[0u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+                let fv: DynVal = eval_expr_ast_vals(arena, args[1u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+                if (tv is .Null) || (fv is .Null) { return .Null }
+                let us: i64 = match tv {
+                    .TimestampUs(u) => u,
+                    _ => match dyn_val_from_cell(dyn_val_to_cell(tv), 1184u32) {
+                        .TimestampUs(u) => u,
+                        _ => now_us,
+                    },
+                }
+                return .Text(sql_to_char_ts(us, dyn_val_to_cell(fv).text))
+            }
+            if name == "make_interval" {
+                let total_us: i64 = 0i64
+                let ai: u64 = 0u64
+                while ai + 1u64 < args.len() {
+                    let kn: DynVal = eval_expr_ast_vals(arena, args[ai], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+                    let kv: DynVal = eval_expr_ast_vals(arena, args[ai + 1u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+                    if (kn is .Null) || (kv is .Null) { return .Null }
+                    let key_s: str = std.text.ascii_lower_str(dyn_val_to_cell(kn).text)
+                    let fv: f64 = (try std.num.parse_f64(dyn_val_to_cell(kv).text)).ok() ?? 0.0
+                    if key_s == "secs" || key_s == "seconds" { total_us += (fv * 1_000_000.0).to_i64() }
+                    else if key_s == "mins" || key_s == "minutes" { total_us += (fv * 60_000_000.0).to_i64() }
+                    else if key_s == "hours" { total_us += (fv * 3_600_000_000.0).to_i64() }
+                    else if key_s == "days" { total_us += (fv * 86_400_000_000.0).to_i64() }
+                    else if key_s == "weeks" { total_us += (fv * 604_800_000_000.0).to_i64() }
+                    else if key_s == "months" { total_us += (fv * 2_592_000_000_000.0).to_i64() }
+                    else if key_s == "years" { total_us += (fv * 31_536_000_000_000.0).to_i64() }
+                    ai += 2u64
+                }
+                return .Int(total_us)
+            }
             if name == "coalesce" {
                 for i in 0..args.len() {
-                    let av: DynVal = eval_expr_ast(arena, args[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    let av: DynVal = eval_expr_ast_vals(arena, args[i], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                     if !(av is .Null) { return av }
                 }
                 return .Null
             }
             if name == "nullif" && args.len() == 2u64 {
-                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
-                let b: DynVal = eval_expr_ast(arena, args[1u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let a: DynVal = eval_expr_ast_vals(arena, args[0u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ast_vals(arena, args[1u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 if eval_cmp_op(.Eq, a, b) == .True { return .Null }
                 return a
             }
@@ -630,7 +682,7 @@ pub fn eval_expr_ast(
                 let want_min: bool = name == "least"
                 let best: Option<DynVal> = .None
                 for i in 0..args.len() {
-                    let av: DynVal = eval_expr_ast(arena, args[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    let av: DynVal = eval_expr_ast_vals(arena, args[i], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                     if av is .Null { continue }
                     match best {
                         .None => best = .Some(av),
@@ -646,12 +698,12 @@ pub fn eval_expr_ast(
                 return best ?? .Null
             }
             if name == "lower" && args.len() == 1u64 {
-                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let a: DynVal = eval_expr_ast_vals(arena, args[0u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 return .Text(std.text.ascii_lower_str(dyn_val_to_cell(a).text))
             }
             if name == "upper" && args.len() == 1u64 {
-                let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let a: DynVal = eval_expr_ast_vals(arena, args[0u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 let s: str = dyn_val_to_cell(a).text
                 let b = std.bytes.Bytes.with_capacity(s.len())
@@ -663,7 +715,7 @@ pub fn eval_expr_ast(
             }
             if name == "length" || name == "char_length" {
                 if args.len() == 1u64 {
-                    let a: DynVal = eval_expr_ast(arena, args[0u64], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    let a: DynVal = eval_expr_ast_vals(arena, args[0u64], ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                     if a is .Null { return .Null }
                     return .Int(dyn_val_to_cell(a).text.len().to_i64())
                 }
@@ -672,27 +724,27 @@ pub fn eval_expr_ast(
         }
         .Case { operand, whens, else_expr } => {
             let op_val: Option<DynVal> = match operand {
-                .Some(oe) => .Some(eval_expr_ast(arena, oe, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?),
+                .Some(oe) => .Some(eval_expr_ast_vals(arena, oe, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?),
                 .None => .None,
             }
             for i in 0..whens.len() {
-                let cv: DynVal = eval_expr_ast(arena, whens[i].cond, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                let cv: DynVal = eval_expr_ast_vals(arena, whens[i].cond, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 let hit: bool = match op_val {
                     .Some(ov) => eval_cmp_op(.Eq, ov, cv) == .True,
                     .None => dyn_val_to_tribool(cv) == .True,
                 }
                 if hit {
-                    return eval_expr_ast(arena, whens[i].result, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+                    return eval_expr_ast_vals(arena, whens[i].result, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
                 }
             }
             match else_expr {
-                .Some(ee) => eval_expr_ast(arena, ee, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?,
+                .Some(ee) => eval_expr_ast_vals(arena, ee, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?,
                 .None => .Null,
             }
         }
         .IntervalLit { spec } => .Int(sql_parse_interval_us(spec)?),
         .AtTimeZone { expr, .. } => {
-            eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+            eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
         }
         .InSubquery { .. } | .ScalarSubquery { .. } | .ExistsSubquery { .. }
         | .RowLit { .. } | .Subscript { .. } | .WindowFunc { .. } => {
@@ -820,7 +872,7 @@ fn project_select_items(
                     }
                 }
                 .None => match expr_map[k] {
-                    .Some(eid) => eval_expr_ast(arena, eid, ds, schema_id, 0u32, false, now_us, mut uuid_nonce, params)?,
+                    .Some(eid) => eval_expr_ast_vals(arena, eid, ds, schema_id, 0u32, false, matched_rows[r].view_of(), now_us, mut uuid_nonce, params)?,
                     .None => .Null,
                 },
             }
@@ -869,6 +921,7 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
             {
                 return 20u32
             }
+            if name == "array_remove" { return 1009u32 }
             if name == "pg_backend_pid" { return 23u32 }
             if name == "to_regclass" { return 26u32 }
             if name == "decode" { return 17u32 }

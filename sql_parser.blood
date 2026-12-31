@@ -54,6 +54,7 @@ pub enum TokKind {
     VecCos,      // <=>
     VecIp,       // <#>
     AtAt,        // @@
+    FatArrow,    // =>
     Eof,
 }
 
@@ -305,6 +306,11 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
         }
         if i + 1u64 < n {
             let b2: u8 = sql.byte(i + 1u64)
+            if b == '=' && b2 == '>' {
+                out.push(Token { kind: .FatArrow, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
             if b == '@' && b2 == '@' {
                 out.push(Token { kind: .AtAt, start: i.to_u32(), len: 2u32 })
                 i += 2u64
@@ -1085,7 +1091,22 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
                 } else {
                     distinct = p_eat_kw(mut p, "distinct")
                     while true {
-                        args.push(p_parse_expr(mut p, mut arena)?)
+                        // Named argument syntax: `make_interval(secs => $1)`
+                        if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+                            && p_peek_at(p, 1u64).kind == .FatArrow
+                        {
+                            let arg_name: str = p_expect_ident(mut p)?
+                            p.pos += 1u64 // consume `=>`
+                            let val_e: ExprId = p_parse_expr(mut p, mut arena)?
+                            if name == "make_interval" {
+                                args.push(expr_arena_push(mut arena, .Str(arg_name)))
+                                args.push(val_e)
+                            } else {
+                                args.push(val_e)
+                            }
+                        } else {
+                            args.push(p_parse_expr(mut p, mut arena)?)
+                        }
                         if !p_eat_kind(mut p, .Comma) { break }
                     }
                     if p_is_kw(p, "order") && p_is_kw_at(p, 1u64, "by") {
@@ -2766,6 +2787,26 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
             let (jalias, jcols) = p_parse_from_alias_and_cols(mut p)?
             let on_expr: Option<ExprId> = if p_eat_kw(mut p, "on") {
                 .Some(p_parse_expr(mut p, mut arena)?)
+            } else if p_eat_kw(mut p, "using") {
+                let ucols: Vec<str> = p_parse_ident_list_parens(mut p)?
+                let left_tbl: Option<str> = if joins.len() == 0u64 {
+                    match from_alias { .Some(a) => .Some(a.clone()), .None => match from_table { .Some(t) => .Some(t.clone()), .None => .None } }
+                } else {
+                    let prev_j: JoinClause = joins[joins.len() - 1u64]
+                    match prev_j.alias { .Some(a) => .Some(a.clone()), .None => .Some(prev_j.table.clone()) }
+                }
+                let right_tbl: Option<str> = match jalias { .Some(a) => .Some(a.clone()), .None => .Some(jtbl.clone()) }
+                let acc_on: Option<ExprId> = .None
+                for ui in 0..ucols.len() {
+                    let lc: ExprId = expr_arena_push(mut arena, .Column { table: left_tbl.clone(), name: ucols[ui].clone() })
+                    let rc: ExprId = expr_arena_push(mut arena, .Column { table: right_tbl.clone(), name: ucols[ui].clone() })
+                    let eq_e: ExprId = expr_arena_push(mut arena, .Binary { op: .Eq, left: lc, right: rc })
+                    acc_on = match acc_on {
+                        .None => .Some(eq_e),
+                        .Some(prev_e) => .Some(expr_arena_push(mut arena, .Binary { op: .And, left: prev_e, right: eq_e })),
+                    }
+                }
+                acc_on
             } else {
                 .None
             }

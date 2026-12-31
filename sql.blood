@@ -220,7 +220,7 @@ pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
     if lo == "application_name" { return sess.application_name.clone() }
     if lo == "search_path" { return sess.search_path.clone() }
     if lo == "timezone" || lo == "time zone" { return sess.timezone.clone() }
-    if lo == "server_version" { return "18.0 (vein 0.5.2-beta)" }
+    if lo == "server_version" { return "18.0 (vein 0.5.3-beta)" }
     if lo == "standard_conforming_strings" { return "on" }
     if lo == "client_encoding" || lo == "server_encoding" { return "UTF8" }
     if lo == "transaction_isolation" || lo == "default_transaction_isolation" { return "read committed" }
@@ -844,6 +844,7 @@ fn exec_constant_select(
                 .TimestampUs(_) => OID_TIMESTAMPTZ,
                 .Uuid(_, _) => OID_UUID,
                 .Jsonb(_) => OID_JSONB,
+                .Array(_) => 1009i32,
                 _ => OID_TEXT,
             }
         }

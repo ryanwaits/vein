@@ -142,6 +142,28 @@ def main():
                 ("array.any_and_agg", """
                     SELECT array_agg(email ORDER BY id) FROM users WHERE 'vip' = ANY(tags)
                 """),
+                ("array.remove", """
+                    SELECT array_remove(ARRAY['a', 'b', 'a', 'c'], 'a')
+                """),
+                ("query.join_using", """
+                    SELECT a.id, b.id AS bid
+                    FROM (SELECT 1 AS id) a
+                    JOIN (SELECT 1 AS id) b USING (id)
+                """),
+                ("catalog.info_schema_char_max_len", """
+                    SELECT column_name, character_maximum_length
+                    FROM information_schema.columns
+                    WHERE table_name = 'users' AND column_name = 'email'
+                """),
+                ("catalog.pg_sequences", """
+                    SELECT count(*) >= 0 FROM pg_catalog.pg_sequences
+                """),
+                ("func.make_interval_and_to_char", """
+                    SELECT to_char(('2026-12-31T12:00:00Z'::timestamptz - make_interval(secs => 60)) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                """),
+                ("func.hashtextextended_nonnull", """
+                    SELECT hashtextextended('vein', 0) IS NOT NULL
+                """),
                 ("jsonb.build_object", """
                     SELECT jsonb_build_object('user', email, 'tier', tier) FROM users WHERE id = 1
                 """),

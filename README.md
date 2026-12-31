@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Vein is early beta (`v0.5.2-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
+> **Vein is early beta (`v0.5.3-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
 > CLI flags and WAL format may change before `1.0`. Targets [Blood](https://blood-lang.org) `v0.0.28`.
 
 Stop waiting for Docker containers to boot, or running database tests one-by-one so they don't clobber each other.
@@ -108,7 +108,7 @@ Your `main` database stays untouched, and parallel workers never fight over shar
 
 Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-migration production schema (89 tables, 909 columns, 6 triggers, verified 0-diff against Postgres 18):
 
-| Workload | PostgreSQL 18 | `vein 0.5.2-beta` | Speedup |
+| Workload | PostgreSQL 18 | `vein 0.5.3-beta` | Speedup |
 |---|---|---|---|
 | **247-file migration chain** (89 tables, 6 triggers) | 844 ms | **271 ms** (`batch`) / **318 ms** (`sync`) | **2.6× – 3.1× faster** |
 | **16× `CREATE DATABASE ... TEMPLATE main`** (89 tables, full `fsync`) | 4,308 ms (269 ms/fork) | **68.4 ms** (4.27 ms/fork) | **63× faster** |
@@ -119,7 +119,7 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 
 ## Honest Status: What Vein Is — and Isn't Yet
 
-Vein is currently **v0.5.2-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
+Vein is currently **v0.5.3-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
 
 | Capability | Status | Notes |
 |---|---|---|
@@ -170,7 +170,7 @@ blood check --all-errors   # Type-check & verify zero-unsafe invariants
 blood test --guard         # Run all 29 guarded tests (DST crash sweeps, fuzzers, SQL/vector/FTS parity)
 blood build -o ./vein      # Compile 1.9 MB native release binary
 
-# Run the live differential parity oracle against native PostgreSQL 18 (36/36 0-diff)
+# Run the live differential parity oracle against native PostgreSQL 18 (42/42 0-diff)
 uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 ```
 
@@ -178,6 +178,6 @@ uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 
 ## Where Vein Is Headed
 
-1. **v0.5 Beta (Now):** Zero-Docker, ~2 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`) with sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, built-in pure-Blood `pgvector` & FTS, and 36/36 0-diff differential parity against PostgreSQL 18.
+1. **v0.5 Beta (Now):** Zero-Docker, ~2 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`) with sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, built-in pure-Blood `pgvector` & FTS, and 42/42 0-diff differential parity against PostgreSQL 18.
 2. **Next:** `linux-arm64` release builds, Homebrew tap (`brew install`), `COPY ... TO STDOUT`, and broader real-world app & ORM test coverage.
 3. **Long-Term:** The default instant-branching Postgres runtime for parallel CI pipelines and AI coding agent sandboxes.

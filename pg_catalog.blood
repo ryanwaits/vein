@@ -580,6 +580,7 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_trigger"
         || lo == "pg_stat_user_tables"
         || lo == "pg_am"
+        || lo == "pg_sequences"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -986,6 +987,50 @@ pub fn build_pg_catalog_scratch(
                 vrow_push(mut scratch, mut sref, toid, [.Int(2i64), .Text("heap"), .Text("t")])
                 vrow_push(mut scratch, mut sref, toid, [.Int(403i64), .Text("btree"), .Text("i")])
             }
+        } else if tname == "pg_sequences" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2602u32, "pg_sequences", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "sequencename", 25u32),
+                vcol(3u16, "sequenceowner", 25u32),
+                vcol(4u16, "data_type", 25u32),
+                vcol(5u16, "start_value", 20u32),
+                vcol(6u16, "min_value", 20u32),
+                vcol(7u16, "max_value", 20u32),
+                vcol(8u16, "increment_by", 20u32),
+                vcol(9u16, "cycle", 16u32),
+                vcol(10u16, "cache_size", 20u32),
+                vcol(11u16, "last_value", 20u32),
+            ])
+            if populate_rows {
+                let skeys: Vec<str> = user_ds.catalogs[ucid].sequences.keys_view().to_vec()
+                for si in 0..skeys.len() {
+                    let full_n: str = skeys[si]
+                    let sch_n: str = "public"
+                    let seq_n: str = full_n.clone()
+                    let dot_opt: Option<u64> = try full_n.find(".")
+                    if dot_opt is .Some(di) {
+                        sch_n = full_n[0u64..di].clone()
+                        seq_n = full_n[(di + 1u64)..full_n.len()].clone()
+                    }
+                    let last_v: DynVal = match user_ds.catalogs[ucid].sequences.lookup(full_n) {
+                        .Some(st) => if st.is_called { .Int(st.current_val) } else { .Null },
+                        .None => .Null,
+                    }
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Text(sch_n),
+                        .Text(seq_n),
+                        .Text("postgres"),
+                        .Text("bigint"),
+                        .Int(1i64),
+                        .Int(1i64),
+                        .Int(9223372036854775807i64),
+                        .Int(1i64),
+                        .Bool(false),
+                        .Int(1i64),
+                        last_v,
+                    ])
+                }
+            }
         } else if tname == "pg_attribute" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 1249u32, "pg_attribute", [
                 vcol(1u16, "attrelid", 26u32),
@@ -1329,6 +1374,9 @@ pub fn build_pg_catalog_scratch(
                 vcol(7u16, "is_nullable", 25u32),
                 vcol(8u16, "data_type", 25u32),
                 vcol(9u16, "udt_name", 25u32),
+                vcol(10u16, "character_maximum_length", 23u32),
+                vcol(11u16, "numeric_precision", 23u32),
+                vcol(12u16, "numeric_scale", 23u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1349,6 +1397,9 @@ pub fn build_pg_catalog_scratch(
                             .Text(if col.not_null { "NO" } else { "YES" }),
                             .Text(dt),
                             .Text(udt),
+                            .Null,
+                            .Null,
+                            .Null,
                         ])
                     }
                 }

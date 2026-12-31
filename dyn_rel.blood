@@ -1318,6 +1318,26 @@ fn eval_expr_ctx_vt(
             if name == "pg_table_is_visible" {
                 return .Bool(true)
             }
+            if name == "make_interval" {
+                let total_us: i64 = 0i64
+                let ai: u64 = 0u64
+                while ai + 1u64 < args.len() {
+                    let kn: DynVal = eval_expr_ctx_vt(arena, args[ai], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let kv: DynVal = eval_expr_ctx_vt(arena, args[ai + 1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if (kn is .Null) || (kv is .Null) { return .Null }
+                    let key_s: str = std.text.ascii_lower_str(dyn_val_to_cell(kn).text)
+                    let fv: f64 = (try std.num.parse_f64(dyn_val_to_cell(kv).text)).ok() ?? 0.0
+                    if key_s == "secs" || key_s == "seconds" { total_us += (fv * 1_000_000.0).to_i64() }
+                    else if key_s == "mins" || key_s == "minutes" { total_us += (fv * 60_000_000.0).to_i64() }
+                    else if key_s == "hours" { total_us += (fv * 3_600_000_000.0).to_i64() }
+                    else if key_s == "days" { total_us += (fv * 86_400_000_000.0).to_i64() }
+                    else if key_s == "weeks" { total_us += (fv * 604_800_000_000.0).to_i64() }
+                    else if key_s == "months" { total_us += (fv * 2_592_000_000_000.0).to_i64() }
+                    else if key_s == "years" { total_us += (fv * 31_536_000_000_000.0).to_i64() }
+                    ai += 2u64
+                }
+                return .Int(total_us)
+            }
             if name == "hashtext" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
@@ -1327,6 +1347,39 @@ fn eval_expr_ctx_vt(
                     h = (h ^ s.byte(k).to_u32()).wrapping_mul(16777619u32)
                 }
                 return .Int(h.to_i32().to_i64())
+            }
+            if name == "hashtextextended" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let seed_v: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (seed_v is .Null) { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let seed: u64 = (dyn_val_as_i64(seed_v) ?? 0i64).to_u64()
+                let h: u64 = 14695981039346656037u64 ^ seed
+                for k in 0..s.len() {
+                    h = (h ^ s.byte(k).to_u64()).wrapping_mul(1099511628211u64)
+                }
+                return .Int(h.to_i64())
+            }
+            if name == "array_remove" && args.len() == 2u64 {
+                let av: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let tv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if av is .Null { return .Null }
+                let elems: Vec<DynVal> = match av {
+                    .Array(xs) => xs,
+                    other => {
+                        let ps: Vec<str> = parse_pg_array_text(dyn_val_to_cell(other).text)
+                        let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
+                        for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
+                        tmp
+                    }
+                }
+                let out_elems: Vec<DynVal> = Vec.with_capacity(elems.len())
+                for k in 0..elems.len() {
+                    if eval_cmp_op(.IsDistinctFrom, elems[k], tv) == .True {
+                        out_elems.push(dyn_val_clone(elems[k]))
+                    }
+                }
+                return .Array(out_elems)
             }
             if name == "width_bucket" && args.len() == 2u64 {
                 let ov: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -2423,6 +2476,17 @@ fn eval_agg_expr_on_group(
             let is_n: bool = v is .Null
             return .Bool(if negated { !is_n } else { is_n })
         }
+        .Int(v) => return .Int(v),
+        .Bool(b) => return .Bool(b),
+        .Str(s) => return .Text(s.clone()),
+        .ScalarSubquery { subq_id } => {
+            let sub_res: QueryResult = exec_subquery_plan(
+                ds, vis_ref, arena.subqueries[subq_id.to_u64()], arena,
+                has_outer, outer_bindings, outer_slots, now_us, mut uuid_nonce, params, sess_info,
+            )?
+            if sub_res.rows.len() == 0u64 || sub_res.rows[0u64].len() == 0u64 { return .Null }
+            return dyn_val_clone(sub_res.rows[0u64][0u64])
+        }
         _ => (),
     }
     if group_indices.len == 0u64 {
@@ -2537,8 +2601,14 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             }
             if name == "count" || name == "sum" || name == "avg" || name == "length" || name == "char_length"
                 || name == "octet_length" || name == "strpos" || name == "jsonb_array_length" || name == "extract" || name == "currval"
+                || name == "hashtextextended"
             {
                 return 20u32
+            }
+            if name == "array_remove" && args.len() >= 1u64 {
+                let aoid: u32 = infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
+                if aoid != 0u32 { return aoid }
+                return 1009u32
             }
             if (name == "min" || name == "max") && args.len() == 1u64 {
                 return infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
@@ -3400,6 +3470,7 @@ pub fn exec_subquery_plan_locked(
                     .Uuid(_, _) => OID_UUID,
                     .Bytes(_) => OID_BYTEA,
                     .Jsonb(_) => OID_JSONB,
+                    .Array(_) => 1009i32,
                     _ => OID_TEXT,
                 }
                 let lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
