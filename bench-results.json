@@ -1,0 +1,61 @@
+{
+  "meta": {
+    "date": "2026-12-30",
+    "base_rows": 50000,
+    "protocol": "PostgreSQL Wire v3.0 over TCP 127.0.0.1 (persistent socket, zero psql spawn)",
+    "wal_mode": "buffered / synchronous_commit=off (apples-to-apples)"
+  },
+  "vein_tcp": {
+    "binary_kb": 572.5,
+    "preload_50k_ms": 56.2,
+    "branches_tested": 100,
+    "branches_100_total_ms": 28.47,
+    "branch_fork_p50_us": 62.92,
+    "branch_fork_p99_us": 124.04,
+    "branch_lifecycle_avg_ms": 0.285,
+    "physical_pages": 491,
+    "pages_if_copied": 39592,
+    "cow_ram_saved_pct": 98.8,
+    "ivm_tcp_p50_us": 31.33,
+    "ivm_tcp_p99_us": 54.17,
+    "plan_contract_tcp_us": 61.58,
+    "wal_bytes": 2911490
+  },
+  "vein_native": {
+    "engine": "vein 0.1.0 (Blood v0.0.28, zero unsafe)",
+    "base_rows": 50000,
+    "base_ingest_ms": 16,
+    "base_wal_bytes": 2850000,
+    "branches_count": 100,
+    "branch_writes_each": 10,
+    "branches_total_us": 1037,
+    "branch_fork_avg_us": 2,
+    "physical_pages_total": 491,
+    "physical_pages_if_copied": 39592,
+    "page_sharing_ratio_pct": 98,
+    "ivm_reads_count": 1000,
+    "ivm_read_avg_ns": 16,
+    "ivm_read_p99_ns": 125,
+    "full_scan_agg_us": 537,
+    "plan_contract_reject_ns": 8625
+  },
+  "pg18_tcp": {
+    "preload_50k_ms": 182.73,
+    "branches_tested": 20,
+    "branch_fork_p50_ms": 49.32,
+    "branch_fork_p99_ms": 54.47,
+    "branch_lifecycle_avg_ms": 163.3,
+    "branches_100_est_ms": 16330.0,
+    "matview_refresh_p50_ms": 12.68,
+    "matview_refresh_p99_ms": 14.91,
+    "indexed_groupby_tcp_p50_us": 119.08,
+    "indexed_groupby_tcp_p99_us": 226.46,
+    "full_groupby_tcp_p50_ms": 7.46
+  },
+  "speedups": {
+    "branch_fork_x": 783.9,
+    "branches_100_lifecycle_x": 573.6,
+    "live_rollup_vs_pg_matview_refresh_x": 404.7,
+    "live_rollup_vs_pg_indexed_groupby_x": 3.8
+  }
+}

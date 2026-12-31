@@ -1,0 +1,148 @@
+namespace vein
+
+@derive(std.Json, std.Show)
+pub struct BenchReport {
+    pub engine: str
+    pub base_rows: u64
+    pub base_ingest_ms: u64
+    pub base_wal_bytes: u64
+    pub branches_count: u64
+    pub branch_writes_each: u64
+    pub branches_total_us: u64
+    pub branch_fork_avg_us: u64
+    pub physical_pages_total: u64
+    pub physical_pages_if_copied: u64
+    pub page_sharing_ratio_pct: u64
+    pub ivm_reads_count: u64
+    pub ivm_read_avg_ns: u64
+    pub ivm_read_p99_ns: u64
+    pub full_scan_agg_us: u64
+    pub plan_contract_reject_ns: u64
+}
+
+pub fn run_bench(wal_path: str, durable: bool) -> BenchReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, EngineError } {
+    let _ = try std.sys.Fs.remove(wal_path)
+    let eng: VeinEngine = engine_open(wal_path, durable)?
+    defer { let _ = try engine_close(move eng) }
+
+    // 1. Preload 50,000 events into main (in 500-row WAL group commits)
+    let base_rows: u64 = 50_000u64
+    let t0: u64 = std.sys.Clock.now()
+    let batch: Vec<EventRow> = Vec.with_capacity(500u64)
+    let seq: u64 = 1u64
+    for b in 0..100u64 {
+        batch.clear()
+        for j in 0..500u64 {
+            batch.push(EventRow {
+                tenant_id: 1u64 + (seq % 10u64),
+                seq,
+                account_id: 1u64 + (seq % 100u64),
+                delta: ((seq % 200u64).to_i64() - 100i64),
+            })
+            seq += 1u64
+        }
+        let _ = engine_insert_batch(mut eng, 0u32, batch.view_of())?
+    }
+    engine_flush_ivm(mut eng, 0u32)
+    let t1: u64 = std.sys.Clock.now()
+    let base_ingest_ms: u64 = (t1 - t0) / 1_000_000u64
+    let base_wal_bytes: u64 = eng.wal.bytes_written
+
+    // 2. 100 writable agent branches: fork + 10 writes + live DBSP read + drop
+    let branches_count: u64 = 100u64
+    let writes_each: u64 = 10u64
+    let fork_ns_total: u64 = 0u64
+    let b_start: u64 = std.sys.Clock.now()
+    let branch_ids: Vec<u32> = Vec.with_capacity(branches_count)
+
+    for i in 0..branches_count {
+        let name: str = "agent_$i"
+        let f0: u64 = std.sys.Clock.now()
+        let bid: u32 = engine_create_branch(mut eng, name, "main")?
+        let f1: u64 = std.sys.Clock.now()
+        fork_ns_total += (f1 - f0)
+        branch_ids.push(bid)
+
+        let wbatch: Vec<EventRow> = Vec.with_capacity(writes_each)
+        for w in 0..writes_each {
+            wbatch.push(EventRow {
+                tenant_id: 1u64,
+                seq: 100_000u64 + i * 100u64 + w,
+                account_id: 1u64 + (w % 5u64),
+                delta: 42i64,
+            })
+        }
+        let _ = engine_insert_batch(mut eng, bid, wbatch.view_of())?
+        let _ = engine_query_rollup(mut eng, bid, AcctKey { tenant_id: 1u64, account_id: 1u64 })?
+    }
+    let physical_pages_total: u64 = eng.pages.pages.len()
+    let base_pages: u64 = (base_rows + PAGE_ROWS - 1u64) / PAGE_ROWS
+    let physical_pages_if_copied: u64 = (branches_count + 1u64) * (base_pages + 1u64)
+    let sharing_pct: u64 = if physical_pages_if_copied > 0u64 {
+        ((physical_pages_if_copied - physical_pages_total) * 100u64) / physical_pages_if_copied
+    } else {
+        0u64
+    }
+
+    for i in 0..branches_count {
+        engine_drop_branch(mut eng, "agent_$i")?
+    }
+    let b_end: u64 = std.sys.Clock.now()
+    let branches_total_us: u64 = (b_end - b_start) / 1000u64
+    let branch_fork_avg_us: u64 = (fork_ns_total / branches_count) / 1000u64
+
+    // 3. Live DBSP IVM point-rollup latency (1,000 reads interleaved with writes)
+    let ivm_reads: u64 = 1000u64
+    let samples: Vec<u64> = Vec.with_capacity(ivm_reads)
+    let ivm_ns_sum: u64 = 0u64
+    for i in 0..ivm_reads {
+        if i % 10u64 == 0u64 {
+            let _ = engine_insert(mut eng, 0u32, EventRow {
+                tenant_id: 1u64,
+                seq: 900_000u64 + i,
+                account_id: 1u64 + (i % 100u64),
+                delta: 7i64,
+            })?
+        }
+        let r0: u64 = std.sys.Clock.now()
+        let _ = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 + (i % 100u64) })?
+        let r1: u64 = std.sys.Clock.now()
+        let dt: u64 = r1 - r0
+        samples.push(dt)
+        ivm_ns_sum += dt
+    }
+    samples.sort()
+    let ivm_p99_ns: u64 = samples[(ivm_reads * 99u64) / 100u64]
+    let ivm_avg_ns: u64 = ivm_ns_sum / ivm_reads
+
+    // 4. Baseline full-scan aggregation latency (what non-IVM scan costs on 50k rows)
+    let s0: u64 = std.sys.Clock.now()
+    let _ = engine_reference_rollup(eng, 0u32)?
+    let s1: u64 = std.sys.Clock.now()
+    let full_scan_agg_us: u64 = (s1 - s0) / 1000u64
+
+    // 5. Fail-closed Plan Contract rejection latency
+    let c0: u64 = std.sys.Clock.now()
+    let _ = try engine_scan_events(eng, 0u32, .None, 0u64, PlanContract { no_seq_scan: true, max_est_rows: 0u64 })
+    let c1: u64 = std.sys.Clock.now()
+    let contract_ns: u64 = c1 - c0
+
+    BenchReport {
+        engine: "vein 0.1.0 (Blood v0.0.28, zero unsafe)",
+        base_rows,
+        base_ingest_ms,
+        base_wal_bytes,
+        branches_count,
+        branch_writes_each: writes_each,
+        branches_total_us,
+        branch_fork_avg_us,
+        physical_pages_total,
+        physical_pages_if_copied,
+        page_sharing_ratio_pct: sharing_pct,
+        ivm_reads_count: ivm_reads,
+        ivm_read_avg_ns: ivm_avg_ns,
+        ivm_read_p99_ns: ivm_p99_ns,
+        full_scan_agg_us,
+        plan_contract_reject_ns: contract_ns,
+    }
+}

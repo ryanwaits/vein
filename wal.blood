@@ -1,0 +1,263 @@
+namespace vein
+
+pub const WAL_MAGIC: u32 = 0x314C_5756u32 // "VWL1" little-endian
+pub const WAL_HEADER_LEN: u64 = 21u64
+pub const WAL_TRAILER_LEN: u64 = 4u64
+pub const WAL_OVERHEAD: u64 = 25u64
+pub const WAL_MAX_PAYLOAD: u64 = 4096u64
+
+pub const OP_INSERT_EVENT: u8 = 1u8
+pub const OP_CREATE_BRANCH: u8 = 2u8
+pub const OP_DROP_BRANCH: u8 = 3u8
+
+@derive(std.Eq, std.Show, Copy)
+pub struct EventRow {
+    pub tenant_id: u64
+    pub seq: u64
+    pub account_id: u64
+    pub delta: i64
+}
+
+@derive(std.Eq, std.Show)
+pub enum WalOp {
+    InsertEvent { row: EventRow },
+    CreateBranch { parent_id: u32, fork_lsn: u64, name: str },
+    DropBranch,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WalRecord {
+    pub lsn: u64
+    pub branch_id: u32
+    pub op: WalOp
+}
+
+@derive(std.Eq, std.Show)
+pub enum WalError {
+    CorruptHeader,
+    PayloadTooLarge,
+    InvalidUtf8,
+}
+
+pub fn encode_record_into(rec: WalRecord, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    out.push_u32_le(WAL_MAGIC)
+    let payload_len: u32 = match rec.op {
+        .InsertEvent { .. } => 32u32,
+        .CreateBranch { name, .. } => (12u64 + name.len()).to_u32(),
+        .DropBranch => 0u32,
+    }
+    out.push_u32_le(payload_len)
+    out.push_u64_le(rec.lsn)
+    out.push_u32_le(rec.branch_id)
+    match rec.op {
+        .InsertEvent { row } => {
+            out.push_byte(OP_INSERT_EVENT)
+            out.push_u64_le(row.tenant_id)
+            out.push_u64_le(row.seq)
+            out.push_u64_le(row.account_id)
+            out.push_u64_le(row.delta.to_u64())
+        }
+        .CreateBranch { parent_id, fork_lsn, name } => {
+            out.push_byte(OP_CREATE_BRANCH)
+            out.push_u32_le(parent_id)
+            out.push_u64_le(fork_lsn)
+            out.push_str(name)
+        }
+        .DropBranch => {
+            out.push_byte(OP_DROP_BRANCH)
+        }
+    }
+    let body_end: u64 = out.len()
+    let crc: u32 = std.hash.crc32c(out.view_of()[start..body_end])
+    out.push_u32_le(crc)
+}
+
+pub struct DecodedWal {
+    pub records: Vec<WalRecord>
+    pub valid_bytes: u64
+    pub last_lsn: u64
+    pub truncated_tail: bool
+}
+
+/// Scans a raw WAL byte buffer from offset 0, stopping cleanly at the first
+/// torn, truncated, checksum-mismatched, or non-monotonic tail record.
+pub fn decode_wal_bytes(data: [u8]) -> DecodedWal {
+    let records: Vec<WalRecord> = []
+    let pos: u64 = 0u64
+    let last_lsn: u64 = 0u64
+    let truncated: bool = false
+    let total: u64 = data.len
+
+    while pos < total {
+        if total - pos < WAL_OVERHEAD {
+            truncated = true
+            break
+        }
+        let magic: u32 = std.bytes.load_u32_le(data, pos)
+        if magic != WAL_MAGIC {
+            truncated = true
+            break
+        }
+        let payload_len: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        if payload_len > WAL_MAX_PAYLOAD {
+            truncated = true
+            break
+        }
+        let rec_len: u64 = WAL_OVERHEAD + payload_len
+        if total - pos < rec_len {
+            truncated = true
+            break
+        }
+
+        let body_end: u64 = pos + WAL_HEADER_LEN + payload_len
+        let expected_crc: u32 = std.bytes.load_u32_le(data, body_end)
+        let actual_crc: u32 = std.hash.crc32c(data[pos..body_end])
+        if actual_crc != expected_crc {
+            truncated = true
+            break
+        }
+
+        let lsn: u64 = std.bytes.load_u64_le(data, pos + 8u64)
+        if lsn <= last_lsn {
+            truncated = true
+            break
+        }
+        let branch_id: u32 = std.bytes.load_u32_le(data, pos + 16u64)
+        let op_tag: u8 = data[pos + 20u64]
+        let p: u64 = pos + WAL_HEADER_LEN
+
+        if op_tag == OP_INSERT_EVENT {
+            if payload_len != 32u64 {
+                truncated = true
+                break
+            }
+            let row = EventRow {
+                tenant_id: std.bytes.load_u64_le(data, p),
+                seq: std.bytes.load_u64_le(data, p + 8u64),
+                account_id: std.bytes.load_u64_le(data, p + 16u64),
+                delta: std.bytes.load_u64_le(data, p + 24u64).to_i64(),
+            }
+            records.push(WalRecord { lsn, branch_id, op: .InsertEvent { row } })
+        } else if op_tag == OP_CREATE_BRANCH {
+            if payload_len < 12u64 {
+                truncated = true
+                break
+            }
+            let parent_id: u32 = std.bytes.load_u32_le(data, p)
+            let fork_lsn: u64 = std.bytes.load_u64_le(data, p + 4u64)
+            let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[(p + 12u64)..body_end])
+            let .Ok(name) = name_res else {
+                truncated = true
+                break
+            }
+            records.push(WalRecord { lsn, branch_id, op: .CreateBranch { parent_id, fork_lsn, name } })
+        } else if op_tag == OP_DROP_BRANCH {
+            if payload_len != 0u64 {
+                truncated = true
+                break
+            }
+            records.push(WalRecord { lsn, branch_id, op: .DropBranch })
+        } else {
+            truncated = true
+            break
+        }
+
+        last_lsn = lsn
+        pos += rec_len
+    }
+
+    DecodedWal {
+        records,
+        valid_bytes: pos,
+        last_lsn,
+        truncated_tail: truncated,
+    }
+}
+
+pub linear struct WalWriter {
+    fd: std.os.Fd
+    pub offset: u64
+    pub last_lsn: u64
+    pub bytes_written: u64
+    buf: std.bytes.Bytes
+}
+
+pub linear struct OpenedWal {
+    pub writer: WalWriter
+    pub recovered: DecodedWal
+}
+
+pub fn open_wal(path: str) -> OpenedWal needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existed: bool = std.sys.Fs.exists(path)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !existed {
+        let parent: str = (try std.path.parent(path)).ok() ?? "."
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    }
+
+    let sz: u64 = std.sys.Fs.size(fd)?
+    let raw = std.bytes.Bytes.with_capacity(sz)
+    if sz > 0u64 {
+        let at: u64 = 0u64
+        while at < sz {
+            let n: u64 = std.sys.Fs.read_at(fd, at, sz - at, mut raw)?
+            if n == 0u64 { break }
+            at += n
+        }
+    }
+
+    let decoded: DecodedWal = decode_wal_bytes(raw.view_of())
+    if decoded.truncated_tail || decoded.valid_bytes < sz {
+        std.sys.Fs.truncate(fd, decoded.valid_bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+
+    let writer = WalWriter {
+        fd: move fd,
+        offset: decoded.valid_bytes,
+        last_lsn: decoded.last_lsn,
+        bytes_written: 0u64,
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+    }
+    OpenedWal { writer: move writer, recovered: decoded }
+}
+
+pub fn wal_append(mut w: WalWriter, rec: WalRecord, durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.buf.clear()
+    encode_record_into(rec, mut w.buf)
+    let len: u64 = w.buf.len()
+    let _ = std.sys.Fs.write_at(w.fd, w.offset, w.buf.view_of())?
+    if durable {
+        std.sys.Fs.sync(w.fd, .Stable)?
+    }
+    w.offset += len
+    w.last_lsn = rec.lsn
+    w.bytes_written += len
+}
+
+pub fn wal_append_batch(mut w: WalWriter, recs: [WalRecord], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if recs.len == 0u64 { return }
+    w.buf.clear()
+    for i in 0..recs.len {
+        encode_record_into(recs[i], mut w.buf)
+    }
+    let len: u64 = w.buf.len()
+    let _ = std.sys.Fs.write_at(w.fd, w.offset, w.buf.view_of())?
+    if durable {
+        std.sys.Fs.sync(w.fd, .Stable)?
+    }
+    w.offset += len
+    w.last_lsn = recs[recs.len - 1u64].lsn
+    w.bytes_written += len
+}
+
+pub fn wal_sync(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(w.fd, .Stable)?
+}
+
+pub fn wal_close(move w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let WalWriter { fd, .. } = move w
+    std.sys.Fs.close(move fd)?
+}

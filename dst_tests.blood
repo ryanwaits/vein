@@ -1,0 +1,340 @@
+namespace vein
+
+// ---------------------------------------------------------------------------
+// 1. Helper: assert DBSP IVM state == ground-truth full scan on EVERY branch
+// ---------------------------------------------------------------------------
+
+fn assert_all_branches_ivm_exact(mut eng: VeinEngine) fails { EngineError } {
+    for i in 0..eng.branches.len() {
+        if !eng.branches[i].alive { continue }
+        let bid: u32 = eng.branches[i].id
+        let expected: Map<AcctKey, RollupState> = engine_reference_rollup(eng, bid)?
+        let actual_rows: Vec<RollupRow> = engine_scan_rollups(mut eng, bid, .None)?
+
+        assert actual_rows.len() == expected.len()
+        for j in 0..actual_rows.len() {
+            let r: RollupRow = actual_rows[j]
+            let .Some(exp) = expected.lookup(r.key) else {
+                assert false
+                return
+            }
+            assert r.state == exp
+            let .Some(pt) = engine_query_rollup(mut eng, bid, r.key)? else {
+                assert false
+                return
+            }
+            assert pt == exp
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exhaustive Power-Loss Cut Sweep (512B torn writes + fsync barriers)
+// ---------------------------------------------------------------------------
+
+layer VeinCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let eng: VeinEngine = engine_open("vein.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        for i in 0..4u64 {
+            let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow {
+                tenant_id: 1u64,
+                seq: i + 1u64,
+                account_id: (i % 2u64) + 1u64,
+                delta: 100i64,
+            })
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let eng: VeinEngine = engine_open("vein.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        let b1_opt: Option<u32> = try engine_create_branch(mut eng, "agent_1", "main")
+        if b1_opt is .Some(b1) {
+            let _: Option<u64> = try engine_insert(mut eng, b1, EventRow {
+                tenant_id: 1u64,
+                seq: 100u64,
+                account_id: 1u64,
+                delta: -50i64,
+            })
+            let _: Option<u64> = try engine_insert(mut eng, 0u32, EventRow {
+                tenant_id: 1u64,
+                seq: 5u64,
+                account_id: 1u64,
+                delta: 25i64,
+            })
+            let _: Option<u32> = try engine_create_branch(mut eng, "agent_2", "agent_1")
+            let _: Option<()> = try engine_drop_branch(mut eng, "agent_2")
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let eng: VeinEngine = engine_open("vein.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        // Base 4 rows from setup() MUST always survive every power cut
+        if eng.branches[0u64].row_count < 4u64 {
+            return false
+        }
+        // Check DBSP IVM matches ground-truth full scan on every surviving branch
+        match (try assert_all_branches_ivm_exact(mut eng)) {
+            .Ok { .. } => true,
+            .Err { .. } => false,
+        }
+    }
+}
+
+test "dst: exhaustive power-loss cut sweep with 512B torn writes" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, VeinCutTarget } {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            ordered_volatile: true,
+            subsector_tear: true,
+            drop_dirty_on_sync_eio: true,
+        })
+        let sweep: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Seeded Property-Based Crash-Recovery & Branch Isolation Oracle
+// ---------------------------------------------------------------------------
+
+test "dst: seeded random multi-branch workload + crash recovery + ivm oracle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            ordered_volatile: true,
+            subsector_tear: true,
+            drop_dirty_on_sync_eio: true,
+        })
+
+        let eng: VeinEngine = engine_open("rand.wal", true)?
+        let branch_names: Vec<str> = ["main"]
+        let next_bnum: u64 = 1u64
+        let steps: u64 = 12u64 + t.pick(24u64)
+
+        for step in 0..steps {
+            let op: u64 = t.pick(10u64)
+            if op < 6u64 {
+                let pick_idx: u64 = t.pick(branch_names.len())
+                let bname: str = branch_names[pick_idx].clone()
+                if (try engine_resolve_branch(eng, bname)) is .Ok(bid) {
+                    let tenant: u64 = 1u64 + t.pick(3u64)
+                    let acct: u64 = 1u64 + t.pick(5u64)
+                    let delta: i64 = t.int_span(-500i64, 500i64)
+                    let _: Option<u64> = try engine_insert(mut eng, bid, EventRow {
+                        tenant_id: tenant,
+                        seq: step + 1u64,
+                        account_id: acct,
+                        delta,
+                    })
+                }
+            } else if op < 8u64 && branch_names.len() < 8u64 {
+                let p_idx: u64 = t.pick(branch_names.len())
+                let parent_name: str = branch_names[p_idx].clone()
+                let cname: str = "b_$next_bnum"
+                next_bnum += 1u64
+                let created: Option<u32> = try engine_create_branch(mut eng, cname.clone(), parent_name)
+                if created is .Some { .. } {
+                    branch_names.push(cname)
+                }
+            } else if op == 8u64 && branch_names.len() > 1u64 {
+                let d_idx: u64 = 1u64 + t.pick(branch_names.len() - 1u64)
+                let dname: str = branch_names[d_idx].clone()
+                let _: Option<()> = try engine_drop_branch(mut eng, dname)
+                let _ = try branch_names.remove(d_idx)
+            } else {
+                // Simulated power loss mid-workload + full recovery!
+                let expected_rows: Map<str, u64> = Map.new()
+                for i in 0..eng.branches.len() {
+                    if eng.branches[i].alive {
+                        expected_rows.insert(eng.branches[i].name.clone(), eng.branches[i].row_count)
+                    }
+                }
+                let _ = try engine_close(move eng)
+                std.sim.Disk.crash_from(mut t)
+                eng = engine_open("rand.wal", true)?
+
+                for i in 0..eng.branches.len() {
+                    if eng.branches[i].alive {
+                        if expected_rows.lookup(eng.branches[i].name) is .Some(rc) {
+                            assert eng.branches[i].row_count == rc
+                        }
+                    }
+                }
+                let ok_ivm: bool = match (try assert_all_branches_ivm_exact(mut eng)) {
+                    .Ok { .. } => true,
+                    .Err { .. } => false,
+                }
+                assert ok_ivm
+            }
+        }
+
+        let final_ok: bool = match (try assert_all_branches_ivm_exact(mut eng)) {
+            .Ok { .. } => true,
+            .Err { .. } => false,
+        }
+        engine_close(move eng)?
+        assert final_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. EIO Failure Atomicity: failed WAL write must not corrupt memory
+// ---------------------------------------------------------------------------
+
+test "dst: WAL EIO failure leaves in-memory state consistent with disk" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let eng: VeinEngine = engine_open("eio.wal", true)?
+        defer { let _ = try engine_close(move eng) }
+        let _ = engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 1u64, account_id: 1u64, delta: 100i64 })?
+        assert eng.branches[0u64].row_count == 1u64
+
+        // Inject ENOSPC cap at current file size so the very next WAL write fails
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: eng.wal.offset,
+            drop_dirty_on_sync_eio: true,
+        })
+        let res: Option<u64> = try engine_insert(mut eng, 0u32, EventRow { tenant_id: 1u64, seq: 2u64, account_id: 1u64, delta: 999i64 })
+        assert res.is_none()
+
+        // In-memory state MUST still have exactly 1 row (balance 100, not 1099!)
+        assert eng.branches[0u64].row_count == 1u64
+        let .Some(r) = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
+            assert false
+            return
+        }
+        assert r.balance == 100i64
+        assert r.tx_count == 1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. 100 Writable Branches: Isolation + Zero-Copy Shared Pages Proof
+// ---------------------------------------------------------------------------
+
+test "cow: 100 writable branches share base pages with strict isolation" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let eng: VeinEngine = engine_open("branches.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+
+        // Preload 2,048 rows = 16 full 128-row pages in main
+        let batch: Vec<EventRow> = Vec.with_capacity(2048u64)
+        for i in 0..2048u64 {
+            batch.push(EventRow {
+                tenant_id: 1u64,
+                seq: i + 1u64,
+                account_id: (i % 16u64) + 1u64,
+                delta: 10i64,
+            })
+        }
+        let _ = engine_insert_batch(mut eng, 0u32, batch.view_of())?
+        assert eng.pages.pages.len() == 16u64
+
+        // Fork 100 writable branches and write 5 rows to each
+        for b in 0..100u64 {
+            let bname: str = "agent_$b"
+            let bid: u32 = engine_create_branch(mut eng, bname, "main")?
+            for w in 0..5u64 {
+                let _ = engine_insert(mut eng, bid, EventRow {
+                    tenant_id: 1u64,
+                    seq: 10000u64 + b * 10u64 + w,
+                    account_id: 1u64,
+                    delta: (b + 1u64).to_i64(),
+                })?
+            }
+        }
+
+        // main MUST be completely untouched: 2,048 rows, account 1 balance = 128 * 10 = 1,280
+        assert eng.branches[0u64].row_count == 2048u64
+        let .Some(main_r) = engine_query_rollup(mut eng, 0u32, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
+            assert false
+            return
+        }
+        assert main_r.balance == 1280i64
+        assert main_r.tx_count == 128i64
+
+        // Spot-check branch agent_42: 2,053 rows, balance = 1,280 + 5 * 43 = 1,495
+        let b42: u32 = engine_resolve_branch(eng, "agent_42")?
+        assert eng.branches[b42.to_u64()].row_count == 2053u64
+        let .Some(r42) = engine_query_rollup(mut eng, b42, AcctKey { tenant_id: 1u64, account_id: 1u64 })? else {
+            assert false
+            return
+        }
+        assert r42.balance == 1495i64
+        assert r42.tx_count == 133i64
+
+        // Shared page proof: 16 base pages + 100 single dirty pages = 116 physical pages
+        // (instead of 101 * 17 = 1,717 pages if full copies!)
+        assert eng.pages.pages.len() == 116u64
+        let (tot42, dirty42) = page_root_stats(eng.pages, eng.branches[b42.to_u64()].page_root, b42)
+        assert tot42 == 17u64
+        assert dirty42 == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fail-Closed Plan Contract + Zero-Alloc @budget Proof
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+fn hot_ivm_lookup_zero_alloc(store: IvmStore, root: IvmRoot, key: AcctKey) -> i64 {
+    match ivm_get(store, root, key) {
+        .Some(st) => st.balance,
+        .None => 0i64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_page_read_zero_alloc(store: PageStore, root: PageRoot, row_idx: u64) -> i64 {
+    match page_store_get(store, root, row_idx) {
+        .Some(r) => r.delta,
+        .None => 0i64,
+    }
+}
+
+test "guardrails: fail-closed plan contract & zero-alloc hot path @budget" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let eng: VeinEngine = engine_open("guard.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+        for i in 0..100u64 {
+            let _ = engine_insert(mut eng, 0u32, EventRow {
+                tenant_id: 1u64,
+                seq: i + 1u64,
+                account_id: 7u64,
+                delta: 5i64,
+            })?
+        }
+        engine_flush_ivm(mut eng, 0u32)
+
+        // Fail-closed contract blocks seq scan BEFORE touching a page
+        let blocked: bool = match (try engine_scan_events(
+            eng,
+            0u32,
+            .None,
+            0u64,
+            PlanContract { no_seq_scan: true, max_est_rows: 0u64 },
+        )) {
+            .Ok { .. } => false,
+            .Err(.PlanContractViolation { .. }) => true,
+            .Err { .. } => false,
+        }
+        assert blocked
+
+        // Zero-allocation @budget proof on hot-path lookups
+        let bal: i64 = hot_ivm_lookup_zero_alloc(
+            eng.ivm,
+            eng.branches[0u64].ivm_root,
+            AcctKey { tenant_id: 1u64, account_id: 7u64 },
+        )
+        assert bal == 500i64
+        assert hot_page_read_zero_alloc(eng.pages, eng.branches[0u64].page_root, 50u64) == 5i64
+    }
+}

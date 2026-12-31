@@ -1,0 +1,98 @@
+namespace vein
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "vein 0.1.0 — zero-unsafe PG-wire database spike in Blood\n"
+    )?
+    std.sys.Stdio.write_out("usage:\n")?
+    std.sys.Stdio.write_out("  vein serve [--port 5433] [--wal /tmp/vein.wal] [--no-fsync]\n")?
+    std.sys.Stdio.write_out("  vein bench [--json] [--wal /tmp/vein-bench.wal] [--durable]\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        print_usage()?
+        return 0u8
+    }
+
+    let cmd: str = args[0u64].clone()
+    if cmd == "serve" {
+        let port: u16 = 5433u16
+        let wal_path: str = "/tmp/vein.wal"
+        let durable: bool = true
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--port" && i + 1u64 < args.len() {
+                let p: u64 = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 5433u64
+                port = p.to_u16()
+                i += 2u64
+            } else if a == "--wal" && i + 1u64 < args.len() {
+                wal_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--no-fsync" {
+                durable = false
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        provide { std.tasks.PoolTasks } {
+            serve_pgwire(port, wal_path, durable)?
+        }
+        return 0u8
+    }
+
+    if cmd == "bench" {
+        let as_json: bool = false
+        let durable: bool = false
+        let wal_path: str = "/tmp/vein-bench.wal"
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "--json" {
+                as_json = true
+                i += 1u64
+            } else if a == "--durable" {
+                durable = true
+                i += 1u64
+            } else if a == "--wal" && i + 1u64 < args.len() {
+                wal_path = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let rep_res: Result<BenchReport, EngineError> = try {
+            let r: BenchReport = run_bench(wal_path, durable)?
+            Result.Ok(r)
+        } catch {
+            EngineError.BranchExists { name } => Result.Err(.BranchExists { name }),
+            EngineError.BranchNotFound { name } => Result.Err(.BranchNotFound { name }),
+            EngineError.CannotDropMain => Result.Err(.CannotDropMain),
+            EngineError.CapacityExceeded => Result.Err(.CapacityExceeded),
+            EngineError.PlanContractViolation { reason, remediation } => Result.Err(.PlanContractViolation { reason, remediation }),
+            _ => ?,
+        }
+        let .Ok(rep) = rep_res else {
+            std.sys.Stdio.eprintln("benchmark failed with engine error")
+            return 1u8
+        }
+        if as_json {
+            let j: str = std.json.encode(rep)
+            std.sys.Stdio.write_out("$j\n")?
+        } else {
+            std.sys.Stdio.write_out("=== vein 0.1.0 benchmark (durable=$durable) ===\n")?
+            std.sys.Stdio.write_out("base preload (${rep.base_rows} rows): ${rep.base_ingest_ms} ms | WAL=${rep.base_wal_bytes} B\n")?
+            std.sys.Stdio.write_out("${rep.branches_count} agent branches (fork+${rep.branch_writes_each} writes+IVM read+drop): ${rep.branches_total_us} us total (avg fork=${rep.branch_fork_avg_us} us)\n")?
+            std.sys.Stdio.write_out("CoW page sharing: ${rep.physical_pages_total} physical pages vs ${rep.physical_pages_if_copied} if copied (${rep.page_sharing_ratio_pct}% RAM saved)\n")?
+            std.sys.Stdio.write_out("live DBSP IVM read (${rep.ivm_reads_count} ops under writes): avg=${rep.ivm_read_avg_ns} ns | p99=${rep.ivm_read_p99_ns} ns (vs full-scan agg=${rep.full_scan_agg_us} us)\n")?
+            std.sys.Stdio.write_out("fail-closed PLAN CONTRACT reject: ${rep.plan_contract_reject_ns} ns\n")?
+        }
+        return 0u8
+    }
+
+    print_usage()?
+    0u8
+}

@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vein
+*.wal
+*.wal.*
+*.snap.*
+*.manifest
+film/*.mp4
+film/audio/
+film/artboards*/
