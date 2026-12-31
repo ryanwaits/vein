@@ -178,6 +178,6 @@ uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 
 ## Where Vein Is Headed
 
-1. **v0.5 Beta (Now):** Zero-Docker, 1.9 MB Postgres-wire database with 4 ms Copy-on-Write branching — verified across `psql`, Drizzle, Prisma, Kysely, `pg`, `pgx/v5`, `psycopg` v3, and SQLAlchemy 2.0, with 31/31 0-diff differential parity against PostgreSQL 18.
-2. **Next:** Prebuilt release binaries (macOS arm64 + Linux x86_64/arm64), Homebrew / GitHub Actions setup, `COPY ... TO STDOUT`, and drop-in per-test branching helpers for Vitest, Bun, Pytest, and `go test`.
+1. **v0.5 Beta (Now):** Zero-Docker, ~2 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`) with 4 ms Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, built-in pure-Blood `pgvector` & FTS, and 31/31 0-diff differential parity against PostgreSQL 18.
+2. **Next:** `linux-arm64` release builds, Homebrew tap (`brew install`), `COPY ... TO STDOUT`, and broader real-world app & ORM test coverage.
 3. **Long-Term:** The default instant-branching Postgres runtime for parallel CI pipelines and AI coding agent sandboxes.
