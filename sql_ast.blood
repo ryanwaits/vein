@@ -128,6 +128,10 @@ pub enum BinOp {
     JsonPathText, // #>>
     JsonContains, // @>
     JsonHasKey,   // ?
+    VecL2Dist,    // <->
+    VecCosineDist,// <=>
+    VecInnerProd, // <#>
+    FtsMatch,     // @@
     IsDistinctFrom,
     IsNotDistinctFrom,
 }

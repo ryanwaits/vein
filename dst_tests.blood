@@ -2710,3 +2710,70 @@ test "m5p3: exact arbitrary-precision NUMERIC(78,0) & decimal math + COPY FROM S
         assert query_result_cell_text(rem_q[0u64], 0u64, 1u64) == "2"
     }
 }
+
+test "m5p4: pure-Blood pgvector (<->, <=>, <#>, dims, norm, mismatch 22000) & full-text search (@@, ts_rank)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m5p4_vec_fts.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let _ = sql_exec(mut eng, mut s, "CREATE EXTENSION IF NOT EXISTS vector")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE docs (id int PRIMARY KEY, title text NOT NULL, body text NOT NULL, embedding vector(3) NOT NULL)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "INSERT INTO docs VALUES
+                (1, 'Zero-Docker Postgres', 'Fast branching database for parallel CI testing', '[1, 0, 0]'),
+                (2, 'Vector Search', 'Nearest neighbor cosine similarity embeddings', '[0, 1, 0]'),
+                (3, 'Hybrid Engine', 'Postgres wire protocol with vector search and branching', '[0.8, 0.6, 0]')",
+        )?
+
+        // 1. Cosine distance ordering (<=>) + L2 (<->) + Negative Inner Product (<#>) + vector_dims
+        let vq: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT id, vector_dims(embedding) FROM docs ORDER BY embedding <=> '[1, 0, 0]' ASC LIMIT 2",
+        )?
+        assert vq[0u64].rows.len() == 2u64
+        assert query_result_cell_text(vq[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(vq[0u64], 0u64, 1u64) == "3"
+        assert query_result_cell_text(vq[0u64], 1u64, 0u64) == "3"
+
+        let l2q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT id FROM docs ORDER BY embedding <-> '[0, 1, 0]' ASC LIMIT 1",
+        )?
+        assert query_result_cell_text(l2q[0u64], 0u64, 0u64) == "2"
+
+        let ipq: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT id FROM docs ORDER BY embedding <#> '[0.8, 0.6, 0]' ASC LIMIT 1",
+        )?
+        assert query_result_cell_text(ipq[0u64], 0u64, 0u64) == "3"
+
+        // Dimension mismatch fails closed with SQLSTATE 22000
+        let dim_opt: Option<Vec<QueryResult>> = try sql_exec(mut eng, mut s, "SELECT '[1,2]'::vector <-> '[1,2,3]'::vector")
+        assert dim_opt.is_none()
+
+        // 2. Full-Text Search (to_tsvector, plainto_tsquery, to_tsquery with &/|/!/prefix:*, @@, ts_rank)
+        let fts_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT id FROM docs WHERE to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', 'postgres branching') ORDER BY id ASC",
+        )?
+        assert fts_q[0u64].rows.len() == 2u64
+        assert query_result_cell_text(fts_q[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(fts_q[0u64], 1u64, 0u64) == "3"
+
+        let fts_pref: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT id FROM docs WHERE to_tsvector('english', body) @@ to_tsquery('english', 'embed:* & !postgres')",
+        )?
+        assert fts_pref[0u64].rows.len() == 1u64
+        assert query_result_cell_text(fts_pref[0u64], 0u64, 0u64) == "2"
+    }
+}

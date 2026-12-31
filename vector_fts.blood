@@ -1,0 +1,275 @@
+namespace vein
+
+// ---------------------------------------------------------------------------
+// Pure-Blood pgvector (vector(N) + <->, <=>, <#>) & Basic Full-Text Search (@@)
+// Zero unsafe, zero C extensions, zero external dependencies.
+// ---------------------------------------------------------------------------
+
+fn vf_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g: f64 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0..24 {
+        let next: f64 = 0.5 * (g + x / g)
+        if next == g { break }
+        g = next
+    }
+    g
+}
+
+pub fn vec_parse(raw: str) -> Vec<f64> fails { SqlError } {
+    let s: str = raw.trim().clone()
+    let n: u64 = s.len()
+    if n < 2u64 {
+        fail SqlError { sqlstate: "22P02", message: "invalid input syntax for type vector: \"$raw\"", hint: "" }
+    }
+    let first: u8 = s.byte(0u64)
+    let last: u8 = s.byte(n - 1u64)
+    if !((first == '[' && last == ']') || (first == '{' && last == '}')) {
+        fail SqlError { sqlstate: "22P02", message: "invalid input syntax for type vector: \"$raw\"", hint: "" }
+    }
+    let inner: str = s[1u64..(n - 1u64)].trim().clone()
+    if inner.len() == 0u64 { return [] }
+    let parts: Vec<str> = inner.split(",")
+    let out: Vec<f64> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let p: str = parts[i].trim().clone()
+        let .Ok(v) = try std.num.parse_f64(p) else {
+            fail SqlError { sqlstate: "22P02", message: "invalid input syntax for type vector: \"$raw\"", hint: "" }
+        }
+        out.push(v)
+    }
+    out
+}
+
+fn vec_check_dims(a: [f64], b: [f64]) fails { SqlError } {
+    if a.len != b.len {
+        fail SqlError {
+            sqlstate: "22000",
+            message: "different vector dimensions ${a.len} and ${b.len}",
+            hint: "",
+        }
+    }
+}
+
+pub fn vec_l2_distance(a_s: str, b_s: str) -> f64 fails { SqlError } {
+    let a: Vec<f64> = vec_parse(a_s)?
+    let b: Vec<f64> = vec_parse(b_s)?
+    vec_check_dims(a.view_of(), b.view_of())?
+    let acc: f64 = 0.0
+    for i in 0..a.len() {
+        let d: f64 = a[i] - b[i]
+        acc += d * d
+    }
+    vf_sqrt(acc)
+}
+
+pub fn vec_inner_product(a_s: str, b_s: str) -> f64 fails { SqlError } {
+    let a: Vec<f64> = vec_parse(a_s)?
+    let b: Vec<f64> = vec_parse(b_s)?
+    vec_check_dims(a.view_of(), b.view_of())?
+    let acc: f64 = 0.0
+    for i in 0..a.len() {
+        acc += a[i] * b[i]
+    }
+    acc
+}
+
+pub fn vec_cosine_distance(a_s: str, b_s: str) -> f64 fails { SqlError } {
+    let a: Vec<f64> = vec_parse(a_s)?
+    let b: Vec<f64> = vec_parse(b_s)?
+    vec_check_dims(a.view_of(), b.view_of())?
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    let denom: f64 = vf_sqrt(na) * vf_sqrt(nb)
+    if denom == 0.0 { return 1.0 }
+    1.0 - (dot / denom)
+}
+
+pub fn vec_dims(raw: str) -> i64 fails { SqlError } {
+    let v: Vec<f64> = vec_parse(raw)?
+    v.len().to_i64()
+}
+
+pub fn vec_norm(raw: str) -> f64 fails { SqlError } {
+    let v: Vec<f64> = vec_parse(raw)?
+    let acc: f64 = 0.0
+    for i in 0..v.len() {
+        acc += v[i] * v[i]
+    }
+    vf_sqrt(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Basic Full-Text Search (to_tsvector, to_tsquery, plainto_tsquery, @@, ts_rank)
+// ---------------------------------------------------------------------------
+
+fn fts_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn fts_is_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "and" || w == "are" || w == "as" || w == "at"
+        || w == "be" || w == "by" || w == "for" || w == "from" || w == "has"
+        || w == "in" || w == "is" || w == "it" || w == "of" || w == "on"
+        || w == "or" || w == "that" || w == "the" || w == "to" || w == "was"
+        || w == "were" || w == "with"
+}
+
+fn fts_stem_basic(w: str) -> str {
+    let n: u64 = w.len()
+    if n > 4u64 && w.ends_with("ing") { return w[0u64..(n - 3u64)].clone() }
+    if n > 3u64 && w.ends_with("ed") { return w[0u64..(n - 2u64)].clone() }
+    if n > 3u64 && w.ends_with("es") { return w[0u64..(n - 2u64)].clone() }
+    if n > 3u64 && w.ends_with("s") && !w.ends_with("ss") { return w[0u64..(n - 1u64)].clone() }
+    w.clone()
+}
+
+fn fts_tokenize(text: str, strip_stop: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if fts_is_word_byte(b) {
+            let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            cur.push_byte(lb)
+        } else if cur.len() > 0u64 {
+            let w: str = (try cur.to_str()).ok() ?? ""
+            cur.clear()
+            if !strip_stop || !fts_is_stopword(w) {
+                out.push(fts_stem_basic(w))
+            }
+        }
+    }
+    if cur.len() > 0u64 {
+        let w: str = (try cur.to_str()).ok() ?? ""
+        if !strip_stop || !fts_is_stopword(w) {
+            out.push(fts_stem_basic(w))
+        }
+    }
+    out
+}
+
+pub fn fts_to_tsvector(text: str, strip_stop: bool) -> str {
+    let toks: Vec<str> = fts_tokenize(text, strip_stop)
+    let seen: Set<str> = Set.new()
+    let uniq: Vec<str> = []
+    for i in 0..toks.len() {
+        if !seen.contains(toks[i]) {
+            seen.insert(toks[i].clone())
+            uniq.push(toks[i].clone())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..uniq.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_byte('\'')
+        out.push_str(uniq[i])
+        out.push_byte('\'')
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn fts_to_tsquery(query: str, plain: bool, strip_stop: bool) -> str {
+    if plain {
+        let toks: Vec<str> = fts_tokenize(query, strip_stop)
+        let out = std.bytes.Bytes.with_capacity(query.len() + 8u64)
+        for i in 0..toks.len() {
+            if i > 0u64 { out.push_str(" & ") }
+            out.push_str(toks[i])
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+    std.text.ascii_lower_str(query.trim())
+}
+
+fn fts_extract_lexemes(tsvec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = tsvec.split(" ")
+    for i in 0..parts.len() {
+        let p: str = parts[i].trim().clone()
+        if p.len() == 0u64 { continue }
+        // Strip optional `:1,2` position suffix and surrounding single quotes
+        let colon_opt: Option<u64> = try p.find(":")
+        let core: str = match colon_opt {
+            .Some(ci) => p[0u64..ci].clone(),
+            .None => p,
+        }
+        if core.len() >= 2u64 && core.byte(0u64) == '\'' && core.byte(core.len() - 1u64) == '\'' {
+            core = core[1u64..(core.len() - 1u64)].clone()
+        }
+        if core.len() > 0u64 {
+            out.push(std.text.ascii_lower_str(core))
+        }
+    }
+    out
+}
+
+fn fts_term_in_lexemes(lexemes: [str], raw_term: str) -> bool {
+    let t: str = raw_term.trim().clone()
+    if t.len() == 0u64 { return true }
+    let neg: bool = false
+    if t.byte(0u64) == '!' {
+        neg = true
+        t = t[1u64..t.len()].trim().clone()
+    }
+    if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        t = t[1u64..(t.len() - 1u64)].clone()
+    }
+    let prefix: bool = false
+    if t.ends_with(":*") {
+        prefix = true
+        t = t[0u64..(t.len() - 2u64)].clone()
+    }
+    let target: str = if prefix { t } else { fts_stem_basic(t) }
+    let found: bool = false
+    for i in 0..lexemes.len {
+        if prefix {
+            if lexemes[i].starts_with(target) { found = true; break }
+        } else {
+            if lexemes[i] == target { found = true; break }
+        }
+    }
+    if neg { !found } else { found }
+}
+
+pub fn fts_matches(tsvec: str, tsquery: str) -> bool {
+    let q: str = std.text.ascii_lower_str(tsquery.trim())
+    if q.len() == 0u64 { return false }
+    let lexemes: Vec<str> = fts_extract_lexemes(tsvec)
+    // OR-of-ANDs: split by '|', then each clause by '&'
+    let or_parts: Vec<str> = q.split("|")
+    for oi in 0..or_parts.len() {
+        let and_parts: Vec<str> = or_parts[oi].split("&")
+        let all_ok: bool = true
+        for ai in 0..and_parts.len() {
+            if !fts_term_in_lexemes(lexemes.view_of(), and_parts[ai]) {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok { return true }
+    }
+    false
+}
+
+pub fn fts_rank(tsvec: str, tsquery: str) -> f64 {
+    let q: str = std.text.ascii_lower_str(tsquery.trim())
+    if q.len() == 0u64 { return 0.0 }
+    let lexemes: Vec<str> = fts_extract_lexemes(tsvec)
+    if lexemes.len() == 0u64 { return 0.0 }
+    let toks: Vec<str> = fts_tokenize(q, false)
+    if toks.len() == 0u64 { return 0.0 }
+    let hits: u64 = 0u64
+    for i in 0..toks.len() {
+        if fts_term_in_lexemes(lexemes.view_of(), toks[i]) {
+            hits += 1u64
+        }
+    }
+    (hits.to_f64()) / (toks.len().to_f64() + 1.0)
+}

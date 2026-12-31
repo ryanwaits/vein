@@ -50,6 +50,10 @@ pub enum TokKind {
     BangTilde,   // !~
     BangTildeStar, // !~*
     Overlap,     // &&
+    VecL2,       // <->
+    VecCos,      // <=>
+    VecIp,       // <#>
+    AtAt,        // @@
     Eof,
 }
 
@@ -271,6 +275,24 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
         }
 
         // Multi-char operators
+        if b == '<' && i + 2u64 < n && sql.byte(i + 2u64) == '>' {
+            let mid: u8 = sql.byte(i + 1u64)
+            if mid == '-' {
+                out.push(Token { kind: .VecL2, start: i.to_u32(), len: 3u32 })
+                i += 3u64
+                continue
+            }
+            if mid == '=' {
+                out.push(Token { kind: .VecCos, start: i.to_u32(), len: 3u32 })
+                i += 3u64
+                continue
+            }
+            if mid == '#' {
+                out.push(Token { kind: .VecIp, start: i.to_u32(), len: 3u32 })
+                i += 3u64
+                continue
+            }
+        }
         if b == '!' && i + 2u64 < n && sql.byte(i + 1u64) == '~' && sql.byte(i + 2u64) == '*' {
             out.push(Token { kind: .BangTildeStar, start: i.to_u32(), len: 3u32 })
             i += 3u64
@@ -283,6 +305,11 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
         }
         if i + 1u64 < n {
             let b2: u8 = sql.byte(i + 1u64)
+            if b == '@' && b2 == '@' {
+                out.push(Token { kind: .AtAt, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
             if b == '~' && b2 == '*' {
                 out.push(Token { kind: .TildeStar, start: i.to_u32(), len: 2u32 })
                 i += 2u64
@@ -789,6 +816,10 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
             else if tk.kind == .HashArrowText { .Some((.JsonPathText, 80u8)) }
             else if tk.kind == .JsonAtGt { .Some((.JsonContains, 40u8)) }
             else if tk.kind == .Question { .Some((.JsonHasKey, 40u8)) }
+            else if tk.kind == .VecL2 { .Some((.VecL2Dist, 55u8)) }
+            else if tk.kind == .VecCos { .Some((.VecCosineDist, 55u8)) }
+            else if tk.kind == .VecIp { .Some((.VecInnerProd, 55u8)) }
+            else if tk.kind == .AtAt { .Some((.FtsMatch, 40u8)) }
             else { .None }
 
         let .Some((op, lbp)) = bin_info else { break }

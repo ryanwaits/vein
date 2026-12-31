@@ -871,7 +871,7 @@ fn exec_constant_select(
 
 fn is_supported_extension(name: str) -> bool {
     let lo: str = std.text.ascii_lower_str(name)
-    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext" || lo == "btree_gist" || lo == "pg_trgm"
+    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext" || lo == "btree_gist" || lo == "pg_trgm" || lo == "vector"
 }
 
 fn exec_single_stmt_raw(
@@ -1090,7 +1090,7 @@ fn exec_single_stmt_raw(
                 fail SqlError {
                     sqlstate: "0A000",
                     message: "extension \"$name\" is not supported by vein",
-                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext, btree_gist, pg_trgm",
+                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext, btree_gist, pg_trgm, vector",
                 }
             }
             return QueryResult { tag: "CREATE EXTENSION", columns: [], rows: [] }

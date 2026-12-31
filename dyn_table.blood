@@ -87,6 +87,27 @@ pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
                 if x > y { return .Some(1i32) }
                 return .Some(0i32)
             }
+            if b is .FloatBits(fb) {
+                let fa: f64 = x.to_f64()
+                let fv: f64 = f64.from_bits(fb)
+                if fa < fv { return .Some(-1i32) }
+                if fa > fv { return .Some(1i32) }
+                return .Some(0i32)
+            }
+        }
+        .FloatBits(fa_bits) => {
+            let fa: f64 = f64.from_bits(fa_bits)
+            let fb_opt: Option<f64> = match b {
+                .FloatBits(fb_bits) => .Some(f64.from_bits(fb_bits)),
+                .Int(y) => .Some(y.to_f64()),
+                .Text(s) => (try std.num.parse_f64(s.trim())).ok(),
+                _ => .None,
+            }
+            if fb_opt is .Some(fb) {
+                if fa < fb { return .Some(-1i32) }
+                if fa > fb { return .Some(1i32) }
+                return .Some(0i32)
+            }
         }
         .TimestampUs(x) => match b {
             .TimestampUs(y) => {
@@ -498,6 +519,25 @@ pub fn eval_expr_ast(
                         }
                     }
                     fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
+                }
+                .VecL2Dist => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = vec_l2_distance(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .VecCosineDist => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = vec_cosine_distance(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .VecInnerProd => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = -vec_inner_product(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .FtsMatch => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    .Bool(fts_matches(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text))
                 }
                 _ => .Null,
             }

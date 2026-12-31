@@ -1027,6 +1027,25 @@ fn eval_expr_ctx_vt(
                     }
                     fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
                 }
+                .VecL2Dist => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = vec_l2_distance(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .VecCosineDist => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = vec_cosine_distance(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .VecInnerProd => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let d: f64 = -vec_inner_product(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text)?
+                    .FloatBits(d.to_bits())
+                }
+                .FtsMatch => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    .Bool(fts_matches(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text))
+                }
                 _ => .Null,
             }
         }
@@ -1231,6 +1250,67 @@ fn eval_expr_ctx_vt(
             }
             if name == "pg_terminate_backend" && args.len() == 1u64 {
                 return .Bool(false)
+            }
+            if name == "l2_distance" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (b is .Null) { return .Null }
+                return .FloatBits(vec_l2_distance(dyn_val_to_cell(a).text, dyn_val_to_cell(b).text)?.to_bits())
+            }
+            if name == "cosine_distance" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (b is .Null) { return .Null }
+                return .FloatBits(vec_cosine_distance(dyn_val_to_cell(a).text, dyn_val_to_cell(b).text)?.to_bits())
+            }
+            if name == "inner_product" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (b is .Null) { return .Null }
+                return .FloatBits(vec_inner_product(dyn_val_to_cell(a).text, dyn_val_to_cell(b).text)?.to_bits())
+            }
+            if name == "vector_dims" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return .Int(vec_dims(dyn_val_to_cell(a).text)?)
+            }
+            if name == "vector_norm" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return .FloatBits(vec_norm(dyn_val_to_cell(a).text)?.to_bits())
+            }
+            if name == "to_tsvector" && (args.len() == 1u64 || args.len() == 2u64) {
+                let strip_stop: bool = true
+                let txt_idx: u64 = 0u64
+                if args.len() == 2u64 {
+                    let cfg: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let cs: str = std.text.ascii_lower_str(dyn_val_to_cell(cfg).text.trim())
+                    if cs == "simple" { strip_stop = false }
+                    txt_idx = 1u64
+                }
+                let tv: DynVal = eval_expr_ctx_vt(arena, args[txt_idx], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if tv is .Null { return .Null }
+                return .Text(fts_to_tsvector(dyn_val_to_cell(tv).text, strip_stop))
+            }
+            if (name == "to_tsquery" || name == "plainto_tsquery" || name == "websearch_to_tsquery") && (args.len() == 1u64 || args.len() == 2u64) {
+                let strip_stop: bool = true
+                let q_idx: u64 = 0u64
+                if args.len() == 2u64 {
+                    let cfg: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let cs: str = std.text.ascii_lower_str(dyn_val_to_cell(cfg).text.trim())
+                    if cs == "simple" { strip_stop = false }
+                    q_idx = 1u64
+                }
+                let qv: DynVal = eval_expr_ctx_vt(arena, args[q_idx], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if qv is .Null { return .Null }
+                let is_plain: bool = name != "to_tsquery"
+                return .Text(fts_to_tsquery(dyn_val_to_cell(qv).text, is_plain, strip_stop))
+            }
+            if name == "ts_rank" && args.len() == 2u64 {
+                let tv: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let qv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (tv is .Null) || (qv is .Null) { return .Null }
+                return .FloatBits(fts_rank(dyn_val_to_cell(tv).text, dyn_val_to_cell(qv).text).to_bits())
             }
             if name == "pg_get_userbyid" {
                 return .Text("postgres")
@@ -2466,6 +2546,10 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             if (name == "least" || name == "greatest" || name == "coalesce" || name == "nullif") && args.len() > 0u64 {
                 return infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
             }
+            if name == "vector_dims" { return 20u32 }
+            if name == "l2_distance" || name == "cosine_distance" || name == "inner_product" || name == "vector_norm" || name == "ts_rank" {
+                return 701u32
+            }
             if name == "pg_backend_pid" { return 23u32 }
             if name == "to_regclass" || name == "to_regtype" { return 26u32 }
             if name == "decode" { return 17u32 }
@@ -2504,7 +2588,8 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
         .Binary { op, .. } => match op {
             .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or | .Like | .ILike | .NotLike | .NotILike
             | .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch | .JsonHasKey | .JsonContains
-            | .IsDistinctFrom | .IsNotDistinctFrom => 16u32,
+            | .FtsMatch | .IsDistinctFrom | .IsNotDistinctFrom => 16u32,
+            .VecL2Dist | .VecCosineDist | .VecInnerProd => 701u32,
             .JsonGet => 3802u32,
             .JsonGetText | .Concat => 25u32,
             _ => 0u32,
