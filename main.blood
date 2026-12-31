@@ -1,6 +1,6 @@
 namespace vein
 
-pub const VEIN_VERSION: str = "0.5.1-beta"
+pub const VEIN_VERSION: str = "0.5.2-beta"
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("vein $VEIN_VERSION — fast, zero-Docker PostgreSQL-wire database for local dev & CI\n\n")?
