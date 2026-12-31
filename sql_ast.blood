@@ -215,6 +215,8 @@ pub struct SubqueryPlan {
     pub lock_mode: RowLockMode = .None
     pub lock_wait: RowLockWait = .Wait
     pub values_rows: Vec<Vec<ExprId>> = []
+    pub set_op_left: Option<u32> = .None
+    pub set_op_branches: Vec<(u8, u32)> = []
 }
 
 // ---------------------------------------------------------------------------

@@ -2843,7 +2843,7 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
             }
         }
     }
-    SubqueryPlan {
+    let base_plan = SubqueryPlan {
         items,
         from_schema,
         from_table,
@@ -2864,6 +2864,41 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
         lock_mode,
         lock_wait,
     }
+    if p_is_kw(p, "union") || p_is_kw(p, "intersect") || p_is_kw(p, "except") {
+        let left_id: u32 = expr_arena_push_subquery(mut arena, move base_plan)
+        let branches: Vec<(u8, u32)> = []
+        while p_is_kw(p, "union") || p_is_kw(p, "intersect") || p_is_kw(p, "except") {
+            let op_k: u8 = if p_eat_kw(mut p, "union") {
+                if p_eat_kw(mut p, "all") { 1u8 } else { let _ = p_eat_kw(mut p, "distinct"); 0u8 }
+            } else if p_eat_kw(mut p, "intersect") {
+                let _ = p_eat_kw(mut p, "all")
+                2u8
+            } else {
+                p.pos += 1u64
+                let _ = p_eat_kw(mut p, "all")
+                3u8
+            }
+            let rhs_plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+            let rhs_id: u32 = expr_arena_push_subquery(mut arena, move rhs_plan)
+            branches.push((op_k, rhs_id))
+        }
+        return SubqueryPlan {
+            items: [],
+            from_schema: .None,
+            from_table: .None,
+            from_alias: .None,
+            joins: [],
+            where_expr: .None,
+            group_by: [],
+            having: .None,
+            order_by: [],
+            limit: .None,
+            offset: .None,
+            set_op_left: .Some(left_id),
+            set_op_branches: move branches,
+        }
+    }
+    base_plan
 }
 
 /// Parses a standalone SQL expression (used for CHECK constraints & partial index WHERE predicates).

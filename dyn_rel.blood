@@ -2650,11 +2650,17 @@ fn describe_select_items_multi_vt(
             let oid: u32 = infer_multi_expr_oid_vt(arena, eid, ds, bindings, vtables)
             let lbl: str = match it.alias {
                 .Some(a) => a.clone(),
-                .None => match arena.nodes[eid.idx.to_u64()] {
-                    .Column { name, .. } => name.clone(),
-                    .FuncCall { name, .. } => name.clone(),
-                    .WindowFunc { name, .. } => name.clone(),
-                    _ => "?column?",
+                .None => {
+                    let inner_id: ExprId = match arena.nodes[eid.idx.to_u64()] {
+                        .Cast { expr, .. } => expr,
+                        _ => eid,
+                    }
+                    match arena.nodes[inner_id.idx.to_u64()] {
+                        .Column { name, .. } => name.clone(),
+                        .FuncCall { name, .. } => name.clone(),
+                        .WindowFunc { name, .. } => name.clone(),
+                        _ => "?column?",
+                    }
                 },
             }
             out.push(QueryColumn {
@@ -3274,7 +3280,61 @@ pub fn exec_subquery_plan_locked(
     in_tx: bool,
     allow_retry_park: bool,
 ) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
-    // 0. Standalone VALUES (...) table (used by `FROM (VALUES ...) AS v(c1, c2)`)
+    // 0a. Set-operation subquery: `FROM (SELECT ... UNION [ALL] SELECT ...) AS t`
+    if plan.set_op_left is .Some(left_id) {
+        let acc: QueryResult = exec_subquery_plan_locked(
+            ds, vis_ref, arena.subqueries[left_id.to_u64()], arena,
+            has_outer, outer_bindings, outer_slots, now_us, mut uuid_nonce, params,
+            sess_info, mut locks, branch_id, conn_idx, in_tx, allow_retry_park,
+        )?
+        for bi in 0..plan.set_op_branches.len() {
+            let (op_k, rhs_id) = plan.set_op_branches[bi]
+            let rhs: QueryResult = exec_subquery_plan_locked(
+                ds, vis_ref, arena.subqueries[rhs_id.to_u64()], arena,
+                has_outer, outer_bindings, outer_slots, now_us, mut uuid_nonce, params,
+                sess_info, mut locks, branch_id, conn_idx, in_tx, allow_retry_park,
+            )?
+            if op_k == 1u8 {
+                for r in move rhs.rows { acc.rows.push(move r) }
+            } else if op_k == 0u8 {
+                let seen: Set<str> = Set.new()
+                let dedup: Vec<Vec<DynVal>> = []
+                for r in move acc.rows {
+                    let k: str = vals_hash_key(r.view_of())
+                    if !seen.contains(k) { seen.insert(k); dedup.push(move r) }
+                }
+                for r in move rhs.rows {
+                    let k: str = vals_hash_key(r.view_of())
+                    if !seen.contains(k) { seen.insert(k); dedup.push(move r) }
+                }
+                acc.rows = move dedup
+            } else if op_k == 2u8 {
+                let rset: Set<str> = Set.new()
+                for r in rhs.rows { rset.insert(vals_hash_key(r.view_of())) }
+                let seen: Set<str> = Set.new()
+                let kept: Vec<Vec<DynVal>> = []
+                for r in move acc.rows {
+                    let k: str = vals_hash_key(r.view_of())
+                    if rset.contains(k) && !seen.contains(k) { seen.insert(k); kept.push(move r) }
+                }
+                acc.rows = move kept
+            } else {
+                let rset: Set<str> = Set.new()
+                for r in rhs.rows { rset.insert(vals_hash_key(r.view_of())) }
+                let seen: Set<str> = Set.new()
+                let kept: Vec<Vec<DynVal>> = []
+                for r in move acc.rows {
+                    let k: str = vals_hash_key(r.view_of())
+                    if !rset.contains(k) && !seen.contains(k) { seen.insert(k); kept.push(move r) }
+                }
+                acc.rows = move kept
+            }
+        }
+        acc.tag = "SELECT ${acc.rows.len()}"
+        return acc
+    }
+
+    // 0b. Standalone VALUES (...) table (used by `FROM (VALUES ...) AS v(c1, c2)`)
     if plan.values_rows.len() > 0u64 {
         let ncols: u64 = plan.values_rows[0u64].len()
         let vctx: EvalRowCtx = eval_ctx_with_session(
@@ -4252,6 +4312,60 @@ pub fn exec_subquery_plan_locked(
                     for k in 0..p_rows.len() {
                         let out_s: i64 = if w_ord.len() == 0u64 { running } else { vals_k[k] }
                         per_row_win[p_rows[k]].insert(wid, .Int(out_s))
+                    }
+                } else if (wname == "lead" || wname == "lag") && wargs.len() >= 1u64 {
+                    let p_vals: Vec<DynVal> = Vec.with_capacity(p_rows.len())
+                    for k in 0..p_rows.len() {
+                        let r: u64 = p_rows[k]
+                        let ctx: EvalRowCtx = eval_ctx_with_session(
+                            clone_bindings(bindings.view_of()),
+                            joined[r].slots.slice(0u64, joined[r].slots.len()),
+                            has_outer,
+                            clone_bindings(outer_bindings),
+                            outer_slots.to_vec(),
+                            sess_info,
+                        )
+                        p_vals.push(eval_expr_ctx_vt(arena, wargs[0u64], ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?)
+                    }
+                    for k in 0..p_rows.len() {
+                        let r: u64 = p_rows[k]
+                        let ctx: EvalRowCtx = eval_ctx_with_session(
+                            clone_bindings(bindings.view_of()),
+                            joined[r].slots.slice(0u64, joined[r].slots.len()),
+                            has_outer,
+                            clone_bindings(outer_bindings),
+                            outer_slots.to_vec(),
+                            sess_info,
+                        )
+                        let off: i64 = if wargs.len() >= 2u64 {
+                            let ov: DynVal = eval_expr_ctx_vt(arena, wargs[1u64], ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?
+                            dyn_val_as_i64(ov) ?? 1i64
+                        } else { 1i64 }
+                        let def_v: DynVal = if wargs.len() >= 3u64 {
+                            eval_expr_ctx_vt(arena, wargs[2u64], ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?
+                        } else { .Null }
+                        let target_i: i64 = if wname == "lead" { k.to_i64() + off } else { k.to_i64() - off }
+                        let out_v: DynVal = if target_i >= 0i64 && target_i.to_u64() < p_vals.len() {
+                            dyn_val_clone(p_vals[target_i.to_u64()])
+                        } else {
+                            move def_v
+                        }
+                        per_row_win[r].insert(wid, move out_v)
+                    }
+                } else if (wname == "first_value" || wname == "last_value") && wargs.len() == 1u64 && p_rows.len() > 0u64 {
+                    let pick_idx: u64 = if wname == "first_value" { 0u64 } else { p_rows.len() - 1u64 }
+                    let pr: u64 = p_rows[pick_idx]
+                    let pctx: EvalRowCtx = eval_ctx_with_session(
+                        clone_bindings(bindings.view_of()),
+                        joined[pr].slots.slice(0u64, joined[pr].slots.len()),
+                        has_outer,
+                        clone_bindings(outer_bindings),
+                        outer_slots.to_vec(),
+                        sess_info,
+                    )
+                    let fv: DynVal = eval_expr_ctx_vt(arena, wargs[0u64], ds, vis_ref, pctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?
+                    for k in 0..p_rows.len() {
+                        per_row_win[p_rows[k]].insert(wid, dyn_val_clone(fv))
                     }
                 }
             }

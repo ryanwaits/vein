@@ -187,6 +187,22 @@ def main():
                     FROM orders
                     ORDER BY id
                 """),
+                ("query.window_lead_lag", """
+                    SELECT id,
+                           lag(id) OVER (ORDER BY id) AS prev_id,
+                           lead(id) OVER (ORDER BY id) AS next_id,
+                           sum(id) OVER () AS total_ids
+                    FROM orders
+                    ORDER BY id
+                """),
+                ("query.derived_union_all", """
+                    SELECT sum(cnt) AS total_rows
+                    FROM (
+                        SELECT count(*) AS cnt FROM users
+                        UNION ALL
+                        SELECT count(*) AS cnt FROM orders
+                    ) AS _counts
+                """),
                 ("query.distinct_on", """
                     SELECT DISTINCT ON (user_id) user_id, id, amount
                     FROM orders
@@ -223,10 +239,19 @@ def main():
                     RETURNING o.id
                 """),
 
-                # 7. Full-Text Search
+                # 7. Full-Text Search & Clock Monotonicity
                 ("fts.basic_match", """
                     SELECT to_tsvector('english', 'Fast branching postgres database')
                            @@ plainto_tsquery('english', 'postgres branching')
+                """),
+                ("clock.now_not_warped_by_future_row", """
+                    CREATE TABLE future_events (id int PRIMARY KEY, expires_at timestamptz NOT NULL);
+                """),
+                ("clock.insert_future_ts", """
+                    INSERT INTO future_events VALUES (1, '2099-01-01T00:00:00Z');
+                """),
+                ("clock.verify_now_before_2050", """
+                    SELECT now() < '2050-01-01T00:00:00Z'::timestamptz
                 """),
 
                 # 8. Fail-Closed SQLSTATE Error Parity

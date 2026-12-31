@@ -1142,12 +1142,11 @@ pub fn engine_apply_dyn_ops(
         let .Some(ov) = eng.active_txs.remove(tid) else {
             fail .BranchNotFound { name: "tx#$tid" }
         }
-        let max_ts: i64 = eng.last_now_us
+        let dummy_ts: i64 = 0i64
         for op in move ops {
-            apply_dyn_wal_op(mut eng.dyn_store, mut ov.dyn_ref, op, mut max_ts)
+            apply_dyn_wal_op(mut eng.dyn_store, mut ov.dyn_ref, op, mut dummy_ts)
             ov.wal_buf.push(WalRecord { lsn: 0u64, branch_id, op: move op })
         }
-        eng.last_now_us = max_ts
         eng.active_txs.insert(tid, move ov)
         return
     }
@@ -1168,13 +1167,12 @@ pub fn engine_apply_dyn_ops(
             _ => ?,
         }
         eng.next_lsn += 1u64
-        let max_ts: i64 = eng.last_now_us
+        let dummy_ts: i64 = 0i64
         if eng.branches.remove(branch_id) is .Some(b) {
-            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, rec.op, mut max_ts)
+            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, rec.op, mut dummy_ts)
             b.head_lsn = lsn
             eng.branches.insert(branch_id, move b)
         }
-        eng.last_now_us = max_ts
         return
     }
 
@@ -1197,15 +1195,14 @@ pub fn engine_apply_dyn_ops(
         _ => ?,
     }
     eng.next_lsn = new_next_lsn
-    let max_ts: i64 = eng.last_now_us
+    let dummy_ts: i64 = 0i64
     if eng.branches.remove(branch_id) is .Some(b) {
         for i in 0..ops.len() {
-            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, ops[i], mut max_ts)
+            apply_dyn_wal_op(mut eng.dyn_store, mut b.dyn_ref, ops[i], mut dummy_ts)
         }
         b.head_lsn = new_next_lsn - 1u64
         eng.branches.insert(branch_id, move b)
     }
-    eng.last_now_us = max_ts
 }
 
 // ---------------------------------------------------------------------------
