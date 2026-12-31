@@ -195,16 +195,25 @@ fn ensure_session_branch(eng: VeinEngine, mut sess: SessionState) fails { SqlErr
 // 1. Session GUC Read / Write (Including SET LOCAL Restore on TX End)
 // ---------------------------------------------------------------------------
 
+fn format_pg_timeout_ms(ms: u64) -> str {
+    if ms == 0u64 { return "0" }
+    if ms % 86_400_000u64 == 0u64 { return "${ms / 86_400_000u64}d" }
+    if ms % 3_600_000u64 == 0u64 { return "${ms / 3_600_000u64}h" }
+    if ms % 60_000u64 == 0u64 { return "${ms / 60_000u64}min" }
+    if ms % 1_000u64 == 0u64 { return "${ms / 1_000u64}s" }
+    "${ms}ms"
+}
+
 pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
     let lo: str = std.text.ascii_lower_str(raw_name.trim())
     if lo == "lock_timeout" {
-        return if sess.lock_timeout_ms == 0u64 { "0" } else { "${sess.lock_timeout_ms}ms" }
+        return format_pg_timeout_ms(sess.lock_timeout_ms)
     }
     if lo == "statement_timeout" {
-        return if sess.statement_timeout_ms == 0u64 { "0" } else { "${sess.statement_timeout_ms}ms" }
+        return format_pg_timeout_ms(sess.statement_timeout_ms)
     }
     if lo == "idle_in_transaction_session_timeout" {
-        return if sess.idle_in_tx_timeout_ms == 0u64 { "0" } else { "${sess.idle_in_tx_timeout_ms}ms" }
+        return format_pg_timeout_ms(sess.idle_in_tx_timeout_ms)
     }
     if lo == "application_name" { return sess.application_name.clone() }
     if lo == "search_path" { return sess.search_path.clone() }

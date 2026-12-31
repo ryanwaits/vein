@@ -2184,6 +2184,14 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
     if p_eat_kw(mut p, "insert") {
         p_expect_kw(mut p, "into")?
         let (schema, table) = p_parse_table_name(mut p)?
+        let alias: Option<str> = .None
+        if p_eat_kw(mut p, "as") {
+            alias = .Some(p_expect_ident(mut p)?)
+        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+            && !p_is_kw(p, "values") && !p_is_kw(p, "select") && !p_is_kw(p, "default")
+        {
+            alias = .Some(p_expect_ident(mut p)?)
+        }
         let cols: Vec<str> = []
         if p_eat_kind(mut p, .LParen) {
             while !p_eat_kind(mut p, .RParen) {
@@ -2206,7 +2214,11 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 let row: Vec<ExprId> = []
                 if !p_eat_kind(mut p, .RParen) {
                     while true {
-                        row.push(p_parse_expr(mut p, mut arena)?)
+                        if p_eat_kw(mut p, "default") {
+                            row.push(expr_arena_push(mut arena, .DefaultVal))
+                        } else {
+                            row.push(p_parse_expr(mut p, mut arena)?)
+                        }
                         if !p_eat_kind(mut p, .Comma) { break }
                     }
                     p_expect_kind(mut p, .RParen, "')' in VALUES")?
@@ -2245,7 +2257,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
         }
         let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
-        return .Insert { schema, table, cols, rows, on_conflict_cols, on_conflict, returning, select_subq }
+        return .Insert { schema, table, alias, cols, rows, on_conflict_cols, on_conflict, returning, select_subq }
     }
 
     // UPDATE <tbl> [AS alias] SET (col = expr | (a, b) = expr), ... [FROM tbl2 ...] [WHERE ...] [RETURNING ...]

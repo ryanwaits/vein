@@ -2489,3 +2489,72 @@ test "m4c: READ COMMITTED fresh snapshot, REPEATABLE READ 40001, SERIALIZABLE 0A
         assert rt_drop.force_drop_branch == .Some(sc_bid)
     }
 }
+
+test "m5: INSERT AS alias ON CONFLICT, VALUES DEFAULT, array CHECK equality, starts_with/to_timestamp/md5, multi-arg unnest, generate_series & SHOW duration units" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m5_sql.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        // 1. SHOW duration canonical PG units (30s, 10min)
+        let _ = sql_exec(mut eng, mut s, "SET statement_timeout = '30000ms'")?
+        let _ = sql_exec(mut eng, mut s, "SET idle_in_transaction_session_timeout = '600000ms'")?
+        let st_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SHOW statement_timeout")?
+        let it_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SHOW idle_in_transaction_session_timeout")?
+        assert query_result_cell_text(st_q[0u64], 0u64, 0u64) == "30s"
+        assert query_result_cell_text(it_q[0u64], 0u64, 0u64) == "10min"
+
+        // 2. INSERT INTO tbl AS t (...) ON CONFLICT DO UPDATE SET col = COALESCE(t.col, 0) + EXCLUDED.col + VALUES DEFAULT
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE bals (addr text PRIMARY KEY, amt bigint NOT NULL DEFAULT 0, tag text NOT NULL DEFAULT 'auto')")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO bals AS t (addr, amt, tag) VALUES ('a1', 100, DEFAULT) ON CONFLICT (addr) DO UPDATE SET amt = COALESCE(t.amt, 0) + EXCLUDED.amt")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO bals AS t (addr, amt, tag) VALUES ('a1', 50, DEFAULT) ON CONFLICT (addr) DO UPDATE SET amt = COALESCE(t.amt, 0) + EXCLUDED.amt")?
+        let bq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT amt, tag FROM bals WHERE addr = 'a1'")?
+        assert query_result_cell_text(bq[0u64], 0u64, 0u64) == "150"
+        assert query_result_cell_text(bq[0u64], 0u64, 1u64) == "auto"
+
+        // 3. Array equality in CHECK constraint (0232 api_keys_scopes_check pattern)
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TABLE keys (id int PRIMARY KEY, scopes text[] NOT NULL DEFAULT ARRAY['read', 'write']::text[] CHECK (scopes = ARRAY['read']::text[] OR scopes = ARRAY['read', 'write']::text[]))",
+        )?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO keys (id) VALUES (1)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO keys (id, scopes) VALUES (2, '{\"read\"}')")?
+        let bad_scope: str = try {
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO keys (id, scopes) VALUES (3, '{\"admin\"}')")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert bad_scope == "23514"
+
+        // 4. starts_with, to_timestamp, md5
+        let fq: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT starts_with('SP123.token', 'SP123'), md5('hello'), extract(epoch FROM to_timestamp(1700000000))",
+        )?
+        assert query_result_cell_text(fq[0u64], 0u64, 0u64) == "t"
+        assert query_result_cell_text(fq[0u64], 0u64, 1u64) == "5d41402abc4b2a76b9719d911017c592"
+        assert query_result_cell_text(fq[0u64], 0u64, 2u64) == "1700000000"
+
+        // 5. Multi-arg unnest(a1, a2) + generate_series(start, stop, step)
+        let uq: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT k, v FROM unnest(ARRAY['x', 'y'], ARRAY['10', '20']) AS t(k, v) ORDER BY k ASC",
+        )?
+        assert uq[0u64].rows.len() == 2u64
+        assert query_result_cell_text(uq[0u64], 0u64, 0u64) == "x"
+        assert query_result_cell_text(uq[0u64], 0u64, 1u64) == "10"
+        assert query_result_cell_text(uq[0u64], 1u64, 0u64) == "y"
+        assert query_result_cell_text(uq[0u64], 1u64, 1u64) == "20"
+
+        let gq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT n FROM generate_series(1, 5, 2) AS n")?
+        assert gq[0u64].rows.len() == 3u64
+        assert query_result_cell_text(gq[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(gq[0u64], 2u64, 0u64) == "5"
+    }
+}

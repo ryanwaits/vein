@@ -225,6 +225,7 @@ pub struct CaseWhen {
 @derive(std.Eq)
 pub enum ExprNode {
     Null,
+    DefaultVal,
     Bool(bool),
     Int(i64),
     Float(str),
@@ -466,6 +467,7 @@ pub enum Stmt {
     Insert {
         schema: str,
         table: str,
+        alias: Option<str> = .None,
         cols: Vec<str>,
         rows: Vec<Vec<ExprId>>,
         on_conflict_cols: Vec<str>,

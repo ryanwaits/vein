@@ -137,7 +137,34 @@ pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
             }
             _ => (),
         },
+        .Array(la) => {
+            let rb: Vec<DynVal> = match b {
+                .Array(xs) => xs,
+                .Text(s) => {
+                    let ps: Vec<str> = parse_pg_array_text(s)
+                    let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
+                    for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
+                    tmp
+                }
+                _ => return .None,
+            }
+            let min_n: u64 = if la.len() < rb.len() { la.len() } else { rb.len() }
+            for k in 0..min_n {
+                if dyn_val_cmp(la[k], rb[k]) is .Some(c) {
+                    if c != 0i32 { return .Some(c) }
+                }
+            }
+            if la.len() < rb.len() { return .Some(-1i32) }
+            if la.len() > rb.len() { return .Some(1i32) }
+            return .Some(0i32)
+        }
         _ => (),
+    }
+    // Symmetric Array check when RHS is Array and LHS is Text
+    if b is .Array(_) {
+        if a is .Text(_) {
+            if dyn_val_cmp(b, a) is .Some(c) { return .Some(-c) }
+        }
     }
     // Symmetric Int/Timestamp/Uuid check when RHS is typed and LHS is Text
     if b is .Int(_) {
@@ -316,7 +343,7 @@ pub fn eval_expr_ast(
 ) -> DynVal needs { std.sys.Random } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
-        .Null => .Null,
+        .Null | .DefaultVal => .Null,
         .Bool(b) => .Bool(b),
         .Int(n) => .Int(n),
         .Float(s) => .Text(s.clone()),
@@ -2293,7 +2320,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] })
         }
-        .Insert { schema, table, cols, rows, on_conflict_cols, on_conflict, returning, select_subq } => {
+        .Insert { schema, table, alias, cols, rows, on_conflict_cols, on_conflict, returning, select_subq } => {
             if schema == "vein" && table == "events" { return .None }
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let found_oid: Option<u32> = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table)
@@ -2401,9 +2428,15 @@ pub fn dyn_exec_stmt(
                 }
                 for v_i in 0..target_idx.len() {
                     if v_i < evaluated_inputs[r].len() {
-                        let ci: u64 = target_idx[v_i]
-                        row_vals[ci] = cast_dyn_val(evaluated_inputs[r][v_i], eng.dyn_store.schemas[sid].cols[ci].type_oid)
-                        supplied[ci] = true
+                        let is_def: bool = select_subq.is_none()
+                            && r < rows.len()
+                            && v_i < rows[r].len()
+                            && (arena.nodes[rows[r][v_i].idx.to_u64()] is .DefaultVal)
+                        if !is_def {
+                            let ci: u64 = target_idx[v_i]
+                            row_vals[ci] = cast_dyn_val(evaluated_inputs[r][v_i], eng.dyn_store.schemas[sid].cols[ci].type_oid)
+                            supplied[ci] = true
+                        }
                     }
                 }
                 // Auto-allocate SERIAL / GENERATED AS IDENTITY / DEFAULT nextval(...) sequences for unsupplied columns
@@ -2443,7 +2476,7 @@ pub fn dyn_exec_stmt(
                             let ex_slot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts_cur.data_root, ts_cur.data_height, existing_rid)
                             if ex_slot == DYN_NO_NODE { continue }
                             let ex_bind = JoinBinding {
-                                alias: std.text.ascii_lower_str(table),
+                                alias: match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) },
                                 table_name: std.text.ascii_lower_str(table),
                                 schema_id: ts_cur.schema_id,
                                 table_oid,

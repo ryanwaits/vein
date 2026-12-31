@@ -762,7 +762,7 @@ fn eval_expr_ctx_vt(
 ) -> DynVal needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
-        .Null => .Null,
+        .Null | .DefaultVal => .Null,
         .Bool(b) => .Bool(b),
         .Int(n) => .Int(n),
         .Float(s) => .Text(s.clone()),
@@ -1159,6 +1159,41 @@ fn eval_expr_ctx_vt(
             if name == "current_database" || name == "current_branch" { return .Text(ctx.branch_name.clone()) }
             if name == "current_schema" { return .Text(ctx.current_schema.clone()) }
             if name == "version" { return .Text("PostgreSQL 18.0 (vein 0.4.0, Blood v0.0.28)") }
+            if name == "starts_with" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (b is .Null) { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let pfx: str = dyn_val_to_cell(b).text
+                return .Bool(s.starts_with(pfx))
+            }
+            if name == "to_timestamp" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                if dyn_val_as_i64(a) is .Some(sec) {
+                    return .TimestampUs(sec * 1_000_000i64)
+                }
+                if (try std.num.parse_f64(dyn_val_to_cell(a).text)) is .Ok(fsec) {
+                    return .TimestampUs((fsec * 1_000_000.0).to_i64())
+                }
+                fail SqlError { sqlstate: "22P02", message: "to_timestamp() requires numeric epoch seconds", hint: "" }
+            }
+            if name == "md5" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return match a {
+                    .Bytes(bs) => .Text(sql_md5_hex(bs.view_of())),
+                    _ => {
+                        let s: str = dyn_val_to_cell(a).text
+                        let b = std.bytes.Bytes.with_capacity(s.len())
+                        b.push_str(s)
+                        .Text(sql_md5_hex(b.view_of()))
+                    }
+                }
+            }
+            if name == "pg_terminate_backend" && args.len() == 1u64 {
+                return .Bool(false)
+            }
             if name == "has_schema_privilege" { return .Bool(true) }
             if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -2523,33 +2558,65 @@ fn vtable_from_query_result(move res: QueryResult, col_aliases: [str]) -> Virtua
 }
 
 fn table_func_cols(arena: ExprArena, func_eid: ExprId, with_ordinality: bool, col_aliases: [str]) -> (Vec<DynColDef>, Map<str, u16>) {
-    let (base_name, base_oid) = match arena.nodes[func_eid.idx.to_u64()] {
-        .FuncCall { name, .. } => {
-            if name == "jsonb_array_elements" { ("value", 3802u32) }
-            else if name == "jsonb_array_elements_text" { ("value", 25u32) }
-            else if name == "unnest" { ("unnest", 25u32) }
-            else { ("value", 25u32) }
-        }
-        _ => ("value", 25u32),
-    }
     let cols: Vec<DynColDef> = []
     let col_by_name: Map<str, u16> = Map.new()
-    let c0_name: str = if col_aliases.len >= 1u64 { col_aliases[0u64].clone() } else { base_name }
-    cols.push(DynColDef {
-        attnum: 1u16,
-        name: c0_name.clone(),
-        type_oid: base_oid,
-        not_null: false,
-        is_pk: false,
-        default_kind: DEF_NONE,
-        default_lit: "",
-        missing_val: .Null,
-    })
-    col_by_name.insert(std.text.ascii_lower_str(c0_name), 0u16)
+    match arena.nodes[func_eid.idx.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if name == "unnest" && args.len() > 1u64 {
+                for ai in 0..args.len() {
+                    let cname: str = if ai < col_aliases.len { col_aliases[ai].clone() } else { "unnest" }
+                    cols.push(DynColDef {
+                        attnum: (ai + 1u64).to_u16(),
+                        name: cname.clone(),
+                        type_oid: 25u32,
+                        not_null: false,
+                        is_pk: false,
+                        default_kind: DEF_NONE,
+                        default_lit: "",
+                        missing_val: .Null,
+                    })
+                    col_by_name.insert(std.text.ascii_lower_str(cname), ai.to_u16())
+                }
+            } else {
+                let (base_name, base_oid) = if name == "jsonb_array_elements" { ("value", 3802u32) }
+                    else if name == "jsonb_array_elements_text" { ("value", 25u32) }
+                    else if name == "unnest" { ("unnest", 25u32) }
+                    else if name == "generate_series" { ("generate_series", 20u32) }
+                    else { ("value", 25u32) }
+                let c0_name: str = if col_aliases.len >= 1u64 { col_aliases[0u64].clone() } else { base_name }
+                cols.push(DynColDef {
+                    attnum: 1u16,
+                    name: c0_name.clone(),
+                    type_oid: base_oid,
+                    not_null: false,
+                    is_pk: false,
+                    default_kind: DEF_NONE,
+                    default_lit: "",
+                    missing_val: .Null,
+                })
+                col_by_name.insert(std.text.ascii_lower_str(c0_name), 0u16)
+            }
+        }
+        _ => {
+            let c0_name: str = if col_aliases.len >= 1u64 { col_aliases[0u64].clone() } else { "value" }
+            cols.push(DynColDef {
+                attnum: 1u16,
+                name: c0_name.clone(),
+                type_oid: 25u32,
+                not_null: false,
+                is_pk: false,
+                default_kind: DEF_NONE,
+                default_lit: "",
+                missing_val: .Null,
+            })
+            col_by_name.insert(std.text.ascii_lower_str(c0_name), 0u16)
+        }
+    }
     if with_ordinality {
-        let c1_name: str = if col_aliases.len >= 2u64 { col_aliases[1u64].clone() } else { "ordinality" }
+        let oi: u64 = cols.len()
+        let c1_name: str = if oi < col_aliases.len { col_aliases[oi].clone() } else { "ordinality" }
         cols.push(DynColDef {
-            attnum: 2u16,
+            attnum: (oi + 1u64).to_u16(),
             name: c1_name.clone(),
             type_oid: 20u32,
             not_null: true,
@@ -2558,7 +2625,7 @@ fn table_func_cols(arena: ExprArena, func_eid: ExprId, with_ordinality: bool, co
             default_lit: "",
             missing_val: .Null,
         })
-        col_by_name.insert(std.text.ascii_lower_str(c1_name), 1u16)
+        col_by_name.insert(std.text.ascii_lower_str(c1_name), oi.to_u16())
     }
     (cols, col_by_name)
 }
@@ -2579,6 +2646,70 @@ fn eval_table_func_rows(
     let .FuncCall { name, args, .. } = arena.nodes[func_eid.idx.to_u64()] else {
         fail SqlError { sqlstate: "42601", message: "expected table-valued function call", hint: "" }
     }
+    if name == "generate_series" && (args.len() == 2u64 || args.len() == 3u64) {
+        let sv: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+        let ev: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+        if (sv is .Null) || (ev is .Null) { return [] }
+        let .Some(start_i) = dyn_val_as_i64(sv) else {
+            fail SqlError { sqlstate: "22P02", message: "generate_series() start must be integer", hint: "" }
+        }
+        let .Some(stop_i) = dyn_val_as_i64(ev) else {
+            fail SqlError { sqlstate: "22P02", message: "generate_series() stop must be integer", hint: "" }
+        }
+        let step_i: i64 = if args.len() == 3u64 {
+            let stv: DynVal = eval_expr_ctx_vt(arena, args[2u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            if stv is .Null { return [] }
+            dyn_val_as_i64(stv) ?? 1i64
+        } else {
+            1i64
+        }
+        if step_i == 0i64 {
+            fail SqlError { sqlstate: "22023", message: "step size cannot equal zero", hint: "" }
+        }
+        let out: Vec<Vec<DynVal>> = []
+        let cur: i64 = start_i
+        let ord: i64 = 1i64
+        while (step_i > 0i64 && cur <= stop_i) || (step_i < 0i64 && cur >= stop_i) {
+            if with_ordinality { out.push([.Int(cur), .Int(ord)]) } else { out.push([.Int(cur)]) }
+            cur += step_i
+            ord += 1i64
+            if out.len() >= 1_000_000u64 { break }
+        }
+        return out
+    }
+    if name == "unnest" && args.len() >= 1u64 {
+        let arrs: Vec<Vec<DynVal>> = Vec.with_capacity(args.len())
+        let max_len: u64 = 0u64
+        for ai in 0..args.len() {
+            let av: DynVal = eval_expr_ctx_vt(arena, args[ai], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            let elems: Vec<DynVal> = match av {
+                .Null => [],
+                .Array(xs) => xs,
+                other => {
+                    let ps: Vec<str> = parse_pg_array_text(dyn_val_to_cell(other).text)
+                    let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
+                    for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
+                    tmp
+                }
+            }
+            if elems.len() > max_len { max_len = elems.len() }
+            arrs.push(move elems)
+        }
+        let out: Vec<Vec<DynVal>> = Vec.with_capacity(max_len)
+        for r in 0..max_len {
+            let row: Vec<DynVal> = Vec.with_capacity(arrs.len() + if with_ordinality { 1u64 } else { 0u64 })
+            for ai in 0..arrs.len() {
+                if r < arrs[ai].len() {
+                    row.push(dyn_val_clone(arrs[ai][r]))
+                } else {
+                    row.push(.Null)
+                }
+            }
+            if with_ordinality { row.push(.Int((r + 1u64).to_i64())) }
+            out.push(move row)
+        }
+        return out
+    }
     if args.len() != 1u64 {
         fail SqlError { sqlstate: "42883", message: "table function $name() expects 1 argument", hint: "" }
     }
@@ -2588,16 +2719,6 @@ fn eval_table_func_rows(
         jsonb_array_elements(dyn_val_to_cell(arg_v).text, false)?
     } else if name == "jsonb_array_elements_text" {
         jsonb_array_elements(dyn_val_to_cell(arg_v).text, true)?
-    } else if name == "unnest" {
-        match arg_v {
-            .Array(xs) => xs,
-            other => {
-                let ps: Vec<str> = parse_pg_array_text(dyn_val_to_cell(other).text)
-                let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
-                for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
-                tmp
-            }
-        }
     } else {
         fail SqlError { sqlstate: "42883", message: "table function $name() is not supported", hint: "" }
     }
@@ -2612,6 +2733,91 @@ fn eval_table_func_rows(
         ord += 1i64
     }
     out
+}
+
+fn md5_rotl(x: u32, c: u32) -> u32 {
+    (x << c) | (x >> (32u32 - c))
+}
+
+fn sql_md5_hex(msg: [u8]) -> str {
+    let s_tbl: [u32] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    let k_tbl: [u32] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let pad = std.bytes.Bytes.with_capacity(msg.len + 72u64)
+    pad.push_bytes(msg)
+    pad.push_byte(0x80u8)
+    while (pad.len() % 64u64) != 56u64 { pad.push_byte(0u8) }
+    pad.push_u64_le(msg.len * 8u64)
+
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+    let pv: [u8] = pad.view_of()
+    let off: u64 = 0u64
+    while off < pv.len {
+        let m: Vec<u32> = Vec.with_capacity(16u64)
+        for j in 0..16u64 {
+            let p: u64 = off + j * 4u64
+            let w: u32 = pv[p].to_u32()
+                | (pv[p + 1u64].to_u32() << 8u32)
+                | (pv[p + 2u64].to_u32() << 16u32)
+                | (pv[p + 3u64].to_u32() << 24u32)
+            m.push(w)
+        }
+        let a: u32 = a0
+        let b: u32 = b0
+        let c: u32 = c0
+        let d: u32 = d0
+        for i in 0..64u64 {
+            let (f, g) = if i < 16u64 {
+                ((b & c) | ((b ^ 0xFFFF_FFFFu32) & d), i)
+            } else if i < 32u64 {
+                ((d & b) | ((d ^ 0xFFFF_FFFFu32) & c), (5u64 * i + 1u64) % 16u64)
+            } else if i < 48u64 {
+                (b ^ c ^ d, (3u64 * i + 5u64) % 16u64)
+            } else {
+                (c ^ (b | (d ^ 0xFFFF_FFFFu32)), (7u64 * i) % 16u64)
+            }
+            let tmp: u32 = d
+            d = c
+            c = b
+            b = b.wrapping_add(md5_rotl(a.wrapping_add(f).wrapping_add(k_tbl[i]).wrapping_add(m[g]), s_tbl[i]))
+            a = tmp
+        }
+        a0 = a0.wrapping_add(a)
+        b0 = b0.wrapping_add(b)
+        c0 = c0.wrapping_add(c)
+        d0 = d0.wrapping_add(d)
+        off += 64u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u32_le(a0)
+    out.push_u32_le(b0)
+    out.push_u32_le(c0)
+    out.push_u32_le(d0)
+    std.enc.hex_str(out.view_of())
 }
 
 fn resolve_positional_expr(arena: ExprArena, eid: ExprId, items: [SelectItem]) -> ExprId {
@@ -2739,7 +2945,14 @@ pub fn exec_subquery_plan_locked(
             virtual_idx: .Some(vidx),
         })
     } else if plan.from_func is .Some(func_eid) {
-        let (fcols, fcbn) = table_func_cols(arena, func_eid, plan.from_with_ordinality, plan.from_col_aliases.view_of())
+        let eff_ca: Vec<str> = if plan.from_col_aliases.len() > 0u64 {
+            plan.from_col_aliases.slice(0u64, plan.from_col_aliases.len())
+        } else if plan.from_alias is .Some(a) {
+            [a.clone()]
+        } else {
+            []
+        }
+        let (fcols, fcbn) = table_func_cols(arena, func_eid, plan.from_with_ordinality, eff_ca.view_of())
         let fctx: EvalRowCtx = eval_ctx_with_session(
             [], [], has_outer, clone_bindings(outer_bindings), outer_slots.to_vec(), sess_info,
         )
@@ -2795,7 +3008,14 @@ pub fn exec_subquery_plan_locked(
                 virtual_idx: .Some(vidx),
             })
         } else if jc.func_expr is .Some(func_eid) {
-            let (fcols, fcbn) = table_func_cols(arena, func_eid, jc.with_ordinality, jc.col_aliases.view_of())
+            let eff_jca: Vec<str> = if jc.col_aliases.len() > 0u64 {
+                jc.col_aliases.slice(0u64, jc.col_aliases.len())
+            } else if jc.alias is .Some(a) {
+                [a.clone()]
+            } else {
+                []
+            }
+            let (fcols, fcbn) = table_func_cols(arena, func_eid, jc.with_ordinality, eff_jca.view_of())
             let vidx: u32 = vtables.len().to_u32()
             vtables.push(VirtualTable { cols: fcols, col_by_name: fcbn, rows: [] })
             let al: str = match jc.alias { .Some(a) => std.text.ascii_lower_str(a), .None => "__jfunc$j" }
