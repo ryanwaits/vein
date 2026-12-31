@@ -32,10 +32,15 @@ esac
 
 ASSET="vein-${OS_TAG}-${ARCH_TAG}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+  # GitHub's releases/latest skips prereleases, so ask for the newest release of any kind.
+  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" \
+    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$VERSION" ]; then
+    echo "vein install error: no release found for ${REPO}; set VEIN_VERSION to pick one" >&2
+    exit 1
+  fi
 fi
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
