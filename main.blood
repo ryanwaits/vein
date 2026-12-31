@@ -1,12 +1,22 @@
 namespace vein
 
+pub const VEIN_VERSION: str = "0.5.0-beta"
+
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(
-        "vein 0.3.0 — zero-unsafe PG-wire database engine in Blood\n"
-    )?
-    std.sys.Stdio.write_out("usage:\n")?
-    std.sys.Stdio.write_out("  vein serve [--port 5433] [--wal /tmp/vein.wal] [--durability=sync|batch|ephemeral] [--no-fsync]\n")?
-    std.sys.Stdio.write_out("  vein bench [--json] [--wal /tmp/vein-bench.wal] [--durable]\n")?
+    std.sys.Stdio.write_out("vein $VEIN_VERSION — fast, zero-Docker PostgreSQL-wire database for local dev & CI\n\n")?
+    std.sys.Stdio.write_out("USAGE:\n")?
+    std.sys.Stdio.write_out("  vein serve [OPTIONS]\n")?
+    std.sys.Stdio.write_out("  vein bench [--json] [--wal <path>] [--durable]\n")?
+    std.sys.Stdio.write_out("  vein version\n\n")?
+    std.sys.Stdio.write_out("SERVE OPTIONS:\n")?
+    std.sys.Stdio.write_out("  --host <addr>               Bind address (default: 127.0.0.1)\n")?
+    std.sys.Stdio.write_out("  -p, --port <port>           TCP port (default: 5433; 0 = OS-assigned)\n")?
+    std.sys.Stdio.write_out("  --wal <path>                WAL file path (default: /tmp/vein.wal)\n")?
+    std.sys.Stdio.write_out("  --memory                    Ephemeral CI mode (temp WAL, no fsync, auto-clean)\n")?
+    std.sys.Stdio.write_out("  --durability <mode>         sync (default) | batch | ephemeral\n")?
+    std.sys.Stdio.write_out("  -q, --quiet                 Suppress startup banner\n")?
+    std.sys.Stdio.write_out("  --log-errors                Log SQL/protocol errors to stderr\n")?
+    std.sys.Stdio.write_out("  -h, --help                  Show this help message\n")?
 }
 
 fn parse_durability_str(v: str) -> DurabilityMode {
@@ -23,21 +33,56 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
     }
 
     let cmd: str = args[0u64].clone()
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_usage()?
+        return 0u8
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        std.sys.Stdio.write_out("vein $VEIN_VERSION\n")?
+        return 0u8
+    }
+
     if cmd == "serve" {
+        let host: str = "127.0.0.1"
         let port: u16 = 5433u16
         let wal_path: str = "/tmp/vein.wal"
         let durability: DurabilityMode = .Sync
+        let ephemeral_mem: bool = false
+        let quiet: bool = false
         let log_errors: bool = false
         let i: u64 = 1u64
         while i < args.len() {
             let a: str = args[i].clone()
-            if a == "--port" && i + 1u64 < args.len() {
+            if a == "-h" || a == "--help" {
+                print_usage()?
+                return 0u8
+            } else if a == "--host" && i + 1u64 < args.len() {
+                host = args[i + 1u64].clone()
+                i += 2u64
+            } else if a.starts_with("--host=") {
+                host = a[7u64..a.len()].clone()
+                i += 1u64
+            } else if (a == "--port" || a == "-p") && i + 1u64 < args.len() {
                 let p: u64 = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 5433u64
                 port = p.to_u16()
                 i += 2u64
+            } else if a.starts_with("--port=") {
+                let p: u64 = (try std.num.parse_u64(a[7u64..a.len()])).ok() ?? 5433u64
+                port = p.to_u16()
+                i += 1u64
             } else if a == "--wal" && i + 1u64 < args.len() {
                 wal_path = args[i + 1u64].clone()
                 i += 2u64
+            } else if a.starts_with("--wal=") {
+                wal_path = a[6u64..a.len()].clone()
+                i += 1u64
+            } else if a == "--memory" {
+                ephemeral_mem = true
+                durability = .Ephemeral
+                i += 1u64
+            } else if a == "--quiet" || a == "-q" {
+                quiet = true
+                i += 1u64
             } else if a == "--log-errors" {
                 log_errors = true
                 i += 1u64
@@ -51,11 +96,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
                 durability = parse_durability_str(args[i + 1u64])
                 i += 2u64
             } else {
-                i += 1u64
+                std.sys.Stdio.eprintln("vein serve: unknown option '$a' (try 'vein --help')")
+                return 2u8
             }
         }
+        if ephemeral_mem {
+            let rtag: u64 = std.sys.Clock.now()
+            wal_path = "/tmp/vein-mem-$rtag.wal"
+        }
         let srv_ok: bool = try {
-            serve_pgwire_opts(port, wal_path, durability, log_errors)?
+            serve_pgwire_opts(host, port, wal_path, durability, quiet, log_errors)?
             true
         } catch {
             EngineError.BranchExists { .. } => false,
@@ -68,6 +118,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
             EngineError.WalFailure { .. } => false,
             EngineError.PlanContractViolation { .. } => false,
             _ => ?,
+        }
+        if ephemeral_mem {
+            let _ = try std.sys.Fs.remove(wal_path)
         }
         if !srv_ok {
             std.sys.Stdio.eprintln("vein serve failed: engine/WAL open error")
@@ -119,7 +172,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
             let j: str = std.json.encode(rep)
             std.sys.Stdio.write_out("$j\n")?
         } else {
-            std.sys.Stdio.write_out("=== vein 0.3.0 benchmark (durable=$durable) ===\n")?
+            std.sys.Stdio.write_out("=== vein $VEIN_VERSION benchmark (durable=$durable) ===\n")?
             std.sys.Stdio.write_out("base preload (${rep.base_rows} rows): ${rep.base_ingest_ms} ms | WAL=${rep.base_wal_bytes} B\n")?
             std.sys.Stdio.write_out("${rep.branches_count} agent branches (fork+${rep.branch_writes_each} writes+IVM read+drop): ${rep.branches_total_us} us total (avg fork=${rep.branch_fork_avg_us} us)\n")?
             std.sys.Stdio.write_out("CoW page sharing: ${rep.physical_pages_total} physical pages vs ${rep.physical_pages_if_copied} if copied (${rep.page_sharing_ratio_pct}% RAM saved)\n")?

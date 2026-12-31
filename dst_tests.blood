@@ -2673,6 +2673,7 @@ test "m5p3: exact arbitrary-precision NUMERIC(78,0) & decimal math + COPY FROM S
             "INSERT INTO ledger VALUES (1, '1000000000000000000000001'), (2, '999999999999999999999999'), (3, '2000000000000000000000000')",
         )?
         let sum_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT sum(amt) FROM ledger")?
+        assert sum_q[0u64].columns[0u64].type_oid == 1700i32
         assert query_result_cell_text(sum_q[0u64], 0u64, 0u64) == "4000000000000000000000000"
         let ord_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id FROM ledger ORDER BY amt ASC")?
         assert query_result_cell_text(ord_q[0u64], 0u64, 0u64) == "2"

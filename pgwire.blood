@@ -1926,23 +1926,49 @@ pub fn reactor_step(
     n_ev
 }
 
+fn parse_ipv4_host(host: str) -> u32 {
+    if host == "localhost" || host == "127.0.0.1" { return 0x7f00_0001u32 }
+    if host == "0.0.0.0" { return 0x0000_0000u32 }
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(4u64)
+    for i in 0..host.len() {
+        let b: u8 = host.byte(i)
+        if b == '.' {
+            parts.push((try cur.to_str()).ok() ?? "")
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    parts.push((try cur.to_str()).ok() ?? "")
+    if parts.len() != 4u64 { return 0x7f00_0001u32 }
+    let a: u64 = (try std.num.parse_u64(parts[0u64])).ok() ?? 127u64
+    let b: u64 = (try std.num.parse_u64(parts[1u64])).ok() ?? 0u64
+    let c: u64 = (try std.num.parse_u64(parts[2u64])).ok() ?? 0u64
+    let d: u64 = (try std.num.parse_u64(parts[3u64])).ok() ?? 1u64
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 { return 0x7f00_0001u32 }
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
 pub fn serve_pgwire(
     port: u16,
     wal_path: str,
     durability: DurabilityMode,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError } {
-    serve_pgwire_opts(port, wal_path, durability, false)?
+    serve_pgwire_opts("127.0.0.1", port, wal_path, durability, false, false)?
 }
 
 pub fn serve_pgwire_opts(
+    host: str,
     port: u16,
     wal_path: str,
     durability: DurabilityMode,
+    quiet: bool,
     log_errors: bool,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError } {
     let eng: VeinEngine = engine_open_mode(wal_path, durability)?
     let addr = std.sys.SocketAddr.V4 {
-        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        ip: std.sys.Ipv4Addr { addr: parse_ipv4_host(host) },
         port,
     }
     let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
@@ -1963,8 +1989,15 @@ pub fn serve_pgwire_opts(
     reactor.log_errors = log_errors
     defer reactor_close(move reactor)
 
-    std.sys.Stdio.write_out("vein 0.4.0 listening on 127.0.0.1:$bound_port (Poll reactor, advisory locks, LISTEN/NOTIFY, pg_catalog, WAL v2)\n")?
-    std.sys.Stdio.write_out("connect: psql -h 127.0.0.1 -p $bound_port -d main\n")?
+    if !quiet {
+        let dur_label: str = match durability {
+            .Sync => "sync",
+            .Batch => "batch",
+            .Ephemeral => "ephemeral",
+        }
+        std.sys.Stdio.write_out("vein 0.5.0-beta listening on $host:$bound_port (durability=$dur_label)\n")?
+        std.sys.Stdio.write_out("connect: psql -h $host -p $bound_port -d main\n")?
+    }
 
     while true {
         let _ = reactor_step(mut reactor, .None)?

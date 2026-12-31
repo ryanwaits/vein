@@ -1034,6 +1034,14 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
     if tk.kind == .Ident || tk.kind == .QuotedIdent {
         p.pos += 1u64
         let name: str = decode_ident(p.sql, tk)
+        // Schema-qualified function call: `pg_catalog.pg_table_is_visible(...)`
+        if p_peek(p).kind == .Dot
+            && (p_peek_at(p, 1u64).kind == .Ident || p_peek_at(p, 1u64).kind == .QuotedIdent)
+            && p_peek_at(p, 2u64).kind == .LParen
+        {
+            p.pos += 1u64
+            name = p_expect_ident(mut p)?
+        }
         if p_eat_kind(mut p, .LParen) {
             let star: bool = false
             let distinct: bool = false

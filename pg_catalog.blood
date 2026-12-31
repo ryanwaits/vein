@@ -579,6 +579,7 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_indexes"
         || lo == "pg_trigger"
         || lo == "pg_stat_user_tables"
+        || lo == "pg_am"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -938,6 +939,8 @@ pub fn build_pg_catalog_scratch(
                 vcol(6u16, "relhasindex", 16u32),
                 vcol(7u16, "relpersistence", 25u32),
                 vcol(8u16, "relispartition", 16u32),
+                vcol(9u16, "relowner", 26u32),
+                vcol(10u16, "relam", 26u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -953,6 +956,8 @@ pub fn build_pg_catalog_scratch(
                         .Bool(sch.indexes.len() > 0u64),
                         .Text("p"),
                         .Bool(false),
+                        .Int(10i64),
+                        .Int(2i64),
                     ])
                     for ix in 0..sch.indexes.len() {
                         let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
@@ -965,9 +970,21 @@ pub fn build_pg_catalog_scratch(
                             .Bool(false),
                             .Text("p"),
                             .Bool(false),
+                            .Int(10i64),
+                            .Int(403i64),
                         ])
                     }
                 }
+            }
+        } else if tname == "pg_am" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2601u32, "pg_am", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "amname", 25u32),
+                vcol(3u16, "amtype", 25u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(2i64), .Text("heap"), .Text("t")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(403i64), .Text("btree"), .Text("i")])
             }
         } else if tname == "pg_attribute" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 1249u32, "pg_attribute", [
