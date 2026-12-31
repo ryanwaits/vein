@@ -2585,13 +2585,18 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
         .Int(_) => 20u32,
         .Float(_) => 701u32,
         .Str(_) => 25u32,
-        .Binary { op, .. } => match op {
+        .Binary { op, left, right } => match op {
             .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or | .Like | .ILike | .NotLike | .NotILike
             | .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch | .JsonHasKey | .JsonContains
             | .FtsMatch | .IsDistinctFrom | .IsNotDistinctFrom => 16u32,
             .VecL2Dist | .VecCosineDist | .VecInnerProd => 701u32,
             .JsonGet => 3802u32,
             .JsonGetText | .Concat => 25u32,
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                let lo: u32 = infer_multi_expr_oid_vt(arena, left, ds, bindings, vtables)
+                let ro: u32 = infer_multi_expr_oid_vt(arena, right, ds, bindings, vtables)
+                if lo == 1700u32 || ro == 1700u32 { 1700u32 } else if lo == 701u32 || ro == 701u32 { 701u32 } else { 0u32 }
+            }
             _ => 0u32,
         },
         .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. } | .AnyOp { .. } | .Between { .. } => 16u32,

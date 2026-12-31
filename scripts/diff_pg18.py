@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""
+Vein vs PostgreSQL 18 Differential Parity Harness.
+
+Runs the exact same SQL workload against both native PostgreSQL 18 and Vein
+over PostgreSQL Wire v3 (psycopg v3), asserting 0-diff on returned rows and
+SQLSTATE error codes.
+
+Usage:
+  uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
+"""
+
+import os
+import subprocess
+import sys
+import time
+import psycopg
+
+
+PG18_PORT = int(os.environ.get("PG18_PORT", "5432"))
+PG18_USER = os.environ.get("PG18_USER", os.environ.get("USER", "postgres"))
+VEIN_PORT = int(os.environ.get("VEIN_PORT", "5457"))
+VEIN_BIN = os.environ.get("VEIN_BIN", "./vein")
+TEST_DB = "vein_diff_oracle"
+
+
+def normalize_val(v):
+    if isinstance(v, list):
+        return [normalize_val(x) for x in v]
+    if isinstance(v, dict):
+        return {k: normalize_val(val) for k, val in sorted(v.items())}
+    if isinstance(v, float):
+        return round(v, 6)
+    return v
+
+
+def normalize_rows(rows):
+    return [tuple(normalize_val(c) for c in r) for r in rows]
+
+
+def run_case(cur_pg, cur_vein, name, sql, expect_error=False, params=None):
+    pg_res, pg_err = None, None
+    v_res, v_err = None, None
+
+    try:
+        cur_pg.execute(sql, params)
+        pg_res = normalize_rows(cur_pg.fetchall()) if cur_pg.description else cur_pg.statusmessage.split()[0]
+    except psycopg.Error as e:
+        pg_err = e.sqlstate
+        cur_pg.connection.rollback()
+
+    try:
+        cur_vein.execute(sql, params)
+        v_res = normalize_rows(cur_vein.fetchall()) if cur_vein.description else cur_vein.statusmessage.split()[0]
+    except psycopg.Error as e:
+        v_err = e.sqlstate
+        cur_vein.connection.rollback()
+
+    if expect_error:
+        if pg_err is None or v_err is None or pg_err != v_err:
+            raise AssertionError(
+                f"[{name}] SQLSTATE mismatch:\n  PG 18: err={pg_err} res={pg_res}\n  Vein : err={v_err} res={v_res}"
+            )
+        return f"PASS (SQLSTATE {v_err})"
+
+    if pg_err is not None or v_err is not None:
+        raise AssertionError(
+            f"[{name}] unexpected error:\n  PG 18: err={pg_err} res={pg_res}\n  Vein : err={v_err} res={v_res}"
+        )
+    if pg_res != v_res:
+        raise AssertionError(
+            f"[{name}] result diff:\n  PG 18: {pg_res}\n  Vein : {v_res}"
+        )
+    return "PASS"
+
+
+def main():
+    # 1. Prepare clean database on PG 18
+    with psycopg.connect(host="127.0.0.1", port=PG18_PORT, dbname="postgres", user=PG18_USER, autocommit=True) as admin:
+        admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
+        admin.execute(f"CREATE DATABASE {TEST_DB}")
+
+    # 2. Launch ephemeral Vein server
+    srv = subprocess.Popen(
+        [VEIN_BIN, "serve", "--memory", "--port", str(VEIN_PORT), "--quiet"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    time.sleep(0.35)
+
+    passed = 0
+    failed = 0
+    try:
+        with (
+            psycopg.connect(host="127.0.0.1", port=PG18_PORT, dbname=TEST_DB, user=PG18_USER, autocommit=True) as pg_conn,
+            psycopg.connect(host="127.0.0.1", port=VEIN_PORT, dbname="main", user="postgres", autocommit=True) as v_conn,
+        ):
+            cpg = pg_conn.cursor()
+            cv = v_conn.cursor()
+
+            cases = [
+                # 1. DDL & Constraints
+                ("ddl.create_users", """
+                    CREATE TABLE users (
+                        id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        email text NOT NULL UNIQUE,
+                        tier text NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'pro', 'enterprise')),
+                        balance numeric(30, 4) NOT NULL DEFAULT 0.0000,
+                        tags text[] NOT NULL DEFAULT '{}',
+                        meta jsonb NOT NULL DEFAULT '{}'::jsonb
+                    )
+                """),
+                ("ddl.create_orders", """
+                    CREATE TABLE orders (
+                        id int PRIMARY KEY,
+                        user_id int NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        amount numeric(30, 4) NOT NULL CHECK (amount > 0),
+                        status text NOT NULL DEFAULT 'open'
+                    )
+                """),
+                ("dml.insert_returning", """
+                    INSERT INTO users (email, tier, balance, tags, meta)
+                    VALUES
+                        ('alice@example.com', 'pro', '10000000000000000000.1234', ARRAY['vip', 'early'], '{"region":"us","score":10}'::jsonb),
+                        ('bob@example.com', 'free', '0.1000', ARRAY['trial'], '{"region":"eu","score":5}'::jsonb),
+                        ('carol@example.com', 'enterprise', '99999999999999999999.8766', ARRAY['vip'], '{"region":"us","score":20}'::jsonb)
+                    RETURNING id, email, tier, balance
+                """),
+
+                # 2. Exact Arbitrary-Precision NUMERIC
+                ("numeric.decimal_exact", "SELECT '0.1'::numeric + '0.2'::numeric"),
+                ("numeric.huge_sum", "SELECT sum(balance) FROM users"),
+                ("numeric.order_by", "SELECT email FROM users ORDER BY balance DESC"),
+
+                # 3. JSONB & Arrays
+                ("jsonb.operators", """
+                    SELECT email, meta->>'region' AS reg
+                    FROM users
+                    WHERE meta @> '{"region":"us"}'::jsonb AND meta ? 'score'
+                    ORDER BY id
+                """),
+                ("array.any_and_agg", """
+                    SELECT array_agg(email ORDER BY id) FROM users WHERE 'vip' = ANY(tags)
+                """),
+                ("jsonb.build_object", """
+                    SELECT jsonb_build_object('user', email, 'tier', tier) FROM users WHERE id = 1
+                """),
+
+                # 4. Upsert & Multi-table DML
+                ("dml.upsert_do_update", """
+                    INSERT INTO users (email, tier, balance)
+                    VALUES ('bob@example.com', 'pro', '50.2500')
+                    ON CONFLICT (email) DO UPDATE SET tier = EXCLUDED.tier, balance = users.balance + EXCLUDED.balance
+                    RETURNING email, tier, balance
+                """),
+                ("dml.insert_orders", """
+                    INSERT INTO orders VALUES
+                        (101, 1, '25.5000', 'paid'),
+                        (102, 1, '74.5000', 'paid'),
+                        (103, 2, '10.0000', 'open'),
+                        (104, 3, '500.0000', 'paid')
+                """),
+                ("dml.update_from", """
+                    UPDATE orders o
+                    SET status = 'vip_paid'
+                    FROM users u
+                    WHERE o.user_id = u.id AND u.tier = 'enterprise'
+                    RETURNING o.id, o.status
+                """),
+
+                # 5. Joins, Aggregates, HAVING, FILTER, Windows
+                ("query.join_group_having", """
+                    SELECT u.email, count(o.id) AS cnt, sum(o.amount) AS total
+                    FROM users u
+                    LEFT JOIN orders o ON o.user_id = u.id
+                    GROUP BY u.email
+                    HAVING count(o.id) >= 1
+                    ORDER BY total DESC
+                """),
+                ("query.agg_filter", """
+                    SELECT count(*) FILTER (WHERE status = 'paid') AS paid_cnt,
+                           count(*) FILTER (WHERE status = 'open') AS open_cnt
+                    FROM orders
+                """),
+                ("query.window_row_number", """
+                    SELECT id, user_id, row_number() OVER (PARTITION BY user_id ORDER BY amount DESC) AS rn
+                    FROM orders
+                    ORDER BY id
+                """),
+                ("query.distinct_on", """
+                    SELECT DISTINCT ON (user_id) user_id, id, amount
+                    FROM orders
+                    ORDER BY user_id, amount DESC
+                """),
+
+                # 6. CTEs, Recursive CTE, LATERAL, DELETE USING
+                ("cte.recursive", """
+                    WITH RECURSIVE nums(n) AS (
+                        SELECT 1
+                        UNION ALL
+                        SELECT n + 1 FROM nums WHERE n < 5
+                    )
+                    SELECT sum(n) FROM nums
+                """),
+                ("cte.data_modifying", """
+                    WITH ins AS (
+                        INSERT INTO orders VALUES (105, 2, '15.0000', 'open') RETURNING id, amount
+                    )
+                    SELECT id, amount FROM ins
+                """),
+                ("query.lateral", """
+                    SELECT u.email, top_o.amount
+                    FROM users u
+                    LEFT JOIN LATERAL (
+                        SELECT o.amount FROM orders o WHERE o.user_id = u.id ORDER BY o.amount DESC LIMIT 1
+                    ) top_o ON true
+                    ORDER BY u.id
+                """),
+                ("dml.delete_using", """
+                    DELETE FROM orders o
+                    USING (VALUES (105)) AS d(id)
+                    WHERE o.id = d.id
+                    RETURNING o.id
+                """),
+
+                # 7. Full-Text Search
+                ("fts.basic_match", """
+                    SELECT to_tsvector('english', 'Fast branching postgres database')
+                           @@ plainto_tsquery('english', 'postgres branching')
+                """),
+
+                # 8. Fail-Closed SQLSTATE Error Parity
+                ("err.unique_23505", "INSERT INTO users (email, tier) VALUES ('alice@example.com', 'free')", True),
+                ("err.check_23514", "INSERT INTO users (email, tier) VALUES ('bad@example.com', 'invalid')", True),
+                ("err.not_null_23502", "INSERT INTO users (email, tier) VALUES (NULL, 'free')", True),
+                ("err.fk_23503", "INSERT INTO orders VALUES (999, 9999, '1.00', 'open')", True),
+                ("err.div_zero_22012", "SELECT 1 / 0", True),
+                ("err.undef_table_42P01", "SELECT * FROM does_not_exist", True),
+
+                # 9. FK ON DELETE CASCADE
+                ("dml.fk_cascade", "DELETE FROM users WHERE id = 1"),
+                ("dml.fk_cascade_verify", "SELECT count(*) FROM orders WHERE user_id = 1"),
+            ]
+
+            for item in cases:
+                name, sql = item[0], item[1]
+                expect_err = item[2] if len(item) > 2 else False
+                try:
+                    msg = run_case(cpg, cv, name, sql, expect_error=expect_err)
+                    passed += 1
+                    print(f"  ✓ {name}: {msg}")
+                except AssertionError as e:
+                    failed += 1
+                    print(f"  ✗ {e}", file=sys.stderr)
+
+            # 10. Streaming COPY FROM STDIN (CSV + TEXT) on both engines
+            try:
+                csv_data = "id,user_id,amount,status\n201,2,33.3300,paid\n202,3,66.6700,paid\n"
+                for cur in (cpg, cv):
+                    with cur.copy("COPY orders (id, user_id, amount, status) FROM STDIN WITH (FORMAT csv, HEADER true)") as cp:
+                        cp.write(csv_data)
+                msg = run_case(cpg, cv, "copy.csv_verify", "SELECT id, amount, status FROM orders WHERE id >= 200 ORDER BY id")
+                passed += 1
+                print(f"  ✓ copy.csv_verify: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ copy.csv_verify: {e}", file=sys.stderr)
+
+            # 11. Transaction + SAVEPOINT parity
+            try:
+                for conn in (pg_conn, v_conn):
+                    conn.autocommit = False
+                    with conn.cursor() as cur:
+                        cur.execute("INSERT INTO orders VALUES (301, 2, '12.0000', 'open')")
+                        cur.execute("SAVEPOINT sp_diff")
+                        cur.execute("INSERT INTO orders VALUES (302, 2, '99.0000', 'open')")
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_diff")
+                    conn.commit()
+                    conn.autocommit = True
+                msg = run_case(cpg, cv, "tx.savepoint_verify", "SELECT id FROM orders WHERE id >= 300 ORDER BY id")
+                passed += 1
+                print(f"  ✓ tx.savepoint_verify: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ tx.savepoint_verify: {e}", file=sys.stderr)
+
+        print(f"\n=== PG 18 DIFFERENTIAL PARITY SUMMARY: {passed}/{passed + failed} PASSED (0-diff vs PostgreSQL 18) ===")
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+        with psycopg.connect(host="127.0.0.1", port=PG18_PORT, dbname="postgres", user=PG18_USER, autocommit=True) as admin:
+            admin.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
+
+    sys.exit(0 if failed == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

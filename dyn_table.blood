@@ -886,12 +886,18 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
         .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. }
         | .Between { .. } | .AnyOp { .. } => 16u32,
         .Unary { op: .Not, .. } => 16u32,
-        .Binary { op, .. } => match op {
+        .Binary { op, left, right } => match op {
             .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or
             | .Like | .ILike | .NotLike | .NotILike
             | .IsDistinctFrom | .IsNotDistinctFrom
             | .RegexMatch | .RegexNotMatch | .RegexIMatch | .RegexNotIMatch
-            | .JsonHasKey | .JsonContains => 16u32,
+            | .JsonHasKey | .JsonContains | .FtsMatch => 16u32,
+            .VecL2Dist | .VecCosineDist | .VecInnerProd => 701u32,
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                let lo: u32 = infer_expr_type_oid(arena, left, ds, schema_id)
+                let ro: u32 = infer_expr_type_oid(arena, right, ds, schema_id)
+                if lo == 1700u32 || ro == 1700u32 { 1700u32 } else if lo == 701u32 || ro == 701u32 { 701u32 } else { 0u32 }
+            }
             _ => 0u32,
         },
         .WindowFunc { .. } => 20u32,
