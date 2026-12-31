@@ -567,6 +567,22 @@ pub struct DynExcludeDef {
     pub hi_inc: bool
 }
 
+pub struct DynTriggerDef {
+    pub name: str
+    pub timing: u8
+    pub events: u8
+    pub update_cols: Vec<str>
+    pub when_sql: str
+    pub func_name: str
+}
+
+pub struct PlFunctionDef {
+    pub schema_name: str
+    pub name: str
+    pub returns_trigger: bool
+    pub body: str
+}
+
 @derive(Copy, std.Eq)
 pub struct SeqState {
     pub current_val: i64
@@ -585,6 +601,7 @@ pub struct TableSchema {
     pub checks: Vec<DynCheckDef>
     pub fks: Vec<DynFkDef>
     pub excludes: Vec<DynExcludeDef> = []
+    pub triggers: Vec<DynTriggerDef> = []
 }
 
 @derive(Copy, std.Eq)
@@ -605,6 +622,7 @@ pub struct CatalogNode {
     pub name_to_slot: Map<str, u32>
     pub oid_to_slot: Map<u32, u32>
     pub sequences: Map<str, SeqState>
+    pub functions: Map<str, PlFunctionDef> = Map.new()
 }
 
 @derive(Copy, std.Eq)
@@ -696,6 +714,7 @@ pub fn dyn_catalog_release(mut ds: DynStore, cref: CatalogRef) {
         ds.catalogs[idx].name_to_slot = Map.new()
         ds.catalogs[idx].oid_to_slot = Map.new()
         ds.catalogs[idx].sequences = Map.new()
+        ds.catalogs[idx].functions = Map.new()
         ds.free_catalogs.push(cid)
     }
 }
@@ -736,6 +755,40 @@ fn clone_seq_map(src: Map<str, SeqState>) -> Map<str, SeqState> {
     out
 }
 
+fn clone_func_def(f: PlFunctionDef) -> PlFunctionDef {
+    PlFunctionDef {
+        schema_name: f.schema_name.clone(),
+        name: f.name.clone(),
+        returns_trigger: f.returns_trigger,
+        body: f.body.clone(),
+    }
+}
+
+fn clone_func_map(src: Map<str, PlFunctionDef>) -> Map<str, PlFunctionDef> {
+    let out: Map<str, PlFunctionDef> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len {
+        let k: str = keys[i].clone()
+        if src.get_view(k) is .Some(v) {
+            out.insert(k, clone_func_def(v))
+        }
+    }
+    out
+}
+
+fn clone_trigger_def(t: DynTriggerDef) -> DynTriggerDef {
+    let ucs: Vec<str> = Vec.with_capacity(t.update_cols.len())
+    for i in 0..t.update_cols.len() { ucs.push(t.update_cols[i].clone()) }
+    DynTriggerDef {
+        name: t.name.clone(),
+        timing: t.timing,
+        events: t.events,
+        update_cols: ucs,
+        when_sql: t.when_sql.clone(),
+        func_name: t.func_name.clone(),
+    }
+}
+
 /// Ensures `cref` points to an exclusively-owned CatalogNode before mutating table states.
 pub fn dyn_ensure_writable_catalog(mut ds: DynStore, mut cref: CatalogRef) -> u32 {
     let cid: u32 = cref.catalog_id
@@ -759,6 +812,7 @@ pub fn dyn_ensure_writable_catalog(mut ds: DynStore, mut cref: CatalogRef) -> u3
         name_to_slot: clone_str_u32_map(ds.catalogs[idx].name_to_slot),
         oid_to_slot: clone_u32_u32_map(ds.catalogs[idx].oid_to_slot),
         sequences: clone_seq_map(ds.catalogs[idx].sequences),
+        functions: clone_func_map(ds.catalogs[idx].functions),
     }
     ds.catalogs[idx].refs -= 1u32
     ds.cow_catalog_copies += 1u64
@@ -1398,6 +1452,8 @@ pub fn dyn_store_alter_add_col(
     for i in 0..ds.schemas[old_sid].fks.len() { fks.push(clone_fk_def(ds.schemas[old_sid].fks[i])) }
     let excls: Vec<DynExcludeDef> = []
     for i in 0..ds.schemas[old_sid].excludes.len() { excls.push(clone_exclude_def(ds.schemas[old_sid].excludes[i])) }
+    let trigs: Vec<DynTriggerDef> = []
+    for i in 0..ds.schemas[old_sid].triggers.len() { trigs.push(clone_trigger_def(ds.schemas[old_sid].triggers[i])) }
     ds.schemas.push(TableSchema {
         table_oid,
         schema_name: sch_name,
@@ -1409,6 +1465,7 @@ pub fn dyn_store_alter_add_col(
         checks: move chks,
         fks: move fks,
         excludes: move excls,
+        triggers: move trigs,
     })
     ds.catalogs[cidx].tables[ti] = TableState {
         table_oid: ts.table_oid,
@@ -1441,6 +1498,8 @@ fn clone_schema_base(ds: DynStore, old_sid: u64) -> TableSchema {
     for i in 0..ds.schemas[old_sid].fks.len() { fks.push(clone_fk_def(ds.schemas[old_sid].fks[i])) }
     let excls: Vec<DynExcludeDef> = []
     for i in 0..ds.schemas[old_sid].excludes.len() { excls.push(clone_exclude_def(ds.schemas[old_sid].excludes[i])) }
+    let trigs: Vec<DynTriggerDef> = []
+    for i in 0..ds.schemas[old_sid].triggers.len() { trigs.push(clone_trigger_def(ds.schemas[old_sid].triggers[i])) }
     TableSchema {
         table_oid: ds.schemas[old_sid].table_oid,
         schema_name: ds.schemas[old_sid].schema_name.clone(),
@@ -1452,6 +1511,7 @@ fn clone_schema_base(ds: DynStore, old_sid: u64) -> TableSchema {
         checks: move chks,
         fks: move fks,
         excludes: move excls,
+        triggers: move trigs,
     }
 }
 
@@ -1496,10 +1556,12 @@ pub fn dyn_store_rename_table(mut ds: DynStore, mut cref: CatalogRef, table_oid:
     let ti: u64 = tslot.to_u64()
     let ts: TableState = ds.catalogs[cidx].tables[ti]
     let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
-    let old_q: str = dyn_qual_key(next_sch.schema_name, next_sch.table_name)
+    let old_lo: str = next_sch.table_name.clone()
+    let old_sch: str = next_sch.schema_name.clone()
+    let old_q: str = dyn_qual_key(old_sch, old_lo)
     let new_lo: str = std.text.ascii_lower_str(new_name)
-    let new_q: str = dyn_qual_key(next_sch.schema_name, new_lo)
-    next_sch.table_name = new_lo
+    let new_q: str = dyn_qual_key(old_sch, new_lo)
+    next_sch.table_name = new_lo.clone()
     let new_sid: u32 = ds.schemas.len().to_u32()
     ds.schemas.push(move next_sch)
     let _ = ds.catalogs[cidx].name_to_slot.remove(old_q)
@@ -1512,6 +1574,40 @@ pub fn dyn_store_rename_table(mut ds: DynStore, mut cref: CatalogRef, table_oid:
         index_bundle_id: ts.index_bundle_id,
         next_row_id: ts.next_row_id,
         live_rows: ts.live_rows,
+    }
+    // Update any foreign keys in this catalog that reference the renamed table (PG tracks FKs by OID)
+    let n_tbls: u64 = ds.catalogs[cidx].tables.len()
+    for ot in 0..n_tbls {
+        let ots: TableState = ds.catalogs[cidx].tables[ot]
+        let osid: u64 = ots.schema_id.to_u64()
+        let has_ref: bool = for fi in 0..ds.schemas[osid].fks.len() {
+            if std.text.ascii_lower_str(ds.schemas[osid].fks[fi].ref_table) == old_lo
+                && std.text.ascii_lower_str(ds.schemas[osid].fks[fi].ref_schema) == old_sch
+            {
+                break true
+            }
+        } else { false }
+        if has_ref {
+            let mut_sch: TableSchema = clone_schema_base(ds, osid)
+            for fi in 0..mut_sch.fks.len() {
+                if std.text.ascii_lower_str(mut_sch.fks[fi].ref_table) == old_lo
+                    && std.text.ascii_lower_str(mut_sch.fks[fi].ref_schema) == old_sch
+                {
+                    mut_sch.fks[fi].ref_table = new_lo.clone()
+                }
+            }
+            let r_sid: u32 = ds.schemas.len().to_u32()
+            ds.schemas.push(move mut_sch)
+            ds.catalogs[cidx].tables[ot] = TableState {
+                table_oid: ots.table_oid,
+                schema_id: r_sid,
+                data_root: ots.data_root,
+                data_height: ots.data_height,
+                index_bundle_id: ots.index_bundle_id,
+                next_row_id: ots.next_row_id,
+                live_rows: ots.live_rows,
+            }
+        }
     }
     true
 }
@@ -1739,6 +1835,129 @@ pub fn dyn_store_seq_get(ds: DynStore, cref: CatalogRef, seq_name: str) -> Optio
 pub fn dyn_store_seq_drop(mut ds: DynStore, mut cref: CatalogRef, seq_name: str) {
     let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
     let _ = ds.catalogs[cid.to_u64()].sequences.remove(dyn_seq_key(seq_name))
+}
+
+pub fn dyn_func_key(schema_name: str, name: str) -> str {
+    let s: str = if schema_name.len() == 0u64 { "public" } else { std.text.ascii_lower_str(schema_name) }
+    "$s.${std.text.ascii_lower_str(name)}"
+}
+
+pub fn dyn_store_put_function(mut ds: DynStore, mut cref: CatalogRef, move f: PlFunctionDef) {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let k: str = dyn_func_key(f.schema_name, f.name)
+    ds.catalogs[cid.to_u64()].functions.insert(k, move f)
+}
+
+pub fn dyn_store_get_function(ds: DynStore, cref: CatalogRef, schema_name: str, name: str) -> Option<PlFunctionDef> {
+    let cidx: u64 = cref.catalog_id.to_u64()
+    let k: str = dyn_func_key(schema_name, name)
+    if ds.catalogs[cidx].functions.get_view(k) is .Some(f) {
+        return .Some(clone_func_def(f))
+    }
+    let pk: str = dyn_func_key("public", name)
+    match ds.catalogs[cidx].functions.get_view(pk) {
+        .Some(f) => .Some(clone_func_def(f)),
+        .None => .None,
+    }
+}
+
+pub fn dyn_store_drop_function(mut ds: DynStore, mut cref: CatalogRef, schema_name: str, name: str) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let k: str = dyn_func_key(schema_name, name)
+    ds.catalogs[cid.to_u64()].functions.remove(k).is_some()
+}
+
+pub fn dyn_store_add_trigger(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, move tr: DynTriggerDef) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    let lo_nm: str = std.text.ascii_lower_str(tr.name)
+    let hit_i: Option<u64> = for i in 0..next_sch.triggers.len() {
+        if std.text.ascii_lower_str(next_sch.triggers[i].name) == lo_nm { break .Some(i) }
+    } else { .None }
+    match hit_i {
+        .Some(hi) => next_sch.triggers[hi] = move tr,
+        .None => next_sch.triggers.push(move tr),
+    }
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+pub fn dyn_store_drop_trigger(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, name: str) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    let lo_nm: str = std.text.ascii_lower_str(name)
+    let kept: Vec<DynTriggerDef> = []
+    let removed: bool = false
+    for tr in move next_sch.triggers {
+        if std.text.ascii_lower_str(tr.name) == lo_nm {
+            removed = true
+        } else {
+            kept.push(move tr)
+        }
+    }
+    next_sch.triggers = move kept
+    if !removed { return false }
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+pub fn dyn_store_rename_trigger(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, old_name: str, new_name: str) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    let lo_old: str = std.text.ascii_lower_str(old_name)
+    let found: bool = false
+    for i in 0..next_sch.triggers.len() {
+        if std.text.ascii_lower_str(next_sch.triggers[i].name) == lo_old {
+            next_sch.triggers[i].name = new_name.clone()
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
 }
 
 /// Adds an index (or PK/UNIQUE constraint index) to `table_oid` and backfills all existing rows.

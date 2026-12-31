@@ -582,7 +582,7 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
     let lo: str = std.text.ascii_lower_str(tbl)
-    lo == "tables" || lo == "columns" || lo == "table_constraints" || lo == "key_column_usage"
+    lo == "tables" || lo == "columns" || lo == "table_constraints" || lo == "key_column_usage" || lo == "schemata"
 }
 
 pub fn is_pg_catalog_ref(schema_opt: Option<str>, table: str) -> bool {
@@ -793,6 +793,7 @@ fn pg_type_catalog_rows() -> Vec<(i64, str, i64, str, str, i64, i64)> {
 fn col_default_expr_text(c: DynColDef) -> str {
     if c.default_kind == DEF_NOW { return "now()" }
     if c.default_kind == DEF_GEN_UUID { return "gen_random_uuid()" }
+    if c.default_kind == DEF_NEXTVAL { return "nextval('${c.default_lit}'::regclass)" }
     if c.default_kind == DEF_LITERAL { return c.default_lit.clone() }
     ""
 }
@@ -1158,6 +1159,10 @@ pub fn build_pg_catalog_scratch(
                 vcol(5u16, "indisprimary", 16u32),
                 vcol(6u16, "indkey", 25u32),
                 vcol(7u16, "indpred", 25u32),
+                vcol(8u16, "indisvalid", 16u32),
+                vcol(9u16, "indisready", 16u32),
+                vcol(10u16, "indislive", 16u32),
+                vcol(11u16, "indisexclusion", 16u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1174,6 +1179,10 @@ pub fn build_pg_catalog_scratch(
                             .Bool(idf.is_pk),
                             .Text(format_attnum_list(idf.col_attnums.view_of())),
                             if idf.pred_sql.len() > 0u64 { .Text(idf.pred_sql.clone()) } else { .Null },
+                            .Bool(true),
+                            .Bool(true),
+                            .Bool(true),
+                            .Bool(false),
                         ])
                     }
                 }
@@ -1202,7 +1211,7 @@ pub fn build_pg_catalog_scratch(
                 }
             }
         } else if tname == "pg_trigger" {
-            let _ = register_virtual_table(mut scratch, mut sref, 2620u32, "pg_trigger", [
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2620u32, "pg_trigger", [
                 vcol(1u16, "oid", 26u32),
                 vcol(2u16, "tgrelid", 26u32),
                 vcol(3u16, "tgname", 25u32),
@@ -1210,6 +1219,47 @@ pub fn build_pg_catalog_scratch(
                 vcol(5u16, "tgenabled", 25u32),
                 vcol(6u16, "tgisinternal", 16u32),
             ])
+            if populate_rows {
+                let tg_oid: i64 = 70000i64
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for tri in 0..sch.triggers.len() {
+                        let tr: DynTriggerDef = sch.triggers[tri]
+                        // PG tgtype bitmask: bit0=ROW(1), bit1=BEFORE(2), bit2=INSERT(4), bit3=DELETE(8), bit4=UPDATE(16)
+                        let tgtype: i64 = 1i64
+                            + (if tr.timing == TRIG_BEFORE { 2i64 } else { 0i64 })
+                            + (if (tr.events & TRIG_INSERT) != 0u8 { 4i64 } else { 0i64 })
+                            + (if (tr.events & TRIG_DELETE) != 0u8 { 8i64 } else { 0i64 })
+                            + (if (tr.events & TRIG_UPDATE) != 0u8 { 16i64 } else { 0i64 })
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(tg_oid),
+                            .Int(ts.table_oid.to_i64()),
+                            .Text(tr.name.clone()),
+                            .Int(tgtype),
+                            .Text("O"),
+                            .Bool(false),
+                        ])
+                        tg_oid += 1i64
+                    }
+                }
+            }
+        } else if tname == "schemata" {
+            let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12104u32, "schemata", [
+                vcol(1u16, "catalog_name", 25u32),
+                vcol(2u16, "schema_name", 25u32),
+                vcol(3u16, "schema_owner", 25u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Text("main"), .Text("pg_catalog"), .Text("vein")])
+                vrow_push(mut scratch, mut sref, toid, [.Text("main"), .Text("information_schema"), .Text("vein")])
+                vrow_push(mut scratch, mut sref, toid, [.Text("main"), .Text("public"), .Text("vein")])
+                for si in 0..user_schemas.len {
+                    let lo_s: str = std.text.ascii_lower_str(user_schemas[si])
+                    if lo_s == "public" || lo_s == "pg_catalog" || lo_s == "information_schema" { continue }
+                    vrow_push(mut scratch, mut sref, toid, [.Text("main"), .Text(lo_s), .Text("vein")])
+                }
+            }
         } else if tname == "tables" {
             let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12100u32, "tables", [
                 vcol(1u16, "table_catalog", 25u32),

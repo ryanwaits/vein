@@ -49,6 +49,17 @@ pub const OP_ALTER_RENAME_INDEX: u8 = 21u8
 pub const OP_ADD_EXCLUDE: u8 = 22u8
 pub const OP_SEQ_SET: u8 = 23u8
 pub const OP_PROMOTE_PK_INDEX: u8 = 24u8
+pub const OP_CREATE_FUNCTION: u8 = 25u8
+pub const OP_DROP_FUNCTION: u8 = 26u8
+pub const OP_CREATE_TRIGGER: u8 = 27u8
+pub const OP_DROP_TRIGGER: u8 = 28u8
+pub const OP_RENAME_TRIGGER: u8 = 29u8
+
+pub const TRIG_BEFORE: u8 = 1u8
+pub const TRIG_AFTER: u8 = 2u8
+pub const TRIG_INSERT: u8 = 1u8
+pub const TRIG_UPDATE: u8 = 2u8
+pub const TRIG_DELETE: u8 = 4u8
 
 pub const CON_KIND_CHECK: u8 = 1u8
 pub const CON_KIND_UNIQUE: u8 = 2u8
@@ -125,6 +136,22 @@ pub struct WalExcludeSpec {
     pub hi_inc: bool
 }
 
+pub struct WalFunctionSpec {
+    pub schema_name: str
+    pub name: str
+    pub returns_trigger: bool
+    pub body: str
+}
+
+pub struct WalTriggerSpec {
+    pub name: str
+    pub timing: u8
+    pub events: u8
+    pub update_cols: Vec<str>
+    pub when_sql: str
+    pub func_name: str
+}
+
 pub struct WalCheckSpec {
     pub name: str
     pub expr_sql: str
@@ -187,6 +214,11 @@ pub enum WalOp {
     AddExclude { table_oid: u32, excl: WalExcludeSpec },
     SeqSet { seq_name: str, current_val: i64, is_called: bool, step: i64, is_drop: bool },
     PromotePkIndex { table_oid: u32, idx_name: str, pk_name: str },
+    CreateFunction { func: WalFunctionSpec },
+    DropFunction { schema_name: str, name: str },
+    CreateTrigger { table_oid: u32, trig: WalTriggerSpec },
+    DropTrigger { table_oid: u32, name: str },
+    RenameTrigger { table_oid: u32, old_name: str, new_name: str },
 }
 
 pub struct WalRecord {
@@ -523,6 +555,31 @@ pub fn encode_op_v2(
             push_len_str(mut out, idx_name)
             push_len_str(mut out, pk_name)
         }
+        .CreateFunction { func } => {
+            out.push_byte(OP_CREATE_FUNCTION)
+            encode_function_spec(func, mut out)
+        }
+        .DropFunction { schema_name, name } => {
+            out.push_byte(OP_DROP_FUNCTION)
+            push_len_str(mut out, schema_name)
+            push_len_str(mut out, name)
+        }
+        .CreateTrigger { table_oid, trig } => {
+            out.push_byte(OP_CREATE_TRIGGER)
+            out.push_u32_le(table_oid)
+            encode_trigger_spec(trig, mut out)
+        }
+        .DropTrigger { table_oid, name } => {
+            out.push_byte(OP_DROP_TRIGGER)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, name)
+        }
+        .RenameTrigger { table_oid, old_name, new_name } => {
+            out.push_byte(OP_RENAME_TRIGGER)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, old_name)
+            push_len_str(mut out, new_name)
+        }
     }
 
     let body_end: u64 = out.len()
@@ -534,6 +591,53 @@ pub fn encode_op_v2(
     let crc: u32 = std.hash.crc32c(out.view_of()[start..body_end])
     out.push_u32_le(crc)
     crc
+}
+
+pub fn encode_trigger_spec(tr: WalTriggerSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, tr.name)
+    out.push_byte(tr.timing)
+    out.push_byte(tr.events)
+    out.push_u16_le(tr.update_cols.len().to_u16())
+    for i in 0..tr.update_cols.len() {
+        push_len_str(mut out, tr.update_cols[i])
+    }
+    push_len_str(mut out, tr.when_sql)
+    push_len_str(mut out, tr.func_name)
+}
+
+pub fn decode_trigger_spec(data: [u8], pos: u64, end: u64) -> (WalTriggerSpec, u64) fails { WalError } {
+    let (name, p1) = read_len_str(data, pos, end)?
+    if p1 + 2u64 > end { fail .CorruptRecord }
+    let timing: u8 = data[p1]
+    let events: u8 = data[p1 + 1u64]
+    let (nc_u, p2) = read_u16_le(data, p1 + 2u64, end)?
+    let nc: u64 = nc_u.to_u64()
+    let update_cols: Vec<str> = Vec.with_capacity(nc)
+    let cur: u64 = p2
+    for _ in 0..nc {
+        let (uc, np) = read_len_str(data, cur, end)?
+        update_cols.push(uc)
+        cur = np
+    }
+    let (when_sql, p3) = read_len_str(data, cur, end)?
+    let (func_name, p4) = read_len_str(data, p3, end)?
+    (WalTriggerSpec { name, timing, events, update_cols, when_sql, func_name }, p4)
+}
+
+pub fn encode_function_spec(f: WalFunctionSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, f.schema_name)
+    push_len_str(mut out, f.name)
+    out.push_byte(if f.returns_trigger { 1u8 } else { 0u8 })
+    push_len_str(mut out, f.body)
+}
+
+pub fn decode_function_spec(data: [u8], pos: u64, end: u64) -> (WalFunctionSpec, u64) fails { WalError } {
+    let (schema_name, p1) = read_len_str(data, pos, end)?
+    let (name, p2) = read_len_str(data, p1, end)?
+    if p2 >= end { fail .CorruptRecord }
+    let returns_trigger: bool = data[p2] != 0u8
+    let (body, p3) = read_len_str(data, p2 + 1u64, end)?
+    (WalFunctionSpec { schema_name, name, returns_trigger, body }, p3)
 }
 
 pub fn encode_record_v2(
@@ -1000,6 +1104,36 @@ fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fai
         let (pk_name, p3) = read_len_str(data, p2, body_end)?
         if p3 != body_end { fail .CorruptRecord }
         return .PromotePkIndex { table_oid, idx_name, pk_name }
+    }
+    if op_tag == OP_CREATE_FUNCTION {
+        let (func, p1) = decode_function_spec(data, p, body_end)?
+        if p1 != body_end { fail .CorruptRecord }
+        return .CreateFunction { func }
+    }
+    if op_tag == OP_DROP_FUNCTION {
+        let (schema_name, p1) = read_len_str(data, p, body_end)?
+        let (name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .DropFunction { schema_name, name }
+    }
+    if op_tag == OP_CREATE_TRIGGER {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (trig, p2) = decode_trigger_spec(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .CreateTrigger { table_oid, trig }
+    }
+    if op_tag == OP_DROP_TRIGGER {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .DropTrigger { table_oid, name }
+    }
+    if op_tag == OP_RENAME_TRIGGER {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (old_name, p2) = read_len_str(data, p1, body_end)?
+        let (new_name, p3) = read_len_str(data, p2, body_end)?
+        if p3 != body_end { fail .CorruptRecord }
+        return .RenameTrigger { table_oid, old_name, new_name }
     }
     fail .CorruptRecord
 }

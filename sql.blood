@@ -62,6 +62,7 @@ pub struct SessionState {
     pub local_guc_restore: Vec<(str, str)>
     pub staged_listen_ops: Vec<ListenOp>
     pub staged_notifies: Vec<PendingNotify>
+    pub trigger_depth: u8 = 0u8
 }
 
 pub struct ExecRuntime {
@@ -844,7 +845,7 @@ fn exec_constant_select(
 
 fn is_supported_extension(name: str) -> bool {
     let lo: str = std.text.ascii_lower_str(name)
-    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext" || lo == "btree_gist"
+    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext" || lo == "btree_gist" || lo == "pg_trgm"
 }
 
 fn exec_single_stmt_raw(
@@ -985,15 +986,26 @@ fn exec_single_stmt_raw(
                 fail SqlError {
                     sqlstate: "0A000",
                     message: "extension \"$name\" is not supported by vein",
-                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext, btree_gist",
+                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext, btree_gist, pg_trgm",
                 }
             }
             return QueryResult { tag: "CREATE EXTENSION", columns: [], rows: [] }
         }
         .CommentOn => return QueryResult { tag: "COMMENT", columns: [], rows: [] },
-        .AlterTriggerRename { .. } => return QueryResult { tag: "ALTER TRIGGER", columns: [], rows: [] },
-        .DropFunction { .. } => return QueryResult { tag: "DROP FUNCTION", columns: [], rows: [] },
-        .DropTrigger { .. } => return QueryResult { tag: "DROP TRIGGER", columns: [], rows: [] },
+        .AlterSchemaRename { old_name, new_name } => {
+            let lo_old: str = std.text.ascii_lower_str(old_name)
+            let lo_new: str = std.text.ascii_lower_str(new_name)
+            for i in 0..eng.user_schemas.len() {
+                if std.text.ascii_lower_str(eng.user_schemas[i]) == lo_old {
+                    eng.user_schemas[i] = lo_new.clone()
+                }
+            }
+            return QueryResult { tag: "ALTER SCHEMA", columns: [], rows: [] }
+        }
+        .DoBlock { body } => {
+            exec_do_block(mut eng, mut sess, mut locks, sessions, body, mut rt)?
+            return QueryResult { tag: "DO", columns: [], rows: [] }
+        }
         _ => (),
     }
 
@@ -1006,7 +1018,7 @@ fn exec_single_stmt_raw(
         }
     }
 
-    if dyn_exec_stmt(mut eng, mut sess, stmt, arena, params)? is .Some(res) {
+    if dyn_exec_stmt(mut eng, mut sess, mut locks, sessions, stmt, arena, params, mut rt)? is .Some(res) {
         if sess.active_tx_id is .Some(tid) {
             if eng.branch_write_lock.lookup(sess.branch_id) is .Some(holder_tid) {
                 if holder_tid == tid {
@@ -1134,10 +1146,6 @@ fn exec_single_stmt_raw(
             }
         }
         .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases } => {
-            if from_table.is_none() && from_subquery.is_none() && from_func.is_none() {
-                return exec_constant_select(mut eng, mut sess, mut locks, items, arena, params, mut rt)?
-            }
-            let tbl: str = from_table ?? ""
             let plan: SubqueryPlan = make_select_plan_from_stmt(
                 items,
                 from_schema,
@@ -1193,6 +1201,10 @@ fn exec_single_stmt_raw(
                     si,
                 )?
             }
+            if from_table.is_none() && from_subquery.is_none() && from_func.is_none() {
+                return exec_constant_select(mut eng, mut sess, mut locks, plan.items, arena, params, mut rt)?
+            }
+            let tbl: str = from_table ?? ""
 
             let tid: Option<u64> = .None
             let aid: Option<u64> = .None

@@ -818,6 +818,36 @@ fn eval_expr_ctx_vt(
         }
         .Cast { expr, target } => {
             let v: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            if target.oid == 26u32 {
+                if v is .Null { return .Null }
+                if v is .Int(_) { return v }
+                // 'table_name'::regclass -> resolve to table OID!
+                let raw: str = dyn_val_to_cell(v).text.trim()
+                let sch_q: str = ctx.current_schema.clone()
+                let tbl_q: str = raw.clone()
+                let dot_opt: Option<u64> = (try raw.find(".")).ok()
+                if dot_opt is .Some(di) {
+                    sch_q = raw[0u64..di].trim()
+                    tbl_q = raw[(di + 1u64)..raw.len()].trim()
+                }
+                if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
+                    return .Int(toid.to_i64())
+                }
+                if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
+                    if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
+                        let lo_t: str = std.text.ascii_lower_str(tbl_q)
+                        for rid in 0..pc_ts.next_row_id {
+                            let rslot: u32 = dyn_tree_get_slot(ds.pages, pc_ts.data_root, pc_ts.data_height, rid)
+                            if rslot == DYN_NO_NODE { continue }
+                            let rname: str = dyn_val_to_cell(dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 1u64)).text
+                            if std.text.ascii_lower_str(rname) == lo_t {
+                                return dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 0u64)
+                            }
+                        }
+                    }
+                }
+                fail SqlError { sqlstate: "42P01", message: "relation \"$raw\" does not exist", hint: "" }
+            }
             cast_dyn_val(v, target.oid)
         }
         .Binary { op, left, right } => {
@@ -866,6 +896,30 @@ fn eval_expr_ctx_vt(
                 .JsonGetText => {
                     if (lv is .Null) || (rv is .Null) { return .Null }
                     jsonb_get_field(dyn_val_to_cell(lv).text, rv, true)?
+                }
+                .JsonPath | .JsonPathText => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let as_text: bool = op == .JsonPathText
+                    let segs: Vec<str> = match rv {
+                        .Array(elems) => {
+                            let s: Vec<str> = []
+                            for k in 0..elems.len() { s.push(dyn_val_to_cell(elems[k]).text.clone()) }
+                            s
+                        }
+                        _ => parse_pg_array_text(dyn_val_to_cell(rv).text),
+                    }
+                    let cur: DynVal = lv
+                    for k in 0..segs.len() {
+                        if cur is .Null { return .Null }
+                        let is_last: bool = k + 1u64 == segs.len()
+                        cur = jsonb_get_field(dyn_val_to_cell(cur).text, .Text(segs[k].clone()), as_text && is_last)?
+                    }
+                    if segs.len() == 0u64 && as_text {
+                        let raw: str = dyn_val_to_cell(cur).text
+                        let jv: JsonVal = json_parse(raw)?
+                        return json_val_to_dyn(jv, true)
+                    }
+                    cur
                 }
                 .JsonHasKey => {
                     if (lv is .Null) || (rv is .Null) { return .Null }
@@ -1106,6 +1160,24 @@ fn eval_expr_ctx_vt(
             if name == "current_schema" { return .Text(ctx.current_schema.clone()) }
             if name == "version" { return .Text("PostgreSQL 18.0 (vein 0.4.0, Blood v0.0.28)") }
             if name == "has_schema_privilege" { return .Bool(true) }
+            if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let raw: str = dyn_val_to_cell(a).text.trim()
+                let sch_q: str = ctx.current_schema.clone()
+                let tbl_q: str = raw.clone()
+                let dot_opt: Option<u64> = try raw.find(".")
+                if dot_opt is .Some(di) {
+                    sch_q = raw[0u64..di].trim()
+                    tbl_q = raw[(di + 1u64)..raw.len()].trim()
+                }
+                if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
+                    if dyn_store_table_state(ds, vis_ref, toid) is .Some(ts) {
+                        return .Int((ts.live_rows * 128u64).to_i64())
+                    }
+                }
+                return .Int(0i64)
+            }
             if name == "col_description" || name == "pg_get_serial_sequence" { return .Null }
             if name == "quote_ident" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -1143,12 +1215,22 @@ fn eval_expr_ctx_vt(
                 if is_pg_catalog_table_name(tbl_q) { return .Int(1259i64) }
                 return .Null
             }
-            if name == "jsonb_build_object" {
+            if name == "jsonb_build_object" || name == "json_build_object" {
                 let evald: Vec<DynVal> = Vec.with_capacity(args.len())
                 for i in 0..args.len() {
                     evald.push(eval_expr_ctx_vt(arena, args[i], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?)
                 }
                 return .Jsonb(jsonb_build_object(evald.view_of())?)
+            }
+            if name == "format" && args.len() >= 1u64 {
+                let fmt_v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if fmt_v is .Null { return .Null }
+                let fmt_s: str = dyn_val_to_cell(fmt_v).text
+                let fargs: Vec<DynVal> = Vec.with_capacity(args.len() - 1u64)
+                for i in 1..args.len() {
+                    fargs.push(eval_expr_ctx_vt(arena, args[i], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?)
+                }
+                return .Text(sql_pg_format(fmt_s, fargs.view_of())?)
             }
             if name == "jsonb_strip_nulls" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -1159,6 +1241,19 @@ fn eval_expr_ctx_vt(
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 return .Text(jsonb_typeof(dyn_val_to_cell(a).text)?)
+            }
+            if name == "jsonb_typeof" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let jv: JsonVal = json_parse(dyn_val_to_cell(a).text)?
+                return match jv {
+                    .Obj(_) => .Text("object"),
+                    .Arr(_) => .Text("array"),
+                    .Str(_) => .Text("string"),
+                    .Num(_) => .Text("number"),
+                    .Bool(_) => .Text("boolean"),
+                    .Null => .Text("null"),
+                }
             }
             if name == "jsonb_array_length" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?

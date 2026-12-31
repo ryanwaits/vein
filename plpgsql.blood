@@ -1,0 +1,885 @@
+namespace vein
+
+// ===========================================================================
+// Vein M4b Generic PL/pgSQL Interpreter & Row Trigger Engine (plpgsql.blood)
+// - Bounded PL/pgSQL block interpreter for `DO $$ ... $$` and trigger functions
+// - Supports DECLARE, BEGIN..END, IF/ELSIF/ELSE/END IF, FOR rec IN query LOOP,
+//   SELECT ... INTO, PERFORM, EXECUTE format(...), RAISE NOTICE/EXCEPTION
+//   [USING ERRCODE = '...'], var := expr, NEW.col := expr, RETURN [NEW|OLD|NULL]
+// - Supports BEFORE / AFTER INSERT / UPDATE [OF cols] / DELETE row triggers
+//   with WHEN (...) predicates and recursion depth guard (max 16)
+// ===========================================================================
+
+const PL_MAX_TRIGGER_DEPTH: u8 = 16u8
+const PL_MAX_LOOP_ITERS: u64 = 100_000u64
+
+fn escape_sql_single_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn sql_pg_format(fmt: str, args: [DynVal]) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32u64)
+    let i: u64 = 0u64
+    let n: u64 = fmt.len()
+    let arg_idx: u64 = 0u64
+    while i < n {
+        let b: u8 = fmt.byte(i)
+        if b == '%' && i + 1u64 < n {
+            let nxt: u8 = fmt.byte(i + 1u64)
+            if nxt == '%' {
+                out.push_byte('%')
+                i += 2u64
+                continue
+            }
+            if nxt == 's' || nxt == 'I' || nxt == 'L' {
+                if arg_idx >= args.len {
+                    fail SqlError { sqlstate: "22023", message: "too few arguments for format()", hint: "" }
+                }
+                let av: DynVal = args[arg_idx]
+                arg_idx += 1u64
+                if nxt == 's' {
+                    if !(av is .Null) {
+                        out.push_str(dyn_val_to_cell(av).text)
+                    }
+                } else if nxt == 'I' {
+                    if av is .Null {
+                        fail SqlError { sqlstate: "22004", message: "null values cannot be formatted as an SQL identifier", hint: "" }
+                    }
+                    out.push_str(pg_quote_ident(dyn_val_to_cell(av).text))
+                } else {
+                    if av is .Null {
+                        out.push_str("NULL")
+                    } else {
+                        out.push_byte('\'')
+                        out.push_str(escape_sql_single_quotes(dyn_val_to_cell(av).text))
+                        out.push_byte('\'')
+                    }
+                }
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? fmt.clone()
+}
+
+fn dyn_val_to_sql_lit(v: DynVal) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "$n",
+        .FloatBits(_) => dyn_val_to_cell(v).text,
+        .TimestampUs(_) => "'${escape_sql_single_quotes(dyn_val_to_cell(v).text)}'::timestamptz",
+        .Uuid(_, _) => "'${escape_sql_single_quotes(dyn_val_to_cell(v).text)}'::uuid",
+        .Jsonb(s) => "'${escape_sql_single_quotes(s)}'::jsonb",
+        .Bytes(bs) => "decode('${std.enc.hex_str(bs.view_of())}', 'hex')",
+        .Text(s) => "'${escape_sql_single_quotes(s)}'",
+        .Array(_) => "'${escape_sql_single_quotes(dyn_val_to_cell(v).text)}'",
+    }
+}
+
+struct PlTriggerRowCtx {
+    has_trigger: bool
+    tg_op: str
+    has_new: bool
+    has_old: bool
+    col_names: Vec<str>
+    col_oids: Vec<u32>
+    new_vals: Vec<DynVal>
+    old_vals: Vec<DynVal>
+}
+
+fn pl_empty_trig_ctx() -> PlTriggerRowCtx {
+    PlTriggerRowCtx {
+        has_trigger: false,
+        tg_op: "",
+        has_new: false,
+        has_old: false,
+        col_names: [],
+        col_oids: [],
+        new_vals: [],
+        old_vals: [],
+    }
+}
+
+fn pl_trig_find_col(tctx: PlTriggerRowCtx, col_name: str) -> Option<u64> {
+    let lo: str = std.text.ascii_lower_str(col_name)
+    for i in 0..tctx.col_names.len() {
+        if std.text.ascii_lower_str(tctx.col_names[i]) == lo {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Token-aware substitution of PL/pgSQL variables, `TG_OP`, `NEW.<col>`, `OLD.<col>`,
+/// and `rec.<field>` into SQL text (never alters text inside `'...'` or `$$...$$` literals).
+fn pl_substitute_sql(sql: str, vars: Map<str, DynVal>, tctx: PlTriggerRowCtx) -> str fails { SqlError } {
+    let toks: Vec<Token> = lex_sql(sql)?
+    let out = std.bytes.Bytes.with_capacity(sql.len() + 32u64)
+    let last_end: u64 = 0u64
+    let i: u64 = 0u64
+    let nt: u64 = toks.len()
+    while i < nt {
+        let tk: Token = toks[i]
+        if tk.kind == .Eof { break }
+        let ts: u64 = tk.start.to_u64()
+        let te: u64 = ts + tk.len.to_u64()
+        if ts > last_end {
+            out.push_str(sql[last_end..ts])
+        }
+
+        let replaced: bool = false
+        if tk.kind == .Ident {
+            let lo: str = std.text.ascii_lower_str(sql[ts..te].clone())
+            let prev_is_dot: bool = i > 0u64 && toks[i - 1u64].kind == .Dot
+            let next_is_dot: bool = i + 2u64 < nt && toks[i + 1u64].kind == .Dot && (toks[i + 2u64].kind == .Ident || toks[i + 2u64].kind == .QuotedIdent)
+            let next_is_lparen: bool = i + 1u64 < nt && toks[i + 1u64].kind == .LParen
+
+            if !prev_is_dot && !next_is_dot && !next_is_lparen && lo == "tg_op" && tctx.has_trigger {
+                out.push_str("'${tctx.tg_op}'")
+                last_end = te
+                i += 1u64
+                replaced = true
+            } else if !prev_is_dot && next_is_dot {
+                let fld_tk: Token = toks[i + 2u64]
+                let fld_name: str = decode_ident(sql, fld_tk)
+                let fld_end: u64 = (fld_tk.start + fld_tk.len).to_u64()
+                if lo == "new" && tctx.has_trigger {
+                    if tctx.has_new {
+                        if pl_trig_find_col(tctx, fld_name) is .Some(ci) {
+                            if ci < tctx.new_vals.len() {
+                                out.push_str(dyn_val_to_sql_lit(tctx.new_vals[ci]))
+                            } else {
+                                out.push_str("NULL")
+                            }
+                            last_end = fld_end
+                            i += 3u64
+                            replaced = true
+                        }
+                    } else {
+                        out.push_str("NULL")
+                        last_end = fld_end
+                        i += 3u64
+                        replaced = true
+                    }
+                } else if lo == "old" && tctx.has_trigger {
+                    if tctx.has_old {
+                        if pl_trig_find_col(tctx, fld_name) is .Some(ci) {
+                            if ci < tctx.old_vals.len() {
+                                out.push_str(dyn_val_to_sql_lit(tctx.old_vals[ci]))
+                            } else {
+                                out.push_str("NULL")
+                            }
+                            last_end = fld_end
+                            i += 3u64
+                            replaced = true
+                        }
+                    } else {
+                        out.push_str("NULL")
+                        last_end = fld_end
+                        i += 3u64
+                        replaced = true
+                    }
+                } else {
+                    let rk: str = "$lo.${std.text.ascii_lower_str(fld_name)}"
+                    if vars.get_view(rk) is .Some(v) {
+                        out.push_str(dyn_val_to_sql_lit(v))
+                        last_end = fld_end
+                        i += 3u64
+                        replaced = true
+                    }
+                }
+            } else if !prev_is_dot && !next_is_dot && !next_is_lparen {
+                if vars.get_view(lo) is .Some(v) {
+                    out.push_str(dyn_val_to_sql_lit(v))
+                    last_end = te
+                    i += 1u64
+                    replaced = true
+                }
+            }
+        }
+        if !replaced {
+            out.push_str(sql[ts..te])
+            last_end = te
+            i += 1u64
+        }
+    }
+    if last_end < sql.len() {
+        out.push_str(sql[last_end..sql.len()])
+    }
+    (try out.to_str()).ok() ?? sql.clone()
+}
+
+// ---------------------------------------------------------------------------
+// 1. PL/pgSQL Statement Execution & Control Flow
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+pub enum PlReturnKind {
+    None,
+    Void,
+    New,
+    Old,
+    Null,
+}
+
+fn pl_tok_kw(sql: str, toks: [Token], idx: u64, kw: str) -> bool {
+    if idx >= toks.len { return false }
+    tok_is_kw(sql, toks[idx], kw)
+}
+
+fn pl_span_str(sql: str, toks: [Token], start_i: u64, end_i: u64) -> str {
+    if start_i >= end_i || start_i >= toks.len { return "" }
+    let s: u64 = toks[start_i].start.to_u64()
+    let last_tk: Token = toks[end_i - 1u64]
+    let e: u64 = (last_tk.start + last_tk.len).to_u64()
+    sql[s..e].trim().clone()
+}
+
+fn pl_find_semi(toks: [Token], start_i: u64, limit: u64) -> u64 {
+    let i: u64 = start_i
+    let depth: u32 = 0u32
+    while i < limit {
+        let k: TokKind = toks[i].kind
+        if k == .LParen { depth += 1u32 }
+        else if k == .RParen { if depth > 0u32 { depth -= 1u32 } }
+        else if k == .Semi && depth == 0u32 { return i }
+        i += 1u64
+    }
+    limit
+}
+
+fn pl_eval_expr_val(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    expr_sql: str,
+    vars: Map<str, DynVal>,
+    tctx: PlTriggerRowCtx,
+    mut rt: ExecRuntime,
+) -> DynVal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let sub: str = pl_substitute_sql(expr_sql, vars, tctx)?
+    let q: str = "SELECT $sub"
+    let arena: ExprArena = expr_arena_with_capacity(32u64)
+    let res: Vec<QueryResult> = sql_exec_with_arena_rt(mut eng, mut sess, mut locks, sessions, q, [], mut arena, false, mut rt)?
+    if res.len() == 0u64 || res[0u64].rows.len() == 0u64 || res[0u64].rows[0u64].len() == 0u64 {
+        return .Null
+    }
+    dyn_val_clone(res[0u64].rows[0u64][0u64])
+}
+
+/// Checks if a `SELECT ... INTO [STRICT] var ...` statement is present; if so, executes it
+/// and populates `vars`. Returns `true` if handled as `SELECT INTO`.
+fn pl_try_exec_select_into(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    sql: str,
+    toks: [Token],
+    stmt_start: u64,
+    stmt_end: u64,
+    mut vars: Map<str, DynVal>,
+    tctx: PlTriggerRowCtx,
+    mut rt: ExecRuntime,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    if !pl_tok_kw(sql, toks, stmt_start, "select") { return false }
+    // Scan top-level (depth 0) for `INTO` keyword
+    let depth: u32 = 0u32
+    let into_pos: Option<u64> = .None
+    for i in stmt_start..stmt_end {
+        let k: TokKind = toks[i].kind
+        if k == .LParen { depth += 1u32 }
+        else if k == .RParen { if depth > 0u32 { depth -= 1u32 } }
+        else if depth == 0u32 && pl_tok_kw(sql, toks, i, "into") {
+            into_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(ipos) = into_pos else { return false }
+    let cur: u64 = ipos + 1u64
+    if pl_tok_kw(sql, toks, cur, "strict") { cur += 1u64 }
+    let target_vars: Vec<str> = []
+    while cur < stmt_end {
+        let tk: Token = toks[cur]
+        if tk.kind == .Ident || tk.kind == .QuotedIdent {
+            target_vars.push(std.text.ascii_lower_str(decode_ident(sql, tk)))
+            cur += 1u64
+            if cur < stmt_end && toks[cur].kind == .Comma {
+                cur += 1u64
+                continue
+            }
+            break
+        }
+        break
+    }
+    let prefix: str = pl_span_str(sql, toks, stmt_start, ipos)
+    let suffix: str = pl_span_str(sql, toks, cur, stmt_end)
+    let clean_sql: str = if suffix.len() > 0u64 { "$prefix $suffix" } else { prefix }
+    let sub_sql: str = pl_substitute_sql(clean_sql, vars, tctx)?
+    let arena: ExprArena = expr_arena_with_capacity(32u64)
+    let res: Vec<QueryResult> = sql_exec_with_arena_rt(mut eng, mut sess, mut locks, sessions, sub_sql, [], mut arena, false, mut rt)?
+    for vi in 0..target_vars.len() {
+        let v: DynVal = if res.len() > 0u64 && res[0u64].rows.len() > 0u64 && vi < res[0u64].rows[0u64].len() {
+            dyn_val_clone(res[0u64].rows[0u64][vi])
+        } else {
+            .Null
+        }
+        vars.insert(target_vars[vi].clone(), move v)
+    }
+    true
+}
+
+/// Returns true iff token `idx` starts a PL/pgSQL `IF ... THEN ... END IF` block
+/// (as opposed to `IF EXISTS` / `IF NOT EXISTS` inside a DDL statement).
+fn pl_is_stmt_if(sql: str, toks: [Token], idx: u64) -> bool {
+    if !pl_tok_kw(sql, toks, idx, "if") { return false }
+    if idx == 0u64 { return true }
+    let prev: Token = toks[idx - 1u64]
+    if prev.kind == .Semi { return true }
+    pl_tok_kw(sql, toks, idx - 1u64, "then")
+        || pl_tok_kw(sql, toks, idx - 1u64, "else")
+        || pl_tok_kw(sql, toks, idx - 1u64, "loop")
+        || pl_tok_kw(sql, toks, idx - 1u64, "begin")
+}
+
+/// Finds the matching `END IF` (respecting nested `IF ... END IF`) starting after `IF`.
+fn pl_find_matching_end_if(sql: str, toks: [Token], start_i: u64, limit: u64) -> u64 fails { SqlError } {
+    let i: u64 = start_i
+    let depth: u32 = 1u32
+    while i < limit {
+        if pl_is_stmt_if(sql, toks, i) {
+            depth += 1u32
+            i += 1u64
+            continue
+        }
+        if pl_tok_kw(sql, toks, i, "end") && pl_tok_kw(sql, toks, i + 1u64, "if") {
+            depth -= 1u32
+            if depth == 0u32 { return i }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    fail SqlError { sqlstate: "42601", message: "unterminated IF block in PL/pgSQL", hint: "" }
+}
+
+/// Finds the matching `END LOOP` (respecting nested `LOOP ... END LOOP`) starting after `LOOP`.
+fn pl_find_matching_end_loop(sql: str, toks: [Token], start_i: u64, limit: u64) -> u64 fails { SqlError } {
+    let i: u64 = start_i
+    let depth: u32 = 1u32
+    while i < limit {
+        if pl_tok_kw(sql, toks, i, "loop") && (i == 0u64 || !pl_tok_kw(sql, toks, i - 1u64, "end")) {
+            depth += 1u32
+            i += 1u64
+            continue
+        }
+        if pl_tok_kw(sql, toks, i, "end") && pl_tok_kw(sql, toks, i + 1u64, "loop") {
+            depth -= 1u32
+            if depth == 0u32 { return i }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    fail SqlError { sqlstate: "42601", message: "unterminated LOOP block in PL/pgSQL", hint: "" }
+}
+
+fn pl_exec_stmts(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    sql: str,
+    toks: [Token],
+    start_i: u64,
+    end_i: u64,
+    mut vars: Map<str, DynVal>,
+    mut tctx: PlTriggerRowCtx,
+    mut rt: ExecRuntime,
+    depth: u32,
+) -> PlReturnKind needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    if depth > 32u32 {
+        fail SqlError { sqlstate: "54001", message: "PL/pgSQL block nesting depth exceeded", hint: "" }
+    }
+    let i: u64 = start_i
+    while i < end_i {
+        if toks[i].kind == .Semi || toks[i].kind == .Eof {
+            i += 1u64
+            continue
+        }
+
+        // IF cond THEN ... [ELSIF cond THEN ...] [ELSE ...] END IF;
+        if pl_tok_kw(sql, toks, i, "if") {
+            let end_if: u64 = pl_find_matching_end_if(sql, toks, i + 1u64, end_i)?
+            // Split into branches: Vec<(Option<cond_sql>, body_start, body_end)>
+            let conds: Vec<Option<str>> = []
+            let bstarts: Vec<u64> = []
+            let bends: Vec<u64> = []
+
+            let cur: u64 = i + 1u64
+            let nested: u32 = 0u32
+            let reading_cond: bool = true
+            let cond_start: u64 = cur
+            let body_start: u64 = cur
+            while cur < end_if {
+                if pl_is_stmt_if(sql, toks, cur) {
+                    nested += 1u32
+                    cur += 1u64
+                    continue
+                }
+                if pl_tok_kw(sql, toks, cur, "end") && pl_tok_kw(sql, toks, cur + 1u64, "if") {
+                    if nested > 0u32 { nested -= 1u32 }
+                    cur += 2u64
+                    continue
+                }
+                if nested == 0u32 {
+                    if reading_cond && pl_tok_kw(sql, toks, cur, "then") {
+                        conds.push(.Some(pl_span_str(sql, toks, cond_start, cur)))
+                        reading_cond = false
+                        body_start = cur + 1u64
+                        bstarts.push(body_start)
+                        cur += 1u64
+                        continue
+                    }
+                    if !reading_cond && (pl_tok_kw(sql, toks, cur, "elsif") || pl_tok_kw(sql, toks, cur, "elseif")) {
+                        bends.push(cur)
+                        reading_cond = true
+                        cond_start = cur + 1u64
+                        cur += 1u64
+                        continue
+                    }
+                    if !reading_cond && pl_tok_kw(sql, toks, cur, "else") {
+                        bends.push(cur)
+                        conds.push(.None)
+                        body_start = cur + 1u64
+                        bstarts.push(body_start)
+                        cur += 1u64
+                        continue
+                    }
+                }
+                cur += 1u64
+            }
+            if bstarts.len() > bends.len() {
+                bends.push(end_if)
+            }
+
+            for bi in 0..conds.len() {
+                let take: bool = match conds[bi] {
+                    .Some(csql) => {
+                        let cv: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, csql, vars, tctx, mut rt)?
+                        tri_is_true(dyn_val_to_tribool(cv))
+                    }
+                    .None => true,
+                }
+                if take {
+                    let rk: PlReturnKind = pl_exec_stmts(mut eng, mut sess, mut locks, sessions, sql, toks, bstarts[bi], bends[bi], mut vars, mut tctx, mut rt, depth + 1u32)?
+                    if rk != .None { return rk }
+                    break
+                }
+            }
+            i = end_if + 2u64
+            if i < end_i && toks[i].kind == .Semi { i += 1u64 }
+            continue
+        }
+
+        // FOR rec IN <SELECT query> LOOP ... END LOOP;
+        if pl_tok_kw(sql, toks, i, "for") {
+            let rec_name: str = std.text.ascii_lower_str(decode_ident(sql, toks[i + 1u64]))
+            let q_start: u64 = i + 2u64
+            if q_start < end_i && pl_tok_kw(sql, toks, q_start, "in") { q_start += 1u64 }
+            let loop_kw: u64 = q_start
+            let pdepth: u32 = 0u32
+            while loop_kw < end_i {
+                if toks[loop_kw].kind == .LParen { pdepth += 1u32 }
+                else if toks[loop_kw].kind == .RParen { if pdepth > 0u32 { pdepth -= 1u32 } }
+                else if pdepth == 0u32 && pl_tok_kw(sql, toks, loop_kw, "loop") { break }
+                loop_kw += 1u64
+            }
+            if loop_kw >= end_i {
+                fail SqlError { sqlstate: "42601", message: "expected LOOP in FOR statement", hint: "" }
+            }
+            let end_loop: u64 = pl_find_matching_end_loop(sql, toks, loop_kw + 1u64, end_i)?
+            let q_sql: str = pl_substitute_sql(pl_span_str(sql, toks, q_start, loop_kw), vars, tctx)?
+            let arena: ExprArena = expr_arena_with_capacity(32u64)
+            let q_res: Vec<QueryResult> = sql_exec_with_arena_rt(mut eng, mut sess, mut locks, sessions, q_sql, [], mut arena, false, mut rt)?
+            if q_res.len() > 0u64 {
+                let qr: QueryResult = q_res[0u64]
+                let n_iter: u64 = if qr.rows.len() > PL_MAX_LOOP_ITERS { PL_MAX_LOOP_ITERS } else { qr.rows.len() }
+                for r in 0..n_iter {
+                    for c in 0..qr.columns.len() {
+                        let col_lo: str = std.text.ascii_lower_str(qr.columns[c].name)
+                        let v: DynVal = if c < qr.rows[r].len() { dyn_val_clone(qr.rows[r][c]) } else { .Null }
+                        vars.insert("$rec_name.$col_lo", move v)
+                    }
+                    let rk: PlReturnKind = pl_exec_stmts(mut eng, mut sess, mut locks, sessions, sql, toks, loop_kw + 1u64, end_loop, mut vars, mut tctx, mut rt, depth + 1u32)?
+                    if rk != .None { return rk }
+                }
+            }
+            i = end_loop + 2u64
+            if i < end_i && toks[i].kind == .Semi { i += 1u64 }
+            continue
+        }
+
+        // All remaining statements terminate at `;`
+        let semi: u64 = pl_find_semi(toks, i, end_i)
+
+        // RETURN [NEW | OLD | NULL | COALESCE(NEW, OLD) | expr];
+        if pl_tok_kw(sql, toks, i, "return") {
+            if i + 1u64 >= semi {
+                return .Void
+            }
+            if pl_tok_kw(sql, toks, i + 1u64, "new") {
+                return .New
+            }
+            if pl_tok_kw(sql, toks, i + 1u64, "old") {
+                return .Old
+            }
+            if pl_tok_kw(sql, toks, i + 1u64, "null") {
+                return .Null
+            }
+            // RETURN COALESCE(NEW, OLD)
+            if pl_tok_kw(sql, toks, i + 1u64, "coalesce") {
+                return if tctx.has_new { .New } else { .Old }
+            }
+            return .New
+        }
+
+        // PERFORM <expr>;
+        if pl_tok_kw(sql, toks, i, "perform") {
+            let expr_s: str = pl_span_str(sql, toks, i + 1u64, semi)
+            let _ = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, expr_s, vars, tctx, mut rt)?
+            i = semi + 1u64
+            continue
+        }
+
+        // EXECUTE <expr>;
+        if pl_tok_kw(sql, toks, i, "execute") {
+            let expr_s: str = pl_span_str(sql, toks, i + 1u64, semi)
+            let dyn_v: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, expr_s, vars, tctx, mut rt)?
+            let dyn_sql: str = dyn_val_to_cell(dyn_v).text
+            if dyn_sql.trim().len() > 0u64 {
+                let arena: ExprArena = expr_arena_with_capacity(32u64)
+                let _ = sql_exec_with_arena_rt(mut eng, mut sess, mut locks, sessions, dyn_sql, [], mut arena, false, mut rt)?
+            }
+            i = semi + 1u64
+            continue
+        }
+
+        // RAISE [NOTICE | WARNING | INFO | DEBUG | LOG | EXCEPTION] 'msg' [USING ERRCODE = '...'];
+        if pl_tok_kw(sql, toks, i, "raise") {
+            let cur: u64 = i + 1u64
+            let is_notice: bool = false
+            if pl_tok_kw(sql, toks, cur, "notice") || pl_tok_kw(sql, toks, cur, "warning")
+                || pl_tok_kw(sql, toks, cur, "info") || pl_tok_kw(sql, toks, cur, "debug") || pl_tok_kw(sql, toks, cur, "log")
+            {
+                is_notice = true
+                cur += 1u64
+            } else if pl_tok_kw(sql, toks, cur, "exception") {
+                cur += 1u64
+            }
+            if is_notice {
+                i = semi + 1u64
+                continue
+            }
+            // Extract message & optional USING ERRCODE = '...'
+            let errcode: str = "P0001"
+            let msg: str = "PL/pgSQL exception"
+            let using_pos: u64 = semi
+            for k in cur..semi {
+                if pl_tok_kw(sql, toks, k, "using") { using_pos = k; break }
+            }
+            if cur < using_pos {
+                let msg_expr: str = pl_span_str(sql, toks, cur, using_pos)
+                if toks[cur].kind == .StrLit && cur + 1u64 == using_pos {
+                    msg = decode_str_lit(sql, toks[cur])
+                } else {
+                    let mv: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, msg_expr, vars, tctx, mut rt)?
+                    msg = dyn_val_to_cell(mv).text
+                }
+            }
+            if using_pos < semi {
+                let u: u64 = using_pos + 1u64
+                while u < semi {
+                    if pl_tok_kw(sql, toks, u, "errcode") {
+                        u += 1u64
+                        if u < semi && toks[u].kind == .Eq { u += 1u64 }
+                        if u < semi && toks[u].kind == .StrLit {
+                            errcode = decode_str_lit(sql, toks[u])
+                        }
+                    }
+                    u += 1u64
+                }
+            }
+            fail SqlError { sqlstate: errcode, message: msg, hint: "" }
+        }
+
+        // Assignment: NEW.col := expr; OR var := expr;
+        if i + 3u64 < semi && pl_tok_kw(sql, toks, i, "new") && toks[i + 1u64].kind == .Dot
+            && (toks[i + 2u64].kind == .Ident || toks[i + 2u64].kind == .QuotedIdent)
+            && toks[i + 3u64].kind == .Assign
+        {
+            let cname: str = decode_ident(sql, toks[i + 2u64])
+            let rhs_sql: str = pl_span_str(sql, toks, i + 4u64, semi)
+            let val: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, rhs_sql, vars, tctx, mut rt)?
+            if tctx.has_new {
+                if pl_trig_find_col(tctx, cname) is .Some(ci) {
+                    if ci < tctx.new_vals.len() {
+                        tctx.new_vals[ci] = cast_dyn_val(val, tctx.col_oids[ci])
+                    }
+                }
+            }
+            i = semi + 1u64
+            continue
+        }
+        if i + 1u64 < semi && (toks[i].kind == .Ident || toks[i].kind == .QuotedIdent)
+            && toks[i + 1u64].kind == .Assign
+        {
+            let vname: str = std.text.ascii_lower_str(decode_ident(sql, toks[i]))
+            let rhs_sql: str = pl_span_str(sql, toks, i + 2u64, semi)
+            let val: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, rhs_sql, vars, tctx, mut rt)?
+            vars.insert(vname, move val)
+            i = semi + 1u64
+            continue
+        }
+
+        // SELECT ... INTO var FROM ...;
+        if pl_try_exec_select_into(mut eng, mut sess, mut locks, sessions, sql, toks, i, semi, mut vars, tctx, mut rt)? {
+            i = semi + 1u64
+            continue
+        }
+
+        // Inline SQL statement (DDL or DML)
+        let raw_stmt: str = pl_span_str(sql, toks, i, semi)
+        if raw_stmt.len() > 0u64 {
+            let sub_stmt: str = pl_substitute_sql(raw_stmt, vars, tctx)?
+            let arena: ExprArena = expr_arena_with_capacity(32u64)
+            let _ = sql_exec_with_arena_rt(mut eng, mut sess, mut locks, sessions, sub_stmt, [], mut arena, false, mut rt)?
+        }
+        i = semi + 1u64
+    }
+    .None
+}
+
+/// Parses and executes a PL/pgSQL body (`[DECLARE ...] BEGIN ... END [;]`).
+fn exec_plpgsql_body(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    body: str,
+    mut tctx: PlTriggerRowCtx,
+    mut rt: ExecRuntime,
+) -> PlReturnKind needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let toks: Vec<Token> = lex_sql(body)?
+    let nt: u64 = toks.len()
+    let vars: Map<str, DynVal> = Map.new()
+
+    // Find top-level BEGIN keyword
+    let begin_pos: Option<u64> = .None
+    for i in 0..nt {
+        if pl_tok_kw(body, toks.view_of(), i, "begin") {
+            begin_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(bpos) = begin_pos else {
+        fail SqlError { sqlstate: "42601", message: "PL/pgSQL block missing BEGIN", hint: "" }
+    }
+
+    // Parse DECLARE section before BEGIN (var_name TYPE [:= expr];)
+    let d_i: u64 = 0u64
+    if d_i < bpos && pl_tok_kw(body, toks.view_of(), d_i, "declare") {
+        d_i += 1u64
+    }
+    while d_i < bpos {
+        if toks[d_i].kind == .Semi { d_i += 1u64; continue }
+        let semi: u64 = pl_find_semi(toks.view_of(), d_i, bpos)
+        if d_i < semi && (toks[d_i].kind == .Ident || toks[d_i].kind == .QuotedIdent) {
+            let vname: str = std.text.ascii_lower_str(decode_ident(body, toks[d_i]))
+            // Look for `:=` or `=` or `DEFAULT` initializer
+            let init_start: Option<u64> = .None
+            for k in (d_i + 1u64)..semi {
+                if toks[k].kind == .Assign {
+                    init_start = .Some(k + 1u64)
+                    break
+                }
+                if pl_tok_kw(body, toks.view_of(), k, "default") {
+                    init_start = .Some(k + 1u64)
+                    break
+                }
+            }
+            let init_v: DynVal = match init_start {
+                .Some(ist) => {
+                    let esql: str = pl_span_str(body, toks.view_of(), ist, semi)
+                    pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, esql, vars, tctx, mut rt)?
+                }
+                .None => .Null,
+            }
+            vars.insert(vname, move init_v)
+        }
+        d_i = semi + 1u64
+    }
+
+    // Find matching final END (the last `END` not followed by `IF`/`LOOP`/`CASE`)
+    let end_pos: u64 = nt
+    let scan: u64 = nt
+    while scan > bpos {
+        scan -= 1u64
+        if pl_tok_kw(body, toks.view_of(), scan, "end") {
+            let nxt_is_sub: bool = (scan + 1u64 < nt) && (
+                pl_tok_kw(body, toks.view_of(), scan + 1u64, "if")
+                || pl_tok_kw(body, toks.view_of(), scan + 1u64, "loop")
+                || pl_tok_kw(body, toks.view_of(), scan + 1u64, "case")
+            )
+            if !nxt_is_sub {
+                end_pos = scan
+                break
+            }
+        }
+    }
+    if end_pos == nt {
+        fail SqlError { sqlstate: "42601", message: "PL/pgSQL block missing END", hint: "" }
+    }
+
+    pl_exec_stmts(mut eng, mut sess, mut locks, sessions, body, toks.view_of(), bpos + 1u64, end_pos, mut vars, mut tctx, mut rt, 0u32)?
+}
+
+/// Executes an anonymous `DO $$ ... $$` block.
+pub fn exec_do_block(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    body: str,
+    mut rt: ExecRuntime,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let tctx: PlTriggerRowCtx = pl_empty_trig_ctx()
+    let _ = exec_plpgsql_body(mut eng, mut sess, mut locks, sessions, body, mut tctx, mut rt)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Row Trigger Firing Engine (BEFORE / AFTER INSERT / UPDATE / DELETE)
+// ---------------------------------------------------------------------------
+
+pub struct TriggerFireOutcome {
+    pub skip_row: bool
+    pub new_row: Vec<DynVal>
+}
+
+pub fn fire_row_triggers(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    table_oid: u32,
+    timing: u8,
+    event_bit: u8,
+    updated_cols: [str],
+    has_new: bool,
+    move new_row: Vec<DynVal>,
+    has_old: bool,
+    old_row: [DynVal],
+    mut rt: ExecRuntime,
+) -> TriggerFireOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let vis_opt: Option<CatalogRef> = (try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)).ok()
+    let .Some(vis_ref) = vis_opt else {
+        return TriggerFireOutcome { skip_row: false, new_row }
+    }
+    let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+        return TriggerFireOutcome { skip_row: false, new_row }
+    }
+    let sid: u64 = ts.schema_id.to_u64()
+    if eng.dyn_store.schemas[sid].triggers.len() == 0u64 {
+        return TriggerFireOutcome { skip_row: false, new_row }
+    }
+    if sess.trigger_depth >= PL_MAX_TRIGGER_DEPTH {
+        fail SqlError { sqlstate: "54001", message: "trigger recursion depth limit exceeded", hint: "" }
+    }
+
+    // Snapshot matching triggers + column metadata so inner DML cannot invalidate references
+    let matching_trigs: Vec<DynTriggerDef> = []
+    for i in 0..eng.dyn_store.schemas[sid].triggers.len() {
+        let tr: DynTriggerDef = eng.dyn_store.schemas[sid].triggers[i]
+        if tr.timing != timing || (tr.events & event_bit) == 0u8 { continue }
+        if event_bit == TRIG_UPDATE && tr.update_cols.len() > 0u64 {
+            let any_hit: bool = for ui in 0..tr.update_cols.len() {
+                let want: str = std.text.ascii_lower_str(tr.update_cols[ui])
+                let hit: bool = for ci in 0..updated_cols.len {
+                    if std.text.ascii_lower_str(updated_cols[ci]) == want { break true }
+                } else { false }
+                if hit { break true }
+            } else { false }
+            if !any_hit { continue }
+        }
+        matching_trigs.push(DynTriggerDef {
+            name: tr.name.clone(),
+            timing: tr.timing,
+            events: tr.events,
+            update_cols: [],
+            when_sql: tr.when_sql.clone(),
+            func_name: tr.func_name.clone(),
+        })
+    }
+    if matching_trigs.len() == 0u64 {
+        return TriggerFireOutcome { skip_row: false, new_row }
+    }
+
+    let col_names: Vec<str> = Vec.with_capacity(eng.dyn_store.schemas[sid].cols.len())
+    let col_oids: Vec<u32> = Vec.with_capacity(eng.dyn_store.schemas[sid].cols.len())
+    for c in 0..eng.dyn_store.schemas[sid].cols.len() {
+        col_names.push(eng.dyn_store.schemas[sid].cols[c].name.clone())
+        col_oids.push(eng.dyn_store.schemas[sid].cols[c].type_oid)
+    }
+    let old_copy: Vec<DynVal> = Vec.with_capacity(old_row.len)
+    for c in 0..old_row.len { old_copy.push(dyn_val_clone(old_row[c])) }
+
+    let tg_op: str = if event_bit == TRIG_INSERT { "INSERT" } else if event_bit == TRIG_UPDATE { "UPDATE" } else { "DELETE" }
+    let tctx = PlTriggerRowCtx {
+        has_trigger: true,
+        tg_op,
+        has_new,
+        has_old,
+        col_names,
+        col_oids,
+        new_vals: move new_row,
+        old_vals: move old_copy,
+    }
+
+    sess.trigger_depth += 1u8
+    defer { sess.trigger_depth -= 1u8 }
+
+    let empty_vars: Map<str, DynVal> = Map.new()
+    for ti in 0..matching_trigs.len() {
+        let tr: DynTriggerDef = matching_trigs[ti]
+        if tr.when_sql.len() > 0u64 {
+            let wv: DynVal = pl_eval_expr_val(mut eng, mut sess, mut locks, sessions, tr.when_sql, empty_vars, tctx, mut rt)?
+            if !tri_is_true(dyn_val_to_tribool(wv)) { continue }
+        }
+        let cur_vis_opt: Option<CatalogRef> = (try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)).ok()
+        let .Some(cur_vis) = cur_vis_opt else { continue }
+        let .Some(fdef) = dyn_store_get_function(eng.dyn_store, cur_vis, "public", tr.func_name) else {
+            fail SqlError { sqlstate: "42883", message: "trigger function \"${tr.func_name}\" does not exist", hint: "" }
+        }
+        let rk: PlReturnKind = exec_plpgsql_body(mut eng, mut sess, mut locks, sessions, fdef.body, mut tctx, mut rt)?
+        if timing == TRIG_BEFORE && rk == .Null {
+            return TriggerFireOutcome { skip_row: true, new_row: move tctx.new_vals }
+        }
+    }
+
+    TriggerFireOutcome { skip_row: false, new_row: move tctx.new_vals }
+}

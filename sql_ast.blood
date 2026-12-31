@@ -124,6 +124,8 @@ pub enum BinOp {
     RegexNotIMatch,// !~*
     JsonGet,      // ->
     JsonGetText,  // ->>
+    JsonPath,     // #>
+    JsonPathText, // #>>
     JsonContains, // @>
     JsonHasKey,   // ?
     IsDistinctFrom,
@@ -369,6 +371,28 @@ pub enum Stmt {
     AlterTriggerRename { old_name: str, schema: str, table: str, new_name: str },
     DropFunction { if_exists: bool, name: str },
     DropTrigger { if_exists: bool, name: str, schema: str, table: str },
+    DoBlock { body: str },
+    CreateFunction {
+        or_replace: bool,
+        schema: str,
+        name: str,
+        returns_trigger: bool,
+        body: str,
+    },
+    CreateTrigger {
+        or_replace: bool,
+        name: str,
+        timing: u8,
+        events: u8,
+        update_cols: Vec<str>,
+        schema: str,
+        table: str,
+        for_each_row: bool,
+        when_sql: str,
+        func_schema: str,
+        func_name: str,
+    },
+    AlterSchemaRename { old_name: str, new_name: str },
     CommentOn,
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
@@ -434,6 +458,7 @@ pub enum Stmt {
         from_table: Option<str> = .None,
         from_alias: Option<str> = .None,
         from_joins: Vec<JoinClause> = [],
+        from_subquery: Option<u32> = .None,
     },
     Delete {
         schema: str,

@@ -28,6 +28,7 @@ pub const DEF_NONE: u8 = 0u8
 pub const DEF_GEN_UUID: u8 = 1u8
 pub const DEF_NOW: u8 = 2u8
 pub const DEF_LITERAL: u8 = 3u8
+pub const DEF_NEXTVAL: u8 = 4u8
 
 @derive(std.Eq, std.Show)
 pub struct DynCell {
@@ -395,6 +396,12 @@ pub fn eval_expr_ast(
                 }
                 .Add | .Sub | .Mul | .Div | .Mod => {
                     if (lv is .Null) || (rv is .Null) { return .Null }
+                    if (op == .Add || op == .Sub) && (lv is .TimestampUs(tus)) {
+                        let .Some(delta) = dyn_val_as_i64(rv) else {
+                            fail SqlError { sqlstate: "22P02", message: "timestamp arithmetic requires interval/integer operand", hint: "" }
+                        }
+                        return .TimestampUs(if op == .Add { tus + delta } else { tus - delta })
+                    }
                     let .Some(a) = dyn_val_as_i64(lv) else {
                         fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
                     }
@@ -567,8 +574,12 @@ pub fn eval_expr_ast(
                 .None => .Null,
             }
         }
+        .IntervalLit { spec } => .Int(sql_parse_interval_us(spec)?),
+        .AtTimeZone { expr, .. } => {
+            eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
+        }
         .InSubquery { .. } | .ScalarSubquery { .. } | .ExistsSubquery { .. }
-        | .RowLit { .. } | .Subscript { .. } | .IntervalLit { .. } | .AtTimeZone { .. } | .WindowFunc { .. } => {
+        | .RowLit { .. } | .Subscript { .. } | .WindowFunc { .. } => {
             fail SqlError { sqlstate: "0A000", message: "expression requires relational context", hint: "" }
         }
     }
@@ -590,12 +601,20 @@ fn classify_ast_default(
         return (DEF_NONE, "", .Null)
     }
     match arena.nodes[eid.idx.to_u64()] {
-        .FuncCall { name, .. } => {
+        .FuncCall { name, args, .. } => {
             if name == "gen_random_uuid" {
                 return (DEF_GEN_UUID, "", .Null)
             }
             if name == "now" || name == "current_timestamp" {
                 return (DEF_NOW, "", .TimestampUs(now_us))
+            }
+            if name == "nextval" && args.len() == 1u64 {
+                let arg_eid: ExprId = match arena.nodes[args[0u64].idx.to_u64()] {
+                    .Cast { expr, .. } => expr,
+                    _ => args[0u64],
+                }
+                let sv: DynVal = eval_expr_ast(arena, arg_eid, ds, 0u32, 0u32, false, now_us, mut uuid_nonce, [])?
+                return (DEF_NEXTVAL, dyn_val_to_cell(sv).text.trim().clone(), .Null)
             }
         }
         _ => (),
@@ -748,6 +767,17 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
             }
             25u32
         }
+        .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. }
+        | .Between { .. } | .AnyOp { .. } => 16u32,
+        .Unary { op: .Not, .. } => 16u32,
+        .Binary { op, .. } => match op {
+            .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or
+            | .Like | .ILike | .NotLike | .NotILike
+            | .IsDistinctFrom | .IsNotDistinctFrom
+            | .RegexMatch | .RegexNotMatch | .RegexIMatch | .RegexNotIMatch
+            | .JsonHasKey | .JsonContains => 16u32,
+            _ => 0u32,
+        },
         .WindowFunc { .. } => 20u32,
         .IntervalLit { .. } => 20u32,
         .AtTimeZone { expr, .. } => infer_expr_type_oid(arena, expr, ds, schema_id),
@@ -1179,6 +1209,7 @@ pub fn dyn_describe_stmt(
         | .AlterIndexRename { .. } | .CreateSequence { .. } | .DropSequence { .. }
         | .CreateIndex { .. } | .DropIndex { .. }
         | .CreateDatabase { .. } | .DropDatabase { .. }
+        | .CreateFunction { .. } | .CreateTrigger { .. } | .DoBlock { .. } | .AlterSchemaRename { .. }
         | .CommentOn | .AlterTriggerRename { .. } | .DropFunction { .. } | .DropTrigger { .. } => {
             return .Some([])
         }
@@ -1370,9 +1401,12 @@ fn validate_existing_exclude(
 pub fn dyn_exec_stmt(
     mut eng: VeinEngine,
     mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     stmt: Stmt,
     arena: ExprArena,
     params: Vec<DynVal>,
+    mut rt: ExecRuntime,
 ) -> Option<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
     let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
     let uuid_nonce: u64 = eng.uuid_nonce
@@ -1406,6 +1440,92 @@ pub fn dyn_exec_stmt(
                 engine_drop_branch(mut eng, name)?
             }
             return .Some(QueryResult { tag: "DROP DATABASE", columns: [], rows: [] })
+        }
+        .CreateFunction { or_replace, schema, name, returns_trigger, body } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            if !or_replace && dyn_store_get_function(eng.dyn_store, vis_ref, schema, name).is_some() {
+                fail SqlError { sqlstate: "42723", message: "function \"$name\" already exists", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.CreateFunction {
+                func: WalFunctionSpec {
+                    schema_name: schema.clone(),
+                    name: name.clone(),
+                    returns_trigger,
+                    body: body.clone(),
+                },
+            }])?
+            return .Some(QueryResult { tag: "CREATE FUNCTION", columns: [], rows: [] })
+        }
+        .DropFunction { if_exists, name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            if dyn_store_get_function(eng.dyn_store, vis_ref, "public", name).is_none() {
+                if if_exists { return .Some(QueryResult { tag: "DROP FUNCTION", columns: [], rows: [] }) }
+                fail SqlError { sqlstate: "42883", message: "function \"$name\" does not exist", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropFunction {
+                schema_name: "public",
+                name: name.clone(),
+            }])?
+            return .Some(QueryResult { tag: "DROP FUNCTION", columns: [], rows: [] })
+        }
+        .CreateTrigger { or_replace, name, timing, events, update_cols, schema, table, when_sql, func_name, .. } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+                fail SqlError { sqlstate: "42P01", message: "relation \"$table\" does not exist", hint: "" }
+            }
+            if !or_replace {
+                if dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) is .Some(ts) {
+                    let lo_nm: str = std.text.ascii_lower_str(name)
+                    let exists: bool = for i in 0..eng.dyn_store.schemas[ts.schema_id.to_u64()].triggers.len() {
+                        if std.text.ascii_lower_str(eng.dyn_store.schemas[ts.schema_id.to_u64()].triggers[i].name) == lo_nm { break true }
+                    } else { false }
+                    if exists {
+                        fail SqlError { sqlstate: "42710", message: "trigger \"$name\" for relation \"$table\" already exists", hint: "" }
+                    }
+                }
+            }
+            let ucs: Vec<str> = clone_str_vec(update_cols.view_of())
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.CreateTrigger {
+                table_oid,
+                trig: WalTriggerSpec {
+                    name: name.clone(),
+                    timing,
+                    events,
+                    update_cols: ucs,
+                    when_sql: when_sql.clone(),
+                    func_name: func_name.clone(),
+                },
+            }])?
+            return .Some(QueryResult { tag: "CREATE TRIGGER", columns: [], rows: [] })
+        }
+        .DropTrigger { if_exists, name, schema, table } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            match dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) {
+                .Some(table_oid) => {
+                    engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropTrigger {
+                        table_oid,
+                        name: name.clone(),
+                    }])?
+                }
+                .None => {
+                    if !if_exists {
+                        fail SqlError { sqlstate: "42P01", message: "relation \"$table\" does not exist", hint: "" }
+                    }
+                }
+            }
+            return .Some(QueryResult { tag: "DROP TRIGGER", columns: [], rows: [] })
+        }
+        .AlterTriggerRename { old_name, schema, table, new_name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+                fail SqlError { sqlstate: "42P01", message: "relation \"$table\" does not exist", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.RenameTrigger {
+                table_oid,
+                old_name: old_name.clone(),
+                new_name: new_name.clone(),
+            }])?
+            return .Some(QueryResult { tag: "ALTER TRIGGER", columns: [], rows: [] })
         }
         .CreateSequence { if_not_exists, schema, name, start, step } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
@@ -2242,8 +2362,11 @@ pub fn dyn_exec_stmt(
             let scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut scratch_parent)
             defer { dyn_catalog_release(mut eng.dyn_store, scratch_ref) }
 
+            let has_trigs: bool = eng.dyn_store.schemas[sid].triggers.len() > 0u64
             let ops: Vec<WalOp> = Vec.with_capacity(evaluated_inputs.len())
             let emitted: Vec<Vec<DynVal>> = Vec.with_capacity(evaluated_inputs.len())
+            let emitted_is_update: Vec<bool> = Vec.with_capacity(evaluated_inputs.len())
+            let emitted_old: Vec<Vec<DynVal>> = Vec.with_capacity(evaluated_inputs.len())
             let next_rid: u64 = ts0.next_row_id
             let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
 
@@ -2264,12 +2387,20 @@ pub fn dyn_exec_stmt(
                         supplied[ci] = true
                     }
                 }
-                // Auto-allocate SERIAL / GENERATED AS IDENTITY sequences for unsupplied columns
+                // Auto-allocate SERIAL / GENERATED AS IDENTITY / DEFAULT nextval(...) sequences for unsupplied columns
                 for c in 0..ncols {
-                    if !supplied[c] && !eng.dyn_store.schemas[sid].cols[c].is_dropped && eng.dyn_store.schemas[sid].cols[c].identity_seq.len() > 0u64 {
-                        let seq_n: str = eng.dyn_store.schemas[sid].cols[c].identity_seq.clone()
-                        let next_v: i64 = alloc_next_seq_val(mut eng.dyn_store, mut scratch_ref, seq_n, mut ops)
-                        row_vals[c] = .Int(next_v)
+                    if !supplied[c] && !eng.dyn_store.schemas[sid].cols[c].is_dropped {
+                        let seq_n: str = if eng.dyn_store.schemas[sid].cols[c].identity_seq.len() > 0u64 {
+                            eng.dyn_store.schemas[sid].cols[c].identity_seq.clone()
+                        } else if eng.dyn_store.schemas[sid].cols[c].default_kind == DEF_NEXTVAL {
+                            eng.dyn_store.schemas[sid].cols[c].default_lit.clone()
+                        } else {
+                            ""
+                        }
+                        if seq_n.len() > 0u64 {
+                            let next_v: i64 = alloc_next_seq_val(mut eng.dyn_store, mut scratch_ref, seq_n, mut ops)
+                            row_vals[c] = .Int(next_v)
+                        }
                     }
                 }
                 // Compute GENERATED ALWAYS AS (...) STORED columns
@@ -2333,14 +2464,30 @@ pub fn dyn_exec_stmt(
                             compute_generated_cols(eng.dyn_store.schemas[sid], mut post_row, mut diffs, true)
                             validate_row_all(eng.dyn_store, scratch_ref, ts_cur, post_row.view_of(), .Some(existing_rid))?
                             let ret_vals: Vec<DynVal> = Vec.with_capacity(ncols)
-                            for c in 0..ncols { ret_vals.push(dyn_val_clone(post_row[c])) }
+                            let old_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+                            for c in 0..ncols {
+                                ret_vals.push(dyn_val_clone(post_row[c]))
+                                old_vals.push(dyn_row_cell_val(eng.dyn_store, ts_cur.schema_id, ex_slot, c))
+                            }
                             let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, existing_rid, move post_row)
                             ops.push(.DynUpdate { table_oid, row_id: existing_rid, diffs })
                             emitted.push(ret_vals)
+                            emitted_is_update.push(true)
+                            emitted_old.push(old_vals)
                             continue
                         }
                         .None => (),
                     }
+                }
+
+                if has_trigs {
+                    let bef: TriggerFireOutcome = fire_row_triggers(
+                        mut eng, mut sess, mut locks, sessions,
+                        table_oid, TRIG_BEFORE, TRIG_INSERT, [],
+                        true, move row_vals, false, [], mut rt,
+                    )?
+                    if bef.skip_row { continue }
+                    row_vals = move bef.new_row
                 }
 
                 validate_row_all(eng.dyn_store, scratch_ref, ts_cur, row_vals.view_of(), .None)?
@@ -2353,11 +2500,32 @@ pub fn dyn_exec_stmt(
                 let _ = dyn_store_insert_row_at(mut eng.dyn_store, mut scratch_ref, table_oid, next_rid, move scratch_vals)
                 ops.push(.DynInsert { table_oid, row_id: next_rid, vals: row_vals })
                 emitted.push(ret_vals)
+                emitted_is_update.push(false)
+                emitted_old.push([])
                 next_rid += 1u64
             }
 
             if ops.len() > 0u64 {
                 engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
+            if has_trigs {
+                for r in 0..emitted.len() {
+                    let row_copy: Vec<DynVal> = Vec.with_capacity(emitted[r].len())
+                    for c in 0..emitted[r].len() { row_copy.push(dyn_val_clone(emitted[r][c])) }
+                    if emitted_is_update[r] {
+                        let _ = fire_row_triggers(
+                            mut eng, mut sess, mut locks, sessions,
+                            table_oid, TRIG_AFTER, TRIG_UPDATE, [],
+                            true, move row_copy, true, emitted_old[r].view_of(), mut rt,
+                        )?
+                    } else {
+                        let _ = fire_row_triggers(
+                            mut eng, mut sess, mut locks, sessions,
+                            table_oid, TRIG_AFTER, TRIG_INSERT, [],
+                            true, move row_copy, false, [], mut rt,
+                        )?
+                    }
+                }
             }
             let tag: str = "INSERT 0 ${emitted.len()}"
             if returning.len() > 0u64 {
@@ -2376,7 +2544,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins } => {
+        .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins, from_subquery } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -2385,12 +2553,15 @@ pub fn dyn_exec_stmt(
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
             let sid: u64 = ts.schema_id.to_u64()
+            let has_trigs: bool = eng.dyn_store.schemas[sid].triggers.len() > 0u64
+            let updated_col_names: Vec<str> = []
             let set_col_idx: Vec<u64> = Vec.with_capacity(sets.len())
             for s_i in 0..sets.len() {
                 let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], sets[s_i].col) else {
                     fail SqlError { sqlstate: "42703", message: "column '${sets[s_i].col}' does not exist", hint: "" }
                 }
                 set_col_idx.push(ci)
+                updated_col_names.push(eng.dyn_store.schemas[sid].cols[ci].name.clone())
             }
             let mset_col_idxs: Vec<Vec<u64>> = Vec.with_capacity(multi_sets.len())
             for mi in 0..multi_sets.len() {
@@ -2401,6 +2572,7 @@ pub fn dyn_exec_stmt(
                         fail SqlError { sqlstate: "42703", message: "column '${mcols[k]}' does not exist", hint: "" }
                     }
                     idxs.push(ci)
+                    updated_col_names.push(eng.dyn_store.schemas[sid].cols[ci].name.clone())
                 }
                 mset_col_idxs.push(move idxs)
             }
@@ -2420,15 +2592,58 @@ pub fn dyn_exec_stmt(
 
             let ops: Vec<WalOp> = []
             let updated_rows: Vec<Vec<DynVal>> = []
+            let updated_old_rows: Vec<Vec<DynVal>> = []
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
 
-            if from_table is .Some(ftbl) {
+            // Materialize UPDATE ... FROM (SELECT ...) alias into a temporary table inside scratch_ref!
+            let eff_from_table: Option<str> = clone_opt_str(from_table)
+            let eff_from_schema: Option<str> = clone_opt_str(from_schema)
+            let eff_from_vis: CatalogRef = vis_ref
+            if from_subquery is .Some(sq_id) {
+                let si = EvalSessionInfo {
+                    pid: sess.pid,
+                    branch_name: sess.branch_name.clone(),
+                    current_schema: sess.current_schema.clone(),
+                    deadline_ns: sess.query_deadline_ns,
+                }
+                let sub_res: QueryResult = exec_subquery_plan(
+                    eng.dyn_store, vis_ref, arena.subqueries[sq_id.to_u64()], arena,
+                    false, [], [], now_us, mut uuid_nonce, params, si,
+                )?
+                let tmp_cols: Vec<DynColDef> = Vec.with_capacity(sub_res.columns.len())
+                for c in 0..sub_res.columns.len() {
+                    tmp_cols.push(DynColDef {
+                        attnum: (c + 1u64).to_u16(),
+                        name: sub_res.columns[c].name.clone(),
+                        type_oid: sub_res.columns[c].type_oid.to_u32(),
+                        not_null: false,
+                        is_pk: false,
+                        default_kind: DEF_NONE,
+                        default_lit: "",
+                        missing_val: .Null,
+                    })
+                }
+                let tmp_oid: u32 = eng.dyn_store.next_table_oid
+                eng.dyn_store.next_table_oid += 1u32
+                let tmp_name: str = "__vein_upd_subq_$tmp_oid"
+                let _ = dyn_store_create_table_with_oid(mut eng.dyn_store, mut scratch_ref, tmp_oid, "pg_temp", tmp_name.clone(), move tmp_cols, [], [], [])
+                let rid_k: u64 = 0u64
+                for sr in move sub_res.rows {
+                    let _ = dyn_store_insert_row_at(mut eng.dyn_store, mut scratch_ref, tmp_oid, rid_k, move sr)
+                    rid_k += 1u64
+                }
+                eff_from_schema = .Some("pg_temp")
+                eff_from_table = .Some(tmp_name)
+                eff_from_vis = scratch_ref
+            }
+
+            if eff_from_table is .Some(ftbl) {
                 // UPDATE target SET ... FROM ftbl [JOIN ...] WHERE ...
-                let fsch: str = from_schema ?? "public"
-                let .Some(foid) = dyn_store_find_table(eng.dyn_store, vis_ref, fsch, ftbl) else {
+                let fsch: str = eff_from_schema ?? "public"
+                let .Some(foid) = dyn_store_find_table(eng.dyn_store, eff_from_vis, fsch, ftbl) else {
                     fail SqlError { sqlstate: "42P01", message: "relation '$ftbl' does not exist", hint: "" }
                 }
-                let .Some(fts) = dyn_store_table_state(eng.dyn_store, vis_ref, foid) else {
+                let .Some(fts) = dyn_store_table_state(eng.dyn_store, eff_from_vis, foid) else {
                     fail SqlError { sqlstate: "42P01", message: "relation '$ftbl' does not exist", hint: "" }
                 }
                 let all_binds: Vec<JoinBinding> = [
@@ -2570,6 +2785,22 @@ pub fn dyn_exec_stmt(
                                 }
                             }
                             compute_generated_cols(eng.dyn_store.schemas[sid], mut post_row, mut diffs, true)
+                            let pre_row_f: Vec<DynVal> = Vec.with_capacity(ncols)
+                            for c in 0..ncols { pre_row_f.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c)) }
+                            if has_trigs {
+                                let bef: TriggerFireOutcome = fire_row_triggers(
+                                    mut eng, mut sess, mut locks, sessions,
+                                    table_oid, TRIG_BEFORE, TRIG_UPDATE, updated_col_names.view_of(),
+                                    true, move post_row, true, pre_row_f.view_of(), mut rt,
+                                )?
+                                if bef.skip_row { break }
+                                post_row = move bef.new_row
+                                for c in 0..ncols {
+                                    if eval_cmp_op(.IsDistinctFrom, post_row[c], pre_row_f[c]) == .True {
+                                        diffs.push(WalColDiff { attnum: eng.dyn_store.schemas[sid].cols[c].attnum, val: dyn_val_clone(post_row[c]) })
+                                    }
+                                }
+                            }
                             let .Some(ts_cur) = dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) else { break }
                             validate_row_all(eng.dyn_store, scratch_ref, ts_cur, post_row.view_of(), .Some(rid))?
                             let ret_row: Vec<DynVal> = Vec.with_capacity(ncols)
@@ -2577,6 +2808,7 @@ pub fn dyn_exec_stmt(
                             let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, rid, move post_row)
                             ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
                             updated_rows.push(ret_row)
+                            updated_old_rows.push(pre_row_f)
                             break
                         }
                     }
@@ -2630,6 +2862,22 @@ pub fn dyn_exec_stmt(
                             }
                         }
                         compute_generated_cols(eng.dyn_store.schemas[sid], mut post_row, mut diffs, true)
+                        let pre_row_s: Vec<DynVal> = Vec.with_capacity(ncols)
+                        for c in 0..ncols { pre_row_s.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c)) }
+                        if has_trigs {
+                            let bef: TriggerFireOutcome = fire_row_triggers(
+                                mut eng, mut sess, mut locks, sessions,
+                                table_oid, TRIG_BEFORE, TRIG_UPDATE, updated_col_names.view_of(),
+                                true, move post_row, true, pre_row_s.view_of(), mut rt,
+                            )?
+                            if bef.skip_row { continue }
+                            post_row = move bef.new_row
+                            for c in 0..ncols {
+                                if eval_cmp_op(.IsDistinctFrom, post_row[c], pre_row_s[c]) == .True {
+                                    diffs.push(WalColDiff { attnum: eng.dyn_store.schemas[sid].cols[c].attnum, val: dyn_val_clone(post_row[c]) })
+                                }
+                            }
+                        }
                         let .Some(ts_cur) = dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) else { break }
                         validate_row_all(eng.dyn_store, scratch_ref, ts_cur, post_row.view_of(), .Some(rid))?
                         let ret_row: Vec<DynVal> = Vec.with_capacity(ncols)
@@ -2637,11 +2885,23 @@ pub fn dyn_exec_stmt(
                         let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, rid, move post_row)
                         ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
                         updated_rows.push(ret_row)
+                        updated_old_rows.push(pre_row_s)
                     }
                 }
             }
             if ops.len() > 0u64 {
                 engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
+            if has_trigs {
+                for r in 0..updated_rows.len() {
+                    let nr_copy: Vec<DynVal> = Vec.with_capacity(updated_rows[r].len())
+                    for c in 0..updated_rows[r].len() { nr_copy.push(dyn_val_clone(updated_rows[r][c])) }
+                    let _ = fire_row_triggers(
+                        mut eng, mut sess, mut locks, sessions,
+                        table_oid, TRIG_AFTER, TRIG_UPDATE, updated_col_names.view_of(),
+                        true, move nr_copy, true, updated_old_rows[r].view_of(), mut rt,
+                    )?
+                }
             }
             let tag: str = "UPDATE ${updated_rows.len()}"
             if returning.len() > 0u64 {
@@ -2689,6 +2949,7 @@ pub fn dyn_exec_stmt(
                 }
             }
 
+            let has_trigs: bool = eng.dyn_store.schemas[sid].triggers.len() > 0u64
             let matched_rids: Vec<u64> = []
             let deleted_rows: Vec<Vec<DynVal>> = []
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
@@ -2709,6 +2970,14 @@ pub fn dyn_exec_stmt(
                     for c in 0..ncols {
                         pre_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
                     }
+                    if has_trigs {
+                        let bef: TriggerFireOutcome = fire_row_triggers(
+                            mut eng, mut sess, mut locks, sessions,
+                            table_oid, TRIG_BEFORE, TRIG_DELETE, [],
+                            false, [], true, pre_row.view_of(), mut rt,
+                        )?
+                        if bef.skip_row { continue }
+                    }
                     matched_rids.push(rid)
                     deleted_rows.push(pre_row)
                 }
@@ -2724,6 +2993,15 @@ pub fn dyn_exec_stmt(
             }
             if ops.len() > 0u64 {
                 engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
+            if has_trigs {
+                for r in 0..deleted_rows.len() {
+                    let _ = fire_row_triggers(
+                        mut eng, mut sess, mut locks, sessions,
+                        table_oid, TRIG_AFTER, TRIG_DELETE, [],
+                        false, [], true, deleted_rows[r].view_of(), mut rt,
+                    )?
+                }
             }
             let tag: str = "DELETE ${deleted_rows.len()}"
             if returning.len() > 0u64 {

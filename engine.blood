@@ -311,6 +311,35 @@ pub fn apply_dyn_wal_op(
         .PromotePkIndex { table_oid, idx_name, pk_name } => {
             let _ = dyn_store_promote_pk_index(mut ds, mut cref, table_oid, idx_name, pk_name)
         }
+        .CreateFunction { func } => {
+            dyn_store_put_function(mut ds, mut cref, PlFunctionDef {
+                schema_name: func.schema_name.clone(),
+                name: func.name.clone(),
+                returns_trigger: func.returns_trigger,
+                body: func.body.clone(),
+            })
+        }
+        .DropFunction { schema_name, name } => {
+            let _ = dyn_store_drop_function(mut ds, mut cref, schema_name, name)
+        }
+        .CreateTrigger { table_oid, trig } => {
+            let ucs: Vec<str> = Vec.with_capacity(trig.update_cols.len())
+            for i in 0..trig.update_cols.len() { ucs.push(trig.update_cols[i].clone()) }
+            let _ = dyn_store_add_trigger(mut ds, mut cref, table_oid, DynTriggerDef {
+                name: trig.name.clone(),
+                timing: trig.timing,
+                events: trig.events,
+                update_cols: ucs,
+                when_sql: trig.when_sql.clone(),
+                func_name: trig.func_name.clone(),
+            })
+        }
+        .DropTrigger { table_oid, name } => {
+            let _ = dyn_store_drop_trigger(mut ds, mut cref, table_oid, name)
+        }
+        .RenameTrigger { table_oid, old_name, new_name } => {
+            let _ = dyn_store_rename_trigger(mut ds, mut cref, table_oid, old_name, new_name)
+        }
         .DynInsert { table_oid, row_id, vals } => {
             let cloned: Vec<DynVal> = Vec.with_capacity(vals.len())
             for i in 0..vals.len() {

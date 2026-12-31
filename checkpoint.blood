@@ -14,7 +14,7 @@ pub const MANIFEST_MAGIC: u64 = 0x314E_414D_4E49_4556u64 // "VEINMAN1" LE
 pub const MANIFEST_VERSION: u32 = 1u32
 
 pub const SNAP_MAGIC: u64 = 0x3150_4E53_4E49_4556u64 // "VEINSNP1" LE
-pub const SNAP_VERSION: u32 = 2u32
+pub const SNAP_VERSION: u32 = 3u32
 
 pub struct CheckpointManifest {
     pub snap_gen: u64
@@ -240,6 +240,20 @@ pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Byte
                     hi_inc: ex.hi_inc,
                 }, mut out)
             }
+            out.push_u16_le(sch.triggers.len().to_u16())
+            for tri in 0..sch.triggers.len() {
+                let tr: DynTriggerDef = sch.triggers[tri]
+                let ucs: Vec<str> = Vec.with_capacity(tr.update_cols.len())
+                for ui in 0..tr.update_cols.len() { ucs.push(tr.update_cols[ui].clone()) }
+                encode_trigger_spec(WalTriggerSpec {
+                    name: tr.name.clone(),
+                    timing: tr.timing,
+                    events: tr.events,
+                    update_cols: ucs,
+                    when_sql: tr.when_sql.clone(),
+                    func_name: tr.func_name.clone(),
+                }, mut out)
+            }
 
             out.push_u64_le(ts.next_row_id)
             // Count actual live rows to keep format strictly consistent
@@ -273,6 +287,19 @@ pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Byte
                 out.push_byte(if st.is_called { 1u8 } else { 0u8 })
             }
         }
+        // Encode branch functions (SNAP_VERSION >= 3)
+        let fn_keys: Vec<str> = eng.dyn_store.catalogs[cidx].functions.keys_view().to_vec()
+        out.push_u32_le(fn_keys.len().to_u32())
+        for fi in 0..fn_keys.len() {
+            if eng.dyn_store.catalogs[cidx].functions.get_view(fn_keys[fi]) is .Some(f) {
+                encode_function_spec(WalFunctionSpec {
+                    schema_name: f.schema_name.clone(),
+                    name: f.name.clone(),
+                    returns_trigger: f.returns_trigger,
+                    body: f.body.clone(),
+                }, mut out)
+            }
+        }
     }
 
     let crc: u32 = std.hash.crc32c(out.view_of())
@@ -303,7 +330,7 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
 
     let (magic, p1) = read_u64_le(data, 0u64, body_end)?
     let (ver, p2) = read_u32_le(data, p1, body_end)?
-    if magic != SNAP_MAGIC || (ver != 1u32 && ver != SNAP_VERSION) { fail .CorruptRecord }
+    if magic != SNAP_MAGIC || ver < 1u32 || ver > SNAP_VERSION { fail .CorruptRecord }
 
     let (checkpoint_lsn, p3) = read_u64_le(data, p2, body_end)?
     let (next_lsn, p4) = read_u64_le(data, p3, body_end)?
@@ -442,6 +469,24 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                 }
             }
 
+            let triggers: Vec<DynTriggerDef> = []
+            if ver >= 3u32 {
+                let (ntr_u, n6) = read_u16_le(data, cur, body_end)?
+                cur = n6
+                for _ in 0..ntr_u.to_u64() {
+                    let (tr, np) = decode_trigger_spec(data, cur, body_end)?
+                    triggers.push(DynTriggerDef {
+                        name: tr.name,
+                        timing: tr.timing,
+                        events: tr.events,
+                        update_cols: tr.update_cols,
+                        when_sql: tr.when_sql,
+                        func_name: tr.func_name,
+                    })
+                    cur = np
+                }
+            }
+
             let _ = dyn_store_create_table_with_oid(
                 mut dyn_store,
                 mut b.dyn_ref,
@@ -455,6 +500,9 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
             )
             for ex in move excludes {
                 let _ = dyn_store_add_exclude(mut dyn_store, mut b.dyn_ref, toid, move ex)
+            }
+            for tr in move triggers {
+                let _ = dyn_store_add_trigger(mut dyn_store, mut b.dyn_ref, toid, move tr)
             }
 
             let (next_rid, r1) = read_u64_le(data, cur, body_end)?
@@ -494,6 +542,20 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                     current_val: cv_u.to_i64(),
                     step: st_u.to_i64(),
                     is_called,
+                })
+            }
+        }
+        if ver >= 3u32 {
+            let (fcnt_u, fn1) = read_u32_le(data, cur, body_end)?
+            cur = fn1
+            for _ in 0..fcnt_u.to_u64() {
+                let (fs, np) = decode_function_spec(data, cur, body_end)?
+                cur = np
+                dyn_store_put_function(mut dyn_store, mut b.dyn_ref, PlFunctionDef {
+                    schema_name: fs.schema_name,
+                    name: fs.name,
+                    returns_trigger: fs.returns_trigger,
+                    body: fs.body,
                 })
             }
         }

@@ -2148,3 +2148,195 @@ test "m4a: analytical SQL (UPDATE FROM, SET tuple, INSERT SELECT, DISTINCT ON, r
         assert query_result_cell_text(ts_q[0u64], 0u64, 0u64) == "1767276000"
     }
 }
+
+test "m4b: PL/pgSQL DO blocks, triggers, NEW mutation, RAISE ERRCODE, WHEN, pg_notify & WAL+checkpoint recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m4b_plpgsql.wal"
+        {
+            let eng: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+
+        // 1. DO $$ with DECLARE, IF / ELSIF / ELSE, FOR rec IN query LOOP, EXECUTE format('ALTER SCHEMA ...')
+        let _ = sql_exec(mut eng, mut s, "CREATE SCHEMA legacy_v1")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE audit_log (id serial PRIMARY KEY, msg text NOT NULL)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "DO $$$$
+            DECLARE
+                r record;
+                v_tag text := 'ok';
+            BEGIN
+                IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'legacy_v1') THEN
+                    FOR r IN SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'legacy_v1' LOOP
+                        EXECUTE format('ALTER SCHEMA %I RENAME TO %I', r.schema_name, 'renamed_v1');
+                    END LOOP;
+                ELSIF v_tag = 'nope' THEN
+                    RAISE EXCEPTION 'unreachable';
+                ELSE
+                    RAISE EXCEPTION 'missing schema';
+                END IF;
+                INSERT INTO audit_log (msg) VALUES (v_tag);
+            END$$$$;",
+        )?
+        let sch_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'renamed_v1'",
+        )?
+        assert sch_q[0u64].rows.len() == 1u64
+        let al_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT msg FROM audit_log")?
+        assert al_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(al_q[0u64], 0u64, 0u64) == "ok"
+
+        // 2. BEFORE INSERT OR UPDATE OF guard trigger (0061 pattern: SELECT INTO, IS DISTINCT FROM, RAISE USING ERRCODE)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE projects (id text PRIMARY KEY, account_id text NOT NULL)")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE tenants (id text PRIMARY KEY, account_id text NOT NULL, project_id text REFERENCES projects(id))")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO projects (id, account_id) VALUES ('p1', 'acct_a'), ('p2', 'acct_b')")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE OR REPLACE FUNCTION guard_tenant_project_account() RETURNS trigger AS $$$$
+            DECLARE
+                proj_acct text;
+            BEGIN
+                IF NEW.project_id IS NULL THEN
+                    RETURN NEW;
+                END IF;
+                SELECT account_id INTO proj_acct FROM projects WHERE id = NEW.project_id;
+                IF proj_acct IS DISTINCT FROM NEW.account_id THEN
+                    RAISE EXCEPTION 'tenant account mismatch' USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END;
+            $$$$ LANGUAGE plpgsql;",
+        )?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TRIGGER trg_guard_tenant_project
+             BEFORE INSERT OR UPDATE OF project_id, account_id ON tenants
+             FOR EACH ROW EXECUTE FUNCTION guard_tenant_project_account();",
+        )?
+        // Matching account succeeds
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO tenants (id, account_id, project_id) VALUES ('t1', 'acct_a', 'p1')")?
+        // Mismatched account rejected with 23514
+        let guard_err: str = try {
+            let _ = sql_exec(
+                mut eng,
+                mut s,
+                "INSERT INTO tenants (id, account_id, project_id) VALUES ('t2', 'acct_a', 'p2')",
+            )?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert guard_err == "23514"
+
+        // 3. BEFORE UPDATE OF mutating trigger (0197 pattern: NEW.col := NULL; RETURN NEW;)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE subgraphs (id text PRIMARY KEY, last_block bigint NOT NULL, last_hash text)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO subgraphs (id, last_block, last_hash) VALUES ('sg1', 100, '0xabc')")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE OR REPLACE FUNCTION clear_stale_hash() RETURNS trigger AS $$$$
+            BEGIN
+                IF NEW.last_block IS DISTINCT FROM OLD.last_block AND NEW.last_hash IS NOT DISTINCT FROM OLD.last_hash THEN
+                    NEW.last_hash := NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$$$ LANGUAGE plpgsql;",
+        )?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TRIGGER trg_clear_stale_hash
+             BEFORE UPDATE OF last_block ON subgraphs
+             FOR EACH ROW EXECUTE FUNCTION clear_stale_hash();",
+        )?
+        let _ = sql_exec(mut eng, mut s, "UPDATE subgraphs SET last_block = 101 WHERE id = 'sg1'")?
+        let sg_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT last_block, last_hash FROM subgraphs WHERE id = 'sg1'")?
+        assert query_result_cell_text(sg_q[0u64], 0u64, 0u64) == "101"
+        assert query_result_is_null(sg_q[0u64], 0u64, 1u64)
+
+        // 4. AFTER INSERT DML rollup trigger (0182 pattern) + WHEN (...) + PERFORM pg_notify + pg_trigger catalog
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE deliveries (id serial PRIMARY KEY, hook_id text NOT NULL, ok boolean NOT NULL)")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE delivery_counts (hook_id text PRIMARY KEY, total bigint NOT NULL DEFAULT 0)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE OR REPLACE FUNCTION rollup_delivery() RETURNS trigger AS $$$$
+            BEGIN
+                INSERT INTO delivery_counts (hook_id, total) VALUES (NEW.hook_id, 1)
+                ON CONFLICT (hook_id) DO UPDATE SET total = delivery_counts.total + 1;
+                PERFORM pg_notify('delivery_done', NEW.hook_id);
+                RETURN NEW;
+            END;
+            $$$$ LANGUAGE plpgsql;",
+        )?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TRIGGER trg_rollup_delivery
+             AFTER INSERT ON deliveries
+             FOR EACH ROW WHEN (NEW.ok = true)
+             EXECUTE FUNCTION rollup_delivery();",
+        )?
+        let locks: LockManager = lock_manager_new()
+        let rt: ExecRuntime = exec_runtime_new()
+        let arena: ExprArena = expr_arena_with_capacity(32u64)
+        let _ = sql_exec_with_arena_rt(mut eng, mut s, mut locks, [], "INSERT INTO deliveries (hook_id, ok) VALUES ('h1', true), ('h1', false), ('h1', true)", [], mut arena, false, mut rt)?
+        assert rt.emitted_notifies.len() == 2u64
+        assert rt.emitted_notifies[0u64].channel == "delivery_done"
+        assert rt.emitted_notifies[0u64].payload == "h1"
+        let dc_q: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT total FROM delivery_counts WHERE hook_id = 'h1'")?
+        assert query_result_cell_text(dc_q[0u64], 0u64, 0u64) == "2"
+
+        // pg_catalog.pg_trigger lists all 3 triggers
+        let pt_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT tgname FROM pg_catalog.pg_trigger ORDER BY tgname ASC",
+        )?
+        assert pt_q[0u64].rows.len() == 3u64
+        assert query_result_cell_text(pt_q[0u64], 0u64, 0u64) == "trg_clear_stale_hash"
+        assert query_result_cell_text(pt_q[0u64], 1u64, 0u64) == "trg_guard_tenant_project"
+        assert query_result_cell_text(pt_q[0u64], 2u64, 0u64) == "trg_rollup_delivery"
+
+        // 5. WAL recovery AND online CHECKPOINT recovery preserve functions & triggers
+        }
+        {
+            let eng2: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng2) }
+            let s2: SessionState = session_new()
+            let _ = sql_exec(mut eng2, mut s2, "INSERT INTO deliveries (hook_id, ok) VALUES ('h1', true)")?
+            let dc2: Vec<QueryResult> = sql_exec(mut eng2, mut s2, "SELECT total FROM delivery_counts WHERE hook_id = 'h1'")?
+            assert query_result_cell_text(dc2[0u64], 0u64, 0u64) == "3"
+
+            let _ = sql_exec(mut eng2, mut s2, "CHECKPOINT")?
+        }
+        {
+            let eng3: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng3) }
+            let s3: SessionState = session_new()
+            let _ = sql_exec(mut eng3, mut s3, "INSERT INTO deliveries (hook_id, ok) VALUES ('h1', true)")?
+            let dc3: Vec<QueryResult> = sql_exec(mut eng3, mut s3, "SELECT total FROM delivery_counts WHERE hook_id = 'h1'")?
+            assert query_result_cell_text(dc3[0u64], 0u64, 0u64) == "4"
+            let guard3_err: str = try {
+                let _ = sql_exec(
+                    mut eng3,
+                    mut s3,
+                    "INSERT INTO tenants (id, account_id, project_id) VALUES ('t3', 'acct_a', 'p2')",
+                )?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert guard3_err == "23514"
+        }
+    }
+}
