@@ -398,13 +398,13 @@ layer DynCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
             let res_opt: Option<Vec<QueryResult>> = try sql_exec_params(mut eng, mut s, "SELECT id, state FROM jobs", [])
             let .Some(list) = res_opt else { return false }
             if list.len() != 1u64 { return false }
-            let rows: Vec<Vec<str>> = list[0u64].rows
+            let res: QueryResult = list[0u64]
             let has_j0: bool = false
             let has_tx1: bool = false
             let has_tx2: bool = false
             let has_tx3: bool = false
-            for r in 0..rows.len() {
-                let id: str = rows[r][0u64]
+            for r in 0..res.rows.len() {
+                let id: str = query_result_cell_text(res, r, 0u64)
                 if id == "j0" { has_j0 = true }
                 if id == "tx1" { has_tx1 = true }
                 if id == "tx2" { has_tx2 = true }
@@ -510,7 +510,7 @@ test "m1a: WAL v2 writer poisoning on EIO, non-WAL preservation & chunk-straddli
         let s2: SessionState = session_new()
         let sel: Vec<QueryResult> = sql_exec_params(mut eng2, mut s2, "SELECT id FROM t", [])?
         assert sel[0u64].rows.len() == 1u64
-        assert sel[0u64].rows[0u64][0u64] == "ok1"
+        assert query_result_cell_text(sel[0u64], 0u64, 0u64) == "ok1"
 
         // 3. Large record (>128 KiB, straddling multiple 64 KiB recovery chunks) round-trips cleanly!
         let big_buf = std.bytes.Bytes.with_capacity(140_000u64)
@@ -532,7 +532,7 @@ test "m1a: WAL v2 writer poisoning on EIO, non-WAL preservation & chunk-straddli
         let s3: SessionState = session_new()
         let sel3: Vec<QueryResult> = sql_exec_params(mut reopened, mut s3, "SELECT id, body FROM t WHERE id = 'big1'", [])?
         assert sel3[0u64].rows.len() == 1u64
-        assert sel3[0u64].rows[0u64][1u64].len() == 140_000u64
+        assert query_result_cell_text(sel3[0u64], 0u64, 1u64).len() == 140_000u64
     }
 }
 
@@ -571,9 +571,9 @@ test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs
                 [],
             )?
             // Tx-stable now(): both inserts inside same BEGIN get identical timestamp!
-            assert r1[0u64].rows[0u64][1u64] == r2[0u64].rows[0u64][1u64]
+            assert query_result_cell_text(r1[0u64], 0u64, 1u64) == query_result_cell_text(r2[0u64], 0u64, 1u64)
             // Distinct UUIDs even within the same transaction!
-            assert r1[0u64].rows[0u64][0u64] != r2[0u64].rows[0u64][0u64]
+            assert query_result_cell_text(r1[0u64], 0u64, 0u64) != query_result_cell_text(r2[0u64], 0u64, 0u64)
 
             // Session A sees its own 2 uncommitted rows
             let sa_view: Vec<QueryResult> = sql_exec_params(mut eng, mut sa, "SELECT name FROM events", [])?
@@ -621,8 +621,8 @@ test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs
         let s_chk: SessionState = session_new()
         let final_rows: Vec<QueryResult> = sql_exec_params(mut eng_re, mut s_chk, "SELECT name FROM events", [])?
         assert final_rows[0u64].rows.len() == 2u64
-        assert final_rows[0u64].rows[0u64][0u64] == "committed_b"
-        assert final_rows[0u64].rows[1u64][0u64] == "committed_a"
+        assert query_result_cell_text(final_rows[0u64], 0u64, 0u64) == "committed_b"
+        assert query_result_cell_text(final_rows[0u64], 1u64, 0u64) == "committed_a"
     }
 }
 
@@ -653,10 +653,10 @@ test "m1b: parser precedence, i64::MIN, dollar quotes, nested comments, quoted k
             "SELECT /* outer /* inner */ still comment */ 1 + 2 * 3, (1 + 2) * 3, 10 - 3 - 2, -9223372036854775808",
             [],
         )?
-        assert res[0u64].rows[0u64][0u64] == "7"
-        assert res[0u64].rows[0u64][1u64] == "9"
-        assert res[0u64].rows[0u64][2u64] == "5"
-        assert res[0u64].rows[0u64][3u64] == "-9223372036854775808"
+        assert query_result_cell_text(res[0u64], 0u64, 0u64) == "7"
+        assert query_result_cell_text(res[0u64], 0u64, 1u64) == "9"
+        assert query_result_cell_text(res[0u64], 0u64, 2u64) == "5"
+        assert query_result_cell_text(res[0u64], 0u64, 3u64) == "-9223372036854775808"
 
         // Quoted SQL keywords as table/column names + embedded ';' inside '...' and $tag$...$tag$
         let _ = sql_exec_params(
@@ -667,10 +667,10 @@ test "m1b: parser precedence, i64::MIN, dollar quotes, nested comments, quoted k
         )?
         let q: Vec<QueryResult> = sql_exec_params(mut eng, mut s, r#"SELECT "order", "from" FROM "select""#, [])?
         assert q[0u64].rows.len() == 2u64
-        assert q[0u64].rows[0u64][0u64] == "7"
-        assert q[0u64].rows[0u64][1u64] == "a;b'c"
-        assert q[0u64].rows[1u64][0u64] == "2"
-        assert q[0u64].rows[1u64][1u64] == r"foo; $$bar$$ 'baz'"
+        assert query_result_cell_text(q[0u64], 0u64, 0u64) == "7"
+        assert query_result_cell_text(q[0u64], 0u64, 1u64) == "a;b'c"
+        assert query_result_cell_text(q[0u64], 1u64, 0u64) == "2"
+        assert query_result_cell_text(q[0u64], 1u64, 1u64) == r"foo; $$bar$$ 'baz'"
 
         // Shared lexer parameter counting ignores strings, dollar quotes, and comments
         assert lex_max_param(r"SELECT $2, '$99', $$ $88 $$, /* $77 */ $1 -- $66") == 2u16
@@ -700,13 +700,13 @@ test "m1b: SQL 3VL, typed comparisons, LEAST/GREATEST/CASE & multi-stmt implicit
             "SELECT NULL = NULL, NULL <> 'x', NOT (NULL = 1), (NULL = 1) OR true, (NULL = 1) AND false, NULL IS DISTINCT FROM 1, NULL IS NOT DISTINCT FROM NULL",
             [],
         )?
-        assert r[0u64].row_nulls[0u64][0u64] == true
-        assert r[0u64].row_nulls[0u64][1u64] == true
-        assert r[0u64].row_nulls[0u64][2u64] == true
-        assert r[0u64].rows[0u64][3u64] == "t"
-        assert r[0u64].rows[0u64][4u64] == "f"
-        assert r[0u64].rows[0u64][5u64] == "t"
-        assert r[0u64].rows[0u64][6u64] == "t"
+        assert query_result_is_null(r[0u64], 0u64, 0u64)
+        assert query_result_is_null(r[0u64], 0u64, 1u64)
+        assert query_result_is_null(r[0u64], 0u64, 2u64)
+        assert query_result_cell_text(r[0u64], 0u64, 3u64) == "t"
+        assert query_result_cell_text(r[0u64], 0u64, 4u64) == "f"
+        assert query_result_cell_text(r[0u64], 0u64, 5u64) == "t"
+        assert query_result_cell_text(r[0u64], 0u64, 6u64) == "t"
 
         // Typed int comparison (10 > 2 is true, unlike string compare!) + COALESCE/LEAST/GREATEST/CASE
         let r2: Vec<QueryResult> = sql_exec_params(
@@ -715,11 +715,11 @@ test "m1b: SQL 3VL, typed comparisons, LEAST/GREATEST/CASE & multi-stmt implicit
             "SELECT 10 > 2, COALESCE(NULL, 'ok'), LEAST(NULL, 5, 2), GREATEST(NULL, 5, 2), CASE WHEN 2 > 1 THEN 'yes' ELSE 'no' END",
             [],
         )?
-        assert r2[0u64].rows[0u64][0u64] == "t"
-        assert r2[0u64].rows[0u64][1u64] == "ok"
-        assert r2[0u64].rows[0u64][2u64] == "2"
-        assert r2[0u64].rows[0u64][3u64] == "5"
-        assert r2[0u64].rows[0u64][4u64] == "yes"
+        assert query_result_cell_text(r2[0u64], 0u64, 0u64) == "t"
+        assert query_result_cell_text(r2[0u64], 0u64, 1u64) == "ok"
+        assert query_result_cell_text(r2[0u64], 0u64, 2u64) == "2"
+        assert query_result_cell_text(r2[0u64], 0u64, 3u64) == "5"
+        assert query_result_cell_text(r2[0u64], 0u64, 4u64) == "yes"
 
         // Multi-statement Simple Query implicit transaction: stmt 2 error MUST roll back stmt 1!
         let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE atomic_q (v int)", [])?
@@ -766,4 +766,91 @@ test "m1b: fuzz sql lexer and parser never panic on arbitrary input" (seed: u64,
     let _: Option<ParsedScript> = try parse_sql(sql)
     let mp: u16 = lex_max_param(sql)
     assert mp <= 99u16
+}
+
+// ---------------------------------------------------------------------------
+// 13. M2a: Smart Describe Parameter Inference, Binary Wire Codec & Virtual pg_type
+// ---------------------------------------------------------------------------
+
+test "m2a: smart Describe OIDs, client precedence, binary wire round-trip, virtual pg_type & 42P01" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("m2a.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let _ = sql_exec_params(
+            mut eng,
+            mut s,
+            "CREATE TABLE hooks (id uuid primary key, payload jsonb, secret bytea, active bool, retries int4, status text)",
+            [],
+        )?
+
+        // 1. Smart Describe on INSERT infers exact OIDs (2950, 3802, 17, 16, 23, 25) and returns NoData (0 cols)
+        let ps1: ParsedScript = parse_sql(r"INSERT INTO hooks (id, payload, secret, active, retries, status) VALUES ($1, $2, $3, $4, $5, $6)")?
+        let (oids1, cols1) = sql_describe_stmt(eng, s, ps1.stmts, ps1.arena, [], 6u16)
+        assert oids1.len() == 6u64
+        assert oids1[0u64] == 2950u32
+        assert oids1[1u64] == 3802u32
+        assert oids1[2u64] == 17u32
+        assert oids1[3u64] == 16u32
+        assert oids1[4u64] == 23u32
+        assert oids1[5u64] == 25u32
+        assert cols1.len() == 0u64 // NoData ('n')
+
+        // 2. Smart Describe on = ANY($1) maps dynamically via scalar_to_array_oid (int4->1007, uuid->2951) + LIMIT -> 20
+        let ps2: ParsedScript = parse_sql(r"SELECT id, active FROM hooks WHERE retries = ANY($1) AND id = ANY($2) LIMIT $3")?
+        let (oids2, cols2) = sql_describe_stmt(eng, s, ps2.stmts, ps2.arena, [0u32, 2951u32], 3u16)
+        assert oids2[0u64] == 1007u32 // _int4
+        assert oids2[1u64] == 2951u32 // _uuid (client OID preserved!)
+        assert oids2[2u64] == 20u32   // LIMIT -> int8
+        assert cols2.len() == 2u64
+        assert cols2[0u64].name == "id"
+        assert cols2[0u64].type_oid == OID_UUID
+        assert cols2[1u64].name == "active"
+        assert cols2[1u64].type_oid == OID_BOOL
+
+        // 3. Binary param decoding + binary DataRow encoding round-trip (bool, int4, bytea, uuid, jsonb)
+        let b_bool: DynVal = decode_binary_param([1u8], 16u32)?
+        assert dyn_val_eq(b_bool, .Bool(true))
+        let b_i4: DynVal = decode_binary_param([0u8, 0u8, 0u8, 42u8], 23u32)?
+        assert dyn_val_eq(b_i4, .Int(42i64))
+        let b_bytes: DynVal = decode_binary_param([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8], 17u32)?
+        assert dyn_val_to_cell(b_bytes).text == "\\xdeadbeef"
+        let jb_raw = std.bytes.Bytes.new()
+        jb_raw.push_byte(1u8)
+        jb_raw.push_str("{\"ok\":true}")
+        let b_jsonb: DynVal = decode_binary_param(jb_raw.view_of(), 3802u32)?
+        assert dyn_val_to_cell(b_jsonb).text == "{\"ok\":true}"
+
+        // Malformed Bind returns 08P01
+        let bad_bind_code: str = try {
+            let _ = parse_bind_strict([0u8, 0u8, 0u8])?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+        }
+        assert bad_bind_code == "08P01"
+
+        // 4. Virtual pg_catalog.pg_type returns 14 standard (oid: 26, typarray: 26) pairs
+        let pg_types: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT b.oid, b.typarray FROM pg_catalog.pg_type a LEFT JOIN pg_catalog.pg_type b ON b.oid = a.typelem WHERE a.typcategory = 'A' GROUP BY b.oid, b.typarray ORDER BY b.oid",
+            [],
+        )?
+        assert pg_types[0u64].columns.len() == 2u64
+        assert pg_types[0u64].columns[0u64].type_oid == OID_OID
+        assert pg_types[0u64].columns[1u64].type_oid == OID_OID
+        assert pg_types[0u64].rows.len() == 14u64
+
+        // 5. Unknown non-pg_catalog table fails properly with 42P01 (no silent SELECT 0!)
+        let missing_code: str = try {
+            let _ = sql_exec_params(mut eng, mut s, "SELECT * FROM totally_missing_table", [])?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert missing_code == "42P01"
+    }
 }

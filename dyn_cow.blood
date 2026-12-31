@@ -33,7 +33,7 @@ pub enum DynVal {
     Array(Vec<DynVal>),   // typed PG array
 }
 
-pub fn dyn_val_eq(a: DynVal, b: DynVal) -> bool {
+priv fn dyn_val_eq(a: DynVal, b: DynVal) -> bool {
     match a {
         .Null => b is .Null,
         .Bool(x) => match b {
@@ -1135,6 +1135,66 @@ pub fn parse_uuid_u64s(s: str) -> Option<(u64, u64)> {
     .Some((hi, lo))
 }
 
+pub fn scalar_to_array_oid(oid: u32) -> u32 {
+    if oid == 16u32 { return 1000u32 }
+    if oid == 17u32 { return 1001u32 }
+    if oid == 21u32 { return 1005u32 }
+    if oid == 23u32 { return 1007u32 }
+    if oid == 25u32 { return 1009u32 }
+    if oid == 26u32 { return 1028u32 }
+    if oid == 701u32 { return 1022u32 }
+    if oid == 1043u32 { return 1015u32 }
+    if oid == 20u32 { return 1016u32 }
+    if oid == 1114u32 { return 1115u32 }
+    if oid == 1184u32 { return 1185u32 }
+    if oid == 1700u32 { return 1231u32 }
+    if oid == 2950u32 { return 2951u32 }
+    if oid == 3802u32 { return 3807u32 }
+    1009u32
+}
+
+pub fn array_to_scalar_oid(oid: u32) -> u32 {
+    if oid == 1000u32 { return 16u32 }
+    if oid == 1001u32 { return 17u32 }
+    if oid == 1005u32 { return 21u32 }
+    if oid == 1007u32 { return 23u32 }
+    if oid == 1009u32 { return 25u32 }
+    if oid == 1028u32 { return 26u32 }
+    if oid == 1022u32 { return 701u32 }
+    if oid == 1015u32 { return 1043u32 }
+    if oid == 1016u32 { return 20u32 }
+    if oid == 1115u32 { return 1114u32 }
+    if oid == 1185u32 { return 1184u32 }
+    if oid == 1231u32 { return 1700u32 }
+    if oid == 2951u32 { return 2950u32 }
+    if oid == 3807u32 { return 3802u32 }
+    25u32
+}
+
+pub fn is_array_oid(oid: u32) -> bool {
+    oid == 1000u32 || oid == 1001u32 || oid == 1005u32 || oid == 1007u32
+        || oid == 1009u32 || oid == 1015u32 || oid == 1016u32 || oid == 1022u32
+        || oid == 1028u32 || oid == 1115u32 || oid == 1185u32 || oid == 1231u32
+        || oid == 2951u32 || oid == 3807u32
+}
+
+pub fn parse_hex_bytea(s: str) -> Vec<u8> {
+    let start: u64 = if s.starts_with("\\x") || s.starts_with("\\X") { 2u64 } else { 0u64 }
+    let n: u64 = s.len()
+    if start == 0u64 {
+        return std.bytes.of_str(s)
+    }
+    let out: Vec<u8> = Vec.with_capacity((n - start) / 2u64)
+    let i: u64 = start
+    while i + 1u64 < n {
+        let .Some(hi) = hex_val_byte(s.byte(i)) else { break }
+        let .Some(lo) = hex_val_byte(s.byte(i + 1u64)) else { break }
+        out.push(((hi << 4u64) | lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
 /// Converts a PG text `DynCell` into a typed inline `DynVal` using the column's `type_oid`.
 pub fn dyn_val_from_cell(cell: DynCell, type_oid: u32) -> DynVal {
     if cell.is_null { return .Null }
@@ -1142,6 +1202,9 @@ pub fn dyn_val_from_cell(cell: DynCell, type_oid: u32) -> DynVal {
     if type_oid == 16u32 {
         let lo: str = std.text.ascii_lower_str(s)
         return .Bool(lo == "t" || lo == "true" || lo == "1" || lo == "yes" || lo == "on")
+    }
+    if type_oid == 17u32 {
+        return .Bytes(parse_hex_bytea(s))
     }
     if type_oid == 20u32 || type_oid == 23u32 || type_oid == 21u32 || type_oid == 26u32 {
         let parsed_i: Option<i64> = try std.num.parse_i64(s)
@@ -1160,7 +1223,6 @@ pub fn dyn_val_from_cell(cell: DynCell, type_oid: u32) -> DynVal {
         return .Jsonb(s.clone())
     }
     if type_oid == 1184u32 || type_oid == 1114u32 {
-        // Normalize PG space-separated or ISO timestamps to RFC3339 for std.time.parse_rfc3339
         let norm: str = s.replace(" ", "T")
         let norm2: str = if norm.ends_with("+00") {
             let pfx: str = norm[0u64..(norm.len() - 3u64)].clone()

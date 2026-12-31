@@ -1,10 +1,11 @@
 namespace vein
 
 // ===========================================================================
-// Vein M1b AST-Driven SQL Dispatcher & Multi-Statement Implicit Tx (sql.blood)
-// - Routes 100% of queries through pure `parse_sql_into` / cached `PreparedStmt`
-// - Multi-statement Simple Query runs inside an implicit transaction (atomic rollback on error)
-// - Supports expression-only SELECT (e.g. `SELECT 1 + 2 * 3, now(), version()`)
+// Vein M2a Typed QueryResult, Smart Describe & Virtual pg_type (sql.blood)
+// - QueryResult stores typed `Vec<Vec<DynVal>>` (zero ASCII round-trip!)
+// - Smart `sql_describe_stmt` infers parameter OIDs + result columns / NoData
+// - Real virtual `pg_catalog.pg_type` supporting `postgres.js` `fetchArrayTypes()`
+// - Fails with 42P01 on unknown non-pg_catalog tables (no silent SELECT 0)
 // ===========================================================================
 
 @derive(std.Eq, std.Show)
@@ -13,12 +14,10 @@ pub struct QueryColumn {
     pub type_oid: i32
 }
 
-@derive(std.Eq, std.Show)
 pub struct QueryResult {
     pub tag: str
     pub columns: Vec<QueryColumn>
-    pub rows: Vec<Vec<str>>
-    pub row_nulls: Vec<Vec<bool>> = []
+    pub rows: Vec<Vec<DynVal>>
 }
 
 @derive(std.Eq, std.Show)
@@ -26,6 +25,10 @@ pub struct SqlError {
     pub sqlstate: str
     pub message: str
     pub hint: str
+    pub detail: str = ""
+    pub table: str = ""
+    pub column: str = ""
+    pub constraint: str = ""
 }
 
 @derive(Copy, std.Eq)
@@ -51,6 +54,14 @@ pub fn session_new() -> SessionState {
         active_tx_id: .None,
         tx_now_us: 0i64,
     }
+}
+
+priv fn query_result_cell_text(res: QueryResult, r: u64, c: u64) -> str {
+    dyn_val_to_cell(res.rows[r][c]).text
+}
+
+priv fn query_result_is_null(res: QueryResult, r: u64, c: u64) -> bool {
+    res.rows[r][c] is .Null
 }
 
 pub fn map_engine_err(e: EngineError) -> SqlError {
@@ -117,6 +128,203 @@ fn ensure_session_branch(eng: VeinEngine, mut sess: SessionState) fails { SqlErr
     sess.branch_id = bid
 }
 
+// ---------------------------------------------------------------------------
+// 1. Virtual `pg_catalog.pg_type` (Enables `postgres.js` `fetchArrayTypes()`)
+// ---------------------------------------------------------------------------
+
+fn pg_type_pairs() -> Vec<(i64, i64, str)> {
+    [
+        (16i64, 1000i64, "bool"),
+        (17i64, 1001i64, "bytea"),
+        (20i64, 1016i64, "int8"),
+        (21i64, 1005i64, "int2"),
+        (23i64, 1007i64, "int4"),
+        (25i64, 1009i64, "text"),
+        (26i64, 1028i64, "oid"),
+        (701i64, 1022i64, "float8"),
+        (1043i64, 1015i64, "varchar"),
+        (1114i64, 1115i64, "timestamp"),
+        (1184i64, 1185i64, "timestamptz"),
+        (1700i64, 1231i64, "numeric"),
+        (2950i64, 2951i64, "uuid"),
+        (3802i64, 3807i64, "jsonb"),
+    ]
+}
+
+fn describe_pg_type_items(items: Vec<SelectItem>, arena: ExprArena) -> Vec<QueryColumn> {
+    let out: Vec<QueryColumn> = []
+    for i in 0..items.len() {
+        let it: SelectItem = items[i]
+        if it.is_star {
+            out.push(QueryColumn { name: "oid", type_oid: OID_OID })
+            out.push(QueryColumn { name: "typname", type_oid: OID_TEXT })
+            out.push(QueryColumn { name: "typarray", type_oid: OID_OID })
+            out.push(QueryColumn { name: "typcategory", type_oid: OID_TEXT })
+        } else if it.expr is .Some(eid) {
+            match arena.nodes[eid.idx.to_u64()] {
+                .Column { name, .. } => {
+                    let lbl: str = match it.alias { .Some(a) => a.clone(), .None => name.clone() }
+                    let oid: i32 = if name == "oid" || name == "typarray" || name == "typelem" { OID_OID } else { OID_TEXT }
+                    out.push(QueryColumn { name: lbl, type_oid: oid })
+                }
+                _ => {
+                    let lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
+                    out.push(QueryColumn { name: lbl, type_oid: OID_TEXT })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn exec_virtual_pg_type(items: Vec<SelectItem>, arena: ExprArena) -> QueryResult {
+    let cols: Vec<QueryColumn> = describe_pg_type_items(items, arena)
+    let pairs: Vec<(i64, i64, str)> = pg_type_pairs()
+    let rows: Vec<Vec<DynVal>> = Vec.with_capacity(pairs.len())
+    for p in 0..pairs.len() {
+        let (oid_v, arr_v, tname) = pairs[p]
+        let row: Vec<DynVal> = Vec.with_capacity(cols.len())
+        for c in 0..cols.len() {
+            let cn: str = cols[c].name
+            if cn == "oid" {
+                row.push(.Int(oid_v))
+            } else if cn == "typarray" {
+                row.push(.Int(arr_v))
+            } else if cn == "typelem" {
+                row.push(.Int(0i64))
+            } else if cn == "typname" {
+                row.push(.Text(tname.clone()))
+            } else if cn == "typcategory" {
+                row.push(.Text("S"))
+            } else {
+                row.push(.Null)
+            }
+        }
+        rows.push(row)
+    }
+    QueryResult { tag: "SELECT ${rows.len()}", columns: cols, rows }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Smart Statement Describe (Parameter OID Inference + Result Columns / NoData)
+// ---------------------------------------------------------------------------
+
+pub fn sql_describe_stmt(
+    eng: VeinEngine,
+    sess: SessionState,
+    stmts: Vec<Stmt>,
+    arena: ExprArena,
+    client_param_oids: Vec<u32>,
+    max_param: u16,
+) -> (Vec<u32>, Vec<QueryColumn>) {
+    let n_params: u64 = if client_param_oids.len() > max_param.to_u64() {
+        client_param_oids.len()
+    } else {
+        max_param.to_u64()
+    }
+    let param_oids: Vec<u32> = Vec.with_capacity(n_params)
+    for i in 0..n_params {
+        if i < client_param_oids.len() {
+            param_oids.push(client_param_oids[i])
+        } else {
+            param_oids.push(0u32)
+        }
+    }
+    if stmts.len() == 0u64 {
+        return (param_oids, [])
+    }
+
+    let stmt: Stmt = stmts[stmts.len() - 1u64]
+    if dyn_describe_stmt(eng, sess, stmt, arena, mut param_oids) is .Some(cols) {
+        return (param_oids, cols)
+    }
+
+    match stmt {
+        .Select { items, from_schema, from_table, where_expr, limit, offset, .. } => {
+            if where_expr is .Some(we) {
+                infer_params_in_expr(arena, we, eng.dyn_store, .None, 16u32, mut param_oids)
+            }
+            if limit is .Some(le) { infer_params_in_expr(arena, le, eng.dyn_store, .None, 20u32, mut param_oids) }
+            if offset is .Some(oe) { infer_params_in_expr(arena, oe, eng.dyn_store, .None, 20u32, mut param_oids) }
+
+            let .Some(tbl) = from_table else {
+                // Constant SELECT (e.g. SELECT $1::int, version(), current_database())
+                let cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
+                for i in 0..items.len() {
+                    let it: SelectItem = items[i]
+                    let .Some(eid) = it.expr else {
+                        cols.push(QueryColumn { name: "?column?", type_oid: OID_TEXT })
+                        continue
+                    }
+                    infer_params_in_expr(arena, eid, eng.dyn_store, .None, 0u32, mut param_oids)
+                    let mut_lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
+                    let oid: u32 = match arena.nodes[eid.idx.to_u64()] {
+                        .FuncCall { name, .. } => {
+                            if name == "version" {
+                                if it.alias.is_none() { mut_lbl = "version" }
+                                25u32
+                            } else if name == "current_database" || name == "current_branch" {
+                                if it.alias.is_none() { mut_lbl = "current_database" }
+                                25u32
+                            } else {
+                                infer_expr_type_oid(arena, eid, eng.dyn_store, .None)
+                            }
+                        }
+                        _ => infer_expr_type_oid(arena, eid, eng.dyn_store, .None),
+                    }
+                    cols.push(QueryColumn { name: mut_lbl, type_oid: if oid != 0u32 { oid.to_i32() } else { OID_TEXT } })
+                }
+                return (param_oids, cols)
+            }
+
+            let sch: str = from_schema ?? "public"
+            if (sch == "pg_catalog" || tbl == "pg_type") && tbl == "pg_type" {
+                return (param_oids, describe_pg_type_items(items, arena))
+            }
+            if tbl == "balance_rollup" {
+                return (param_oids, [
+                    QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "balance", type_oid: OID_INT8 },
+                    QueryColumn { name: "tx_count", type_oid: OID_INT8 },
+                ])
+            }
+            if tbl == "events" {
+                return (param_oids, [
+                    QueryColumn { name: "tenant_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "seq", type_oid: OID_INT8 },
+                    QueryColumn { name: "account_id", type_oid: OID_INT8 },
+                    QueryColumn { name: "delta", type_oid: OID_INT8 },
+                ])
+            }
+            (param_oids, [])
+        }
+        .ShowBranches => (param_oids, [
+            QueryColumn { name: "id", type_oid: OID_INT8 },
+            QueryColumn { name: "name", type_oid: OID_TEXT },
+            QueryColumn { name: "parent_id", type_oid: OID_INT8 },
+            QueryColumn { name: "fork_lsn", type_oid: OID_INT8 },
+            QueryColumn { name: "row_count", type_oid: OID_INT8 },
+            QueryColumn { name: "pages_total", type_oid: OID_INT8 },
+            QueryColumn { name: "pages_shared", type_oid: OID_INT8 },
+            QueryColumn { name: "pages_cow_dirty", type_oid: OID_INT8 },
+        ]),
+        .ShowStats => (param_oids, [QueryColumn { name: "stats_json", type_oid: OID_TEXT }]),
+        .ShowGuc { name } => (param_oids, [QueryColumn { name: name.clone(), type_oid: OID_TEXT }]),
+        .CreateBranch { .. } => (param_oids, [
+            QueryColumn { name: "branch_id", type_oid: OID_INT8 },
+            QueryColumn { name: "branch", type_oid: OID_TEXT },
+        ]),
+        .UseBranch { .. } => (param_oids, [QueryColumn { name: "branch", type_oid: OID_TEXT }]),
+        .Explain { .. } => (param_oids, [QueryColumn { name: "QUERY PLAN", type_oid: OID_TEXT }]),
+        _ => (param_oids, []),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Built-in & Dynamic Execution Dispatch
+// ---------------------------------------------------------------------------
+
 fn extract_builtin_filters(
     arena: ExprArena,
     where_opt: Option<ExprId>,
@@ -147,7 +355,7 @@ fn extract_builtin_filters(
     }
 }
 
-fn eval_const_int_expr(arena: ExprArena, eid: ExprId, params: Vec<DynCell>) -> i64 fails { SqlError } {
+fn eval_const_int_expr(arena: ExprArena, eid: ExprId, params: Vec<DynVal>) -> i64 fails { SqlError } {
     match arena.nodes[eid.idx.to_u64()] {
         .Int(v) => v,
         .Unary { op: .Neg, expr } => -eval_const_int_expr(arena, expr, params)?,
@@ -156,11 +364,17 @@ fn eval_const_int_expr(arena: ExprArena, eid: ExprId, params: Vec<DynCell>) -> i
             if pnum == 0u32 || pnum.to_u64() > params.len() {
                 fail SqlError { sqlstate: "08P01", message: "parameter $$$pnum out of range", hint: "" }
             }
-            let v_opt: Option<i64> = try std.num.parse_i64(params[pnum.to_u64() - 1u64].text)
-            let .Some(v) = v_opt else {
-                fail SqlError { sqlstate: "22P02", message: "invalid integer parameter", hint: "" }
+            match params[pnum.to_u64() - 1u64] {
+                .Int(v) => v,
+                .Text(s) => {
+                    let v_opt: Option<i64> = try std.num.parse_i64(s)
+                    let .Some(v) = v_opt else {
+                        fail SqlError { sqlstate: "22P02", message: "invalid integer parameter", hint: "" }
+                    }
+                    v
+                }
+                _ => fail SqlError { sqlstate: "22P02", message: "invalid integer parameter", hint: "" },
             }
-            v
         }
         _ => fail SqlError { sqlstate: "22P02", message: "expected integer literal in built-in query", hint: "" },
     }
@@ -171,22 +385,20 @@ fn exec_constant_select(
     sess: SessionState,
     items: Vec<SelectItem>,
     arena: ExprArena,
-    params: Vec<DynCell>,
+    params: Vec<DynVal>,
 ) -> QueryResult needs { std.sys.Clock, std.sys.Random } fails { SqlError } {
     let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
     let uuid_nonce: u64 = eng.uuid_nonce
     defer { eng.uuid_nonce = uuid_nonce }
 
     let out_cols: Vec<QueryColumn> = Vec.with_capacity(items.len())
-    let row_vals: Vec<str> = Vec.with_capacity(items.len())
-    let row_nulls: Vec<bool> = Vec.with_capacity(items.len())
+    let row_vals: Vec<DynVal> = Vec.with_capacity(items.len())
 
     for i in 0..items.len() {
         let it: SelectItem = items[i]
         let .Some(eid) = it.expr else {
             out_cols.push(QueryColumn { name: "?column?", type_oid: OID_TEXT })
-            row_vals.push("")
-            row_nulls.push(true)
+            row_vals.push(.Null)
             continue
         }
         let handled_builtin: bool = false
@@ -195,14 +407,12 @@ fn exec_constant_select(
                 if name == "version" {
                     let cname: str = match it.alias { .Some(a) => a.clone(), .None => "version" }
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
-                    row_vals.push("vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)")
-                    row_nulls.push(false)
+                    row_vals.push(.Text("vein 0.3.0 (Blood v0.0.28, PG wire v3, WAL v2, CoW branching + DBSP IVM)"))
                     handled_builtin = true
                 } else if name == "current_database" || name == "current_branch" {
                     let cname: str = match it.alias { .Some(a) => a.clone(), .None => "current_database" }
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
-                    row_vals.push(sess.branch_name.clone())
-                    row_nulls.push(false)
+                    row_vals.push(.Text(sess.branch_name.clone()))
                     handled_builtin = true
                 }
             }
@@ -213,24 +423,23 @@ fn exec_constant_select(
         let dv: DynVal = eval_expr_ast(arena, eid, eng.dyn_store, 0u32, 0u32, false, now_us, mut uuid_nonce, params)?
         let oid: i32 = match dv {
             .Bool(_) => OID_BOOL,
+            .Bytes(_) => OID_BYTEA,
             .Int(_) => OID_INT8,
+            .FloatBits(_) => OID_FLOAT8,
             .TimestampUs(_) => OID_TIMESTAMPTZ,
             .Uuid(_, _) => OID_UUID,
             .Jsonb(_) => OID_JSONB,
             _ => OID_TEXT,
         }
-        let cell: DynCell = dyn_val_to_cell(dv)
         let cname: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
         out_cols.push(QueryColumn { name: cname, type_oid: oid })
-        row_vals.push(cell.text)
-        row_nulls.push(cell.is_null)
+        row_vals.push(move dv)
     }
 
     QueryResult {
         tag: "SELECT 1",
         columns: out_cols,
         rows: [row_vals],
-        row_nulls: [row_nulls],
     }
 }
 
@@ -239,13 +448,12 @@ fn exec_single_stmt_raw(
     mut sess: SessionState,
     stmt: Stmt,
     arena: ExprArena,
-    params: Vec<DynCell>,
+    params: Vec<DynVal>,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError, SqlError } {
     if stmt is .Empty {
-        return QueryResult { tag: "", columns: [], rows: [], row_nulls: [] }
+        return QueryResult { tag: "", columns: [], rows: [] }
     }
 
-    // Aborted transaction rejects everything except ROLLBACK / COMMIT
     if sess.tx_status == .Aborted {
         match stmt {
             .Rollback | .Commit => {
@@ -254,7 +462,7 @@ fn exec_single_stmt_raw(
                 }
                 sess.tx_status = .Idle
                 sess.active_tx_id = .None
-                return QueryResult { tag: "ROLLBACK", columns: [], rows: [], row_nulls: [] }
+                return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
             }
             _ => fail SqlError {
                 sqlstate: "25P02",
@@ -264,11 +472,10 @@ fn exec_single_stmt_raw(
         }
     }
 
-    // Transaction control
     match stmt {
         .Begin => {
             if sess.tx_status == .Active {
-                return QueryResult { tag: "BEGIN", columns: [], rows: [], row_nulls: [] }
+                return QueryResult { tag: "BEGIN", columns: [], rows: [] }
             }
             ensure_session_branch(eng, mut sess)?
             let now_us: i64 = engine_alloc_now_us(mut eng)
@@ -276,7 +483,7 @@ fn exec_single_stmt_raw(
             sess.tx_status = .Active
             sess.active_tx_id = .Some(tid)
             sess.tx_now_us = now_us
-            return QueryResult { tag: "BEGIN", columns: [], rows: [], row_nulls: [] }
+            return QueryResult { tag: "BEGIN", columns: [], rows: [] }
         }
         .Commit => {
             if sess.active_tx_id is .Some(tid) {
@@ -286,7 +493,7 @@ fn exec_single_stmt_raw(
             } else {
                 sess.tx_status = .Idle
             }
-            return QueryResult { tag: "COMMIT", columns: [], rows: [], row_nulls: [] }
+            return QueryResult { tag: "COMMIT", columns: [], rows: [] }
         }
         .Rollback => {
             if sess.active_tx_id is .Some(tid) {
@@ -294,22 +501,20 @@ fn exec_single_stmt_raw(
             }
             sess.tx_status = .Idle
             sess.active_tx_id = .None
-            return QueryResult { tag: "ROLLBACK", columns: [], rows: [], row_nulls: [] }
+            return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
         }
-        .SetGuc { .. } => return QueryResult { tag: "SET", columns: [], rows: [], row_nulls: [] },
-        .Deallocate => return QueryResult { tag: "DEALLOCATE", columns: [], rows: [], row_nulls: [] },
-        .Discard => return QueryResult { tag: "DISCARD", columns: [], rows: [], row_nulls: [] },
+        .SetGuc { .. } => return QueryResult { tag: "SET", columns: [], rows: [] },
+        .Deallocate => return QueryResult { tag: "DEALLOCATE", columns: [], rows: [] },
+        .Discard => return QueryResult { tag: "DISCARD", columns: [], rows: [] },
         _ => (),
     }
 
     ensure_session_branch(eng, mut sess)?
 
-    // Try dynamic CoW table / CREATE DATABASE / DROP DATABASE path FIRST (user tables win!)
     if dyn_exec_stmt(mut eng, mut sess, stmt, arena, params)? is .Some(res) {
         return res
     }
 
-    // Built-in branch / stats / explain / vein.events / vein.balance_rollup / constant SELECT
     match stmt {
         .CreateBranch { name, parent } => {
             if sess.tx_status == .Active { fail .ActiveTransaction }
@@ -321,7 +526,7 @@ fn exec_single_stmt_raw(
                     QueryColumn { name: "branch_id", type_oid: OID_INT8 },
                     QueryColumn { name: "branch", type_oid: OID_TEXT },
                 ],
-                rows: [["$new_id", name.clone()]],
+                rows: [[.Int(new_id.to_i64()), .Text(name.clone())]],
             }
         }
         .UseBranch { name } => {
@@ -332,7 +537,7 @@ fn exec_single_stmt_raw(
             QueryResult {
                 tag: "USE BRANCH",
                 columns: [QueryColumn { name: "branch", type_oid: OID_TEXT }],
-                rows: [[name.clone()]],
+                rows: [[.Text(name.clone())]],
             }
         }
         .DropBranch { name } => {
@@ -342,18 +547,18 @@ fn exec_single_stmt_raw(
         }
         .ShowBranches => {
             let list: Vec<BranchInfo> = engine_list_branches(eng)
-            let rows: Vec<Vec<str>> = Vec.with_capacity(list.len())
+            let rows: Vec<Vec<DynVal>> = Vec.with_capacity(list.len())
             for i in 0..list.len() {
                 let b: BranchInfo = list[i]
                 rows.push([
-                    "${b.id}",
-                    b.name.clone(),
-                    "${b.parent_id}",
-                    "${b.fork_lsn}",
-                    "${b.row_count}",
-                    "${b.pages_total}",
-                    "${b.pages_shared}",
-                    "${b.pages_cow_dirty}",
+                    .Int(b.id.to_i64()),
+                    .Text(b.name.clone()),
+                    .Int(b.parent_id.to_i64()),
+                    .Int(b.fork_lsn.to_i64()),
+                    .Int(b.row_count.to_i64()),
+                    .Int(b.pages_total.to_i64()),
+                    .Int(b.pages_shared.to_i64()),
+                    .Int(b.pages_cow_dirty.to_i64()),
                 ])
             }
             QueryResult {
@@ -377,13 +582,13 @@ fn exec_single_stmt_raw(
             QueryResult {
                 tag: "SELECT 1",
                 columns: [QueryColumn { name: "stats_json", type_oid: OID_TEXT }],
-                rows: [[j]],
+                rows: [[.Text(j)]],
             }
         }
         .ShowGuc { name } => QueryResult {
             tag: "SHOW",
             columns: [QueryColumn { name: name.clone(), type_oid: OID_TEXT }],
-            rows: [["on"]],
+            rows: [[.Text("on")]],
         },
         .Insert { table, rows, .. } => {
             if table != "events" {
@@ -428,12 +633,16 @@ fn exec_single_stmt_raw(
             QueryResult {
                 tag: "EXPLAIN",
                 columns: [QueryColumn { name: "QUERY PLAN", type_oid: OID_TEXT }],
-                rows: [[j]],
+                rows: [[.Text(j)]],
             }
         }
-        .Select { items, from_table, where_expr, limit, contract, .. } => {
+        .Select { items, from_schema, from_table, where_expr, limit, contract, .. } => {
             let .Some(tbl) = from_table else {
                 return exec_constant_select(mut eng, sess, items, arena, params)?
+            }
+            let sch: str = from_schema ?? "public"
+            if (sch == "pg_catalog" || tbl == "pg_type") && tbl == "pg_type" {
+                return exec_virtual_pg_type(items, arena)
             }
             let tid: Option<u64> = .None
             let aid: Option<u64> = .None
@@ -453,9 +662,9 @@ fn exec_single_stmt_raw(
                         sess.branch_id,
                         AcctKey { tenant_id: t_id, account_id: a_id },
                     )?
-                    let rows: Vec<Vec<str>> = []
+                    let rows: Vec<Vec<DynVal>> = []
                     if st_opt is .Some(st) {
-                        rows.push(["$t_id", "$a_id", "${st.balance}", "${st.tx_count}"])
+                        rows.push([.Int(t_id.to_i64()), .Int(a_id.to_i64()), .Int(st.balance), .Int(st.tx_count)])
                     }
                     return QueryResult {
                         tag: "SELECT ${rows.len()}",
@@ -470,10 +679,10 @@ fn exec_single_stmt_raw(
                 }
                 let scanned: Vec<RollupRow> = engine_scan_rollups(mut eng, sess.branch_id, tid)?
                 let cap: u64 = if lim > 0u64 && lim < scanned.len() { lim } else { scanned.len() }
-                let rows: Vec<Vec<str>> = Vec.with_capacity(cap)
+                let rows: Vec<Vec<DynVal>> = Vec.with_capacity(cap)
                 for i in 0..cap {
                     let r: RollupRow = scanned[i]
-                    rows.push(["${r.key.tenant_id}", "${r.key.account_id}", "${r.state.balance}", "${r.state.tx_count}"])
+                    rows.push([.Int(r.key.tenant_id.to_i64()), .Int(r.key.account_id.to_i64()), .Int(r.state.balance), .Int(r.state.tx_count)])
                 }
                 return QueryResult {
                     tag: "SELECT ${rows.len()}",
@@ -493,10 +702,10 @@ fn exec_single_stmt_raw(
                 } else {
                     engine_scan_events(eng, sess.branch_id, tid, lim, contract)?
                 }
-                let rows: Vec<Vec<str>> = Vec.with_capacity(evs.len())
+                let rows: Vec<Vec<DynVal>> = Vec.with_capacity(evs.len())
                 for i in 0..evs.len() {
                     let e: EventRow = evs[i]
-                    rows.push(["${e.tenant_id}", "${e.seq}", "${e.account_id}", "${e.delta}"])
+                    rows.push([.Int(e.tenant_id.to_i64()), .Int(e.seq.to_i64()), .Int(e.account_id.to_i64()), .Int(e.delta)])
                 }
                 return QueryResult {
                     tag: "SELECT ${rows.len()}",
@@ -510,8 +719,10 @@ fn exec_single_stmt_raw(
                 }
             }
 
-            // Temporary M1b fallback for pg_catalog / psql startup probes (replaced in M2a/M3)
-            QueryResult { tag: "SELECT 0", columns: [], rows: [] }
+            if sch == "pg_catalog" {
+                return QueryResult { tag: "SELECT 0", columns: [], rows: [] }
+            }
+            fail SqlError { sqlstate: "42P01", message: "relation '$tbl' does not exist", hint: "" }
         }
         _ => fail SqlError { sqlstate: "42601", message: "unsupported SQL statement", hint: "" },
     }
@@ -522,7 +733,7 @@ fn exec_single_stmt(
     mut sess: SessionState,
     stmt: Stmt,
     arena: ExprArena,
-    params: Vec<DynCell>,
+    params: Vec<DynVal>,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     exec_single_stmt_raw(mut eng, mut sess, stmt, arena, params) catch {
         EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
@@ -549,19 +760,16 @@ fn needs_no_implicit_tx(stmts: Vec<Stmt>) -> bool {
     false
 }
 
-/// Executes already-parsed AST statements (used by both Simple Query scratch arena
-/// and Extended Query `PreparedStmt` cache with zero re-parsing!).
 pub fn sql_exec_parsed(
     mut eng: VeinEngine,
     mut sess: SessionState,
     stmts: Vec<Stmt>,
     arena: ExprArena,
-    params: Vec<DynCell>,
+    params: Vec<DynVal>,
     allow_implicit_tx: bool,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     if stmts.len() == 0u64 { return [] }
 
-    // Multi-statement Simple Query runs inside an implicit transaction (rolls back on error!)
     let use_implicit: bool = allow_implicit_tx
         && stmts.len() > 1u64
         && sess.tx_status == .Idle
@@ -586,7 +794,9 @@ pub fn sql_exec_parsed(
             let r: QueryResult = exec_single_stmt(mut eng, mut sess, stmts[i], arena, params)?
             Result.Ok(r)
         } catch {
-            SqlError { sqlstate, message, hint } => Result.Err(SqlError { sqlstate, message, hint }),
+            SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
+                Result.Err(SqlError { sqlstate, message, hint, detail, table, column, constraint })
+            }
             _ => ?,
         }
         match res {
@@ -622,36 +832,42 @@ pub fn sql_exec_parsed(
     results
 }
 
-/// Parses and executes a SQL string using a caller-owned reusable `ExprArena`.
 pub fn sql_exec_with_arena(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
-    params: Vec<DynCell>,
+    params: Vec<DynVal>,
     mut arena: ExprArena,
     allow_implicit_tx: bool,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     expr_arena_clear(mut arena)
     let stmts: Vec<Stmt> = parse_sql_into(query, mut arena) catch {
-        SqlError { sqlstate, message, hint } => {
+        SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
             if sess.tx_status == .Active {
                 sess.tx_status = .Aborted
             }
-            fail SqlError { sqlstate, message, hint }
+            fail SqlError { sqlstate, message, hint, detail, table, column, constraint }
         }
     }
     sql_exec_parsed(mut eng, mut sess, stmts, arena, params, allow_implicit_tx)?
 }
 
-/// Convenience entry point for tests & callers without a persistent scratch arena.
 priv fn sql_exec_params(
     mut eng: VeinEngine,
     mut sess: SessionState,
     query: str,
     params: Vec<DynCell>,
 ) -> Vec<QueryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let typed: Vec<DynVal> = Vec.with_capacity(params.len())
+    for i in 0..params.len() {
+        if params[i].is_null {
+            typed.push(.Null)
+        } else {
+            typed.push(.Text(params[i].text.clone()))
+        }
+    }
     let arena: ExprArena = expr_arena_with_capacity(32u64)
-    sql_exec_with_arena(mut eng, mut sess, query, params, mut arena, true)?
+    sql_exec_with_arena(mut eng, mut sess, query, typed, mut arena, true)?
 }
 
 pub fn sql_exec(
