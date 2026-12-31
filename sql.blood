@@ -535,8 +535,50 @@ pub fn sql_describe_stmt(
         ]),
         .UseBranch { .. } => (param_oids, [QueryColumn { name: "branch", type_oid: OID_TEXT }]),
         .Explain { .. } => (param_oids, [QueryColumn { name: "QUERY PLAN", type_oid: OID_TEXT }]),
-        .WithCte { main_sql, .. } => {
-            if (try parse_sql(main_sql)) is .Ok(ps) {
+        .WithCte { ctes, main_sql, .. } => {
+            let cte_names: Vec<str> = []
+            let cte_vts: Vec<VirtualTable> = []
+            for ci in 0..ctes.len() {
+                let cdef: CteDef = ctes[ci]
+                if (try parse_sql(cdef.body_sql)) is .Ok(cps) && cps.stmts.len() > 0u64 {
+                    let c_cols: Vec<QueryColumn> = match dyn_describe_stmt_with_vtables(
+                        eng, sess, cps.stmts[0u64], cps.arena, mut param_oids,
+                        cte_names.view_of(), cte_vts.view_of(),
+                    ) {
+                        .Some(cs) => cs,
+                        .None => [],
+                    }
+                    let vcols: Vec<DynColDef> = Vec.with_capacity(c_cols.len())
+                    let vmap: Map<str, u16> = Map.new()
+                    for k in 0..c_cols.len() {
+                        let cname: str = if k < cdef.col_aliases.len() {
+                            cdef.col_aliases[k].clone()
+                        } else {
+                            c_cols[k].name.clone()
+                        }
+                        vmap.insert(std.text.ascii_lower_str(cname), k.to_u16())
+                        vcols.push(DynColDef {
+                            attnum: (k + 1u64).to_u16(),
+                            name: cname,
+                            type_oid: c_cols[k].type_oid.to_u32(),
+                            not_null: false,
+                            is_pk: false,
+                            default_kind: DEF_NONE,
+                            default_lit: "",
+                            missing_val: .Null,
+                        })
+                    }
+                    cte_names.push(std.text.ascii_lower_str(cdef.name))
+                    cte_vts.push(VirtualTable { cols: vcols, col_by_name: vmap, rows: [] })
+                }
+            }
+            if (try parse_sql(main_sql)) is .Ok(ps) && ps.stmts.len() > 0u64 {
+                if dyn_describe_stmt_with_vtables(
+                    eng, sess, ps.stmts[0u64], ps.arena, mut param_oids,
+                    cte_names.view_of(), cte_vts.view_of(),
+                ) is .Some(m_cols) {
+                    return (param_oids, m_cols)
+                }
                 let (p_oids, m_cols) = sql_describe_stmt(eng, sess, ps.stmts, ps.arena, client_param_oids, max_param)
                 return (p_oids, m_cols)
             }

@@ -581,6 +581,7 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_stat_user_tables"
         || lo == "pg_am"
         || lo == "pg_sequences"
+        || lo == "pg_roles"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -1131,6 +1132,7 @@ pub fn build_pg_catalog_scratch(
                 vcol(7u16, "conkey", 1005u32),
                 vcol(8u16, "confkey", 1005u32),
                 vcol(9u16, "convalidated", 16u32),
+                vcol(10u16, "conindid", 26u32),
             ])
             if populate_rows {
                 let con_oid: i64 = 60000i64
@@ -1141,6 +1143,7 @@ pub fn build_pg_catalog_scratch(
                     for ix in 0..sch.indexes.len() {
                         let idf: DynIndexDef = sch.indexes[ix]
                         if idf.is_pk || idf.is_unique {
+                            let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
                             let ckey: Vec<DynVal> = Vec.with_capacity(idf.col_attnums.len())
                             for a in 0..idf.col_attnums.len() { ckey.push(.Int(idf.col_attnums[a].to_i64())) }
                             vrow_push(mut scratch, mut sref, toid, [
@@ -1153,6 +1156,7 @@ pub fn build_pg_catalog_scratch(
                                 .Array(move ckey),
                                 .Null,
                                 .Bool(true),
+                                .Int(idx_oid),
                             ])
                             con_oid += 1i64
                         }
@@ -1168,6 +1172,7 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Null,
                             .Bool(true),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1189,6 +1194,7 @@ pub fn build_pg_catalog_scratch(
                             .Array(move ckey),
                             .Null,
                             .Bool(true),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1208,6 +1214,7 @@ pub fn build_pg_catalog_scratch(
                             .Array(move ckey),
                             .Null,
                             .Bool(true),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1314,6 +1321,9 @@ pub fn build_pg_catalog_scratch(
                 vcol(3u16, "relname", 25u32),
                 vcol(4u16, "n_live_tup", 20u32),
                 vcol(5u16, "n_dead_tup", 20u32),
+                vcol(6u16, "n_tup_ins", 20u32),
+                vcol(7u16, "n_tup_upd", 20u32),
+                vcol(8u16, "n_tup_del", 20u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1325,8 +1335,38 @@ pub fn build_pg_catalog_scratch(
                         .Text(sch.table_name.clone()),
                         .Int(ts.live_rows.to_i64()),
                         .Int(0i64),
+                        .Int(0i64),
+                        .Int(0i64),
+                        .Int(0i64),
                     ])
                 }
+            }
+        } else if tname == "pg_roles" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12111u32, "pg_roles", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "rolname", 25u32),
+                vcol(3u16, "rolsuper", 16u32),
+                vcol(4u16, "rolinherit", 16u32),
+                vcol(5u16, "rolcreaterole", 16u32),
+                vcol(6u16, "rolcreatedb", 16u32),
+                vcol(7u16, "rolcanlogin", 16u32),
+                vcol(8u16, "rolreplication", 16u32),
+                vcol(9u16, "rolbypassrls", 16u32),
+                vcol(10u16, "rolconnlimit", 23u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [
+                    .Int(10i64),
+                    .Text("postgres"),
+                    .Bool(true),
+                    .Bool(true),
+                    .Bool(true),
+                    .Bool(true),
+                    .Bool(true),
+                    .Bool(true),
+                    .Bool(true),
+                    .Int(-1i64),
+                ])
             }
         } else if tname == "schemata" {
             let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12104u32, "schemata", [
@@ -1377,6 +1417,8 @@ pub fn build_pg_catalog_scratch(
                 vcol(10u16, "character_maximum_length", 23u32),
                 vcol(11u16, "numeric_precision", 23u32),
                 vcol(12u16, "numeric_scale", 23u32),
+                vcol(13u16, "datetime_precision", 23u32),
+                vcol(14u16, "is_identity", 25u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1400,6 +1442,8 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Null,
                             .Null,
+                            .Null,
+                            .Text(if col.identity_seq.len() > 0u64 { "YES" } else { "NO" }),
                         ])
                     }
                 }

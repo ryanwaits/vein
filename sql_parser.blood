@@ -1447,7 +1447,13 @@ fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableCo
             []
         }
         let on_delete: u8 = p_parse_fk_on_delete(mut p)
-        let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_fkey" }
+        let nm: str = if cname.len() > 0u64 {
+            cname
+        } else if cols.len() > 0u64 {
+            "${table_name}_${cols[0u64]}_fkey"
+        } else {
+            "${table_name}_fkey"
+        }
         return .Some(.ForeignKey { name: nm, cols, ref_schema, ref_table, ref_cols, on_delete })
     }
     if p_eat_kw(mut p, "exclude") {
@@ -2129,8 +2135,86 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         fail syn_err("unsupported DROP statement")
     }
 
-    // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER TABLE (multi-action!)
+    if p_eat_kw(mut p, "truncate") {
+        let _ = p_eat_kw(mut p, "table")
+        let tables: Vec<(str, str)> = []
+        while true {
+            let _ = p_eat_kw(mut p, "only")
+            let (sch, tbl) = p_parse_table_name(mut p)?
+            tables.push((sch, tbl))
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        let restart_identity: bool = false
+        let cascade: bool = false
+        while true {
+            if p_eat_kw(mut p, "restart") {
+                let _ = p_eat_kw(mut p, "identity")
+                restart_identity = true
+            } else if p_eat_kw(mut p, "continue") {
+                let _ = p_eat_kw(mut p, "identity")
+                restart_identity = false
+            } else if p_eat_kw(mut p, "cascade") {
+                cascade = true
+            } else if p_eat_kw(mut p, "restrict") {
+                cascade = false
+            } else {
+                break
+            }
+        }
+        return .Truncate { tables, restart_identity, cascade }
+    }
+
+    // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER SEQUENCE / ALTER TABLE (multi-action!)
     if p_eat_kw(mut p, "alter") {
+        if p_eat_kw(mut p, "sequence") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let (schema, name) = p_parse_table_name(mut p)?
+            let restart_val: Option<i64> = .None
+            let restart_default: bool = false
+            let step: Option<i64> = .None
+            while p_peek(p).kind != .Eof && p_peek(p).kind != .Semi {
+                if p_eat_kw(mut p, "restart") {
+                    let _ = p_eat_kw(mut p, "with")
+                    if p_peek(p).kind == .IntLit || p_peek(p).kind == .Minus {
+                        let neg: bool = p_eat_kind(mut p, .Minus)
+                        let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, p_peek(p)))).ok() ?? 1i64
+                        p.pos += 1u64
+                        restart_val = .Some(if neg { -v } else { v })
+                    } else {
+                        restart_default = true
+                    }
+                } else if p_eat_kw(mut p, "increment") {
+                    let _ = p_eat_kw(mut p, "by")
+                    let neg: bool = p_eat_kind(mut p, .Minus)
+                    let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, p_peek(p)))).ok() ?? 1i64
+                    p.pos += 1u64
+                    step = .Some(if neg { -v } else { v })
+                } else if p_eat_kw(mut p, "minvalue") || p_eat_kw(mut p, "maxvalue") || p_eat_kw(mut p, "cache") {
+                    let _ = p_eat_kind(mut p, .Minus)
+                    if p_peek(p).kind != .Eof && p_peek(p).kind != .Semi { p.pos += 1u64 }
+                } else if p_eat_kw(mut p, "start") {
+                    let _ = p_eat_kw(mut p, "with")
+                    let _ = p_eat_kind(mut p, .Minus)
+                    if p_peek(p).kind != .Eof && p_peek(p).kind != .Semi { p.pos += 1u64 }
+                } else if p_eat_kw(mut p, "no") {
+                    if p_peek(p).kind != .Eof && p_peek(p).kind != .Semi { p.pos += 1u64 }
+                } else if p_eat_kw(mut p, "cycle") {
+                    // no-op
+                } else if p_eat_kw(mut p, "owned") {
+                    let _ = p_eat_kw(mut p, "by")
+                    if !p_eat_kw(mut p, "none") {
+                        let _ = p_expect_ident(mut p)?
+                        while p_eat_kind(mut p, .Dot) { let _ = p_expect_ident(mut p)? }
+                    }
+                } else if p_eat_kw(mut p, "as") {
+                    if p_peek(p).kind != .Eof && p_peek(p).kind != .Semi { p.pos += 1u64 }
+                } else {
+                    break
+                }
+            }
+            return .AlterSequence { if_exists, schema, name, restart_val, restart_default, step }
+        }
         if p_eat_kw(mut p, "schema") {
             let old_name: str = p_expect_ident(mut p)?
             p_expect_kw(mut p, "rename")?

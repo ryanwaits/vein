@@ -1784,6 +1784,16 @@ fn eval_expr_ctx_vt(
                     return .Int(dyn_val_to_cell(a).text.len().to_i64())
                 }
             }
+            if name == "nextval" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let qn: str = dyn_seq_key(dyn_val_to_cell(a).text.trim())
+                let .Some(sq) = dyn_store_seq_get(ds, vis_ref, qn) else {
+                    fail SqlError { sqlstate: "42P01", message: "relation \"${dyn_val_to_cell(a).text}\" does not exist", hint: "" }
+                }
+                let nv: i64 = if sq.is_called { sq.current_val + sq.step } else { sq.current_val }
+                return .Int(nv)
+            }
             fail SqlError { sqlstate: "42883", message: "function $name() does not exist", hint: "" }
         }
         .Case { operand, whens, else_expr } => {
@@ -2678,7 +2688,7 @@ fn infer_multi_expr_oid(arena: ExprArena, eid: ExprId, ds: DynStore, bindings: [
     infer_multi_expr_oid_vt(arena, eid, ds, bindings, [])
 }
 
-fn describe_select_items_multi_vt(
+pub fn describe_select_items_multi_vt(
     ds: DynStore,
     bindings: [JoinBinding],
     vtables: [VirtualTable],
@@ -2908,7 +2918,7 @@ pub fn describe_subquery_params(
     }
 }
 
-fn empty_table_state() -> TableState {
+pub fn empty_table_state() -> TableState {
     TableState {
         table_oid: 0u32,
         schema_id: 0u32,
@@ -3286,6 +3296,29 @@ fn resolve_positional_expr(arena: ExprArena, eid: ExprId, items: [SelectItem]) -
                         }
                     }
                 }
+            }
+            // Also resolve unqualified ORDER BY / GROUP BY names against unaliased SELECT output columns
+            // (standard PostgreSQL rule: `SELECT c.block_height ... ORDER BY block_height` is unambiguous).
+            let matched: Option<ExprId> = .None
+            let match_count: u64 = 0u64
+            for i in 0..items.len {
+                if items[i].alias.is_none() {
+                    if items[i].expr is .Some(target_eid) {
+                        let inner: ExprId = match arena.nodes[target_eid.idx.to_u64()] {
+                            .Cast { expr, .. } => expr,
+                            _ => target_eid,
+                        }
+                        if arena.nodes[inner.idx.to_u64()] is .Column { name: col_n, .. } {
+                            if std.text.ascii_lower_str(col_n) == lo {
+                                matched = .Some(target_eid)
+                                match_count += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            if match_count == 1u64 {
+                if matched is .Some(m) { return m }
             }
             eid
         }

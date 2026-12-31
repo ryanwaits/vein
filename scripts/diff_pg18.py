@@ -287,6 +287,66 @@ def main():
                 # 9. FK ON DELETE CASCADE
                 ("dml.fk_cascade", "DELETE FROM users WHERE id = 1"),
                 ("dml.fk_cascade_verify", "SELECT count(*) FROM orders WHERE user_id = 1"),
+
+                # 10. Multi-CTE Describe + Unqualified ORDER BY Output-Column Resolution
+                ("cte.multi_describe_and_order", """
+                    WITH a AS (SELECT id, user_id, amount FROM orders WHERE id >= 100),
+                         b AS (SELECT id, status FROM orders WHERE id >= 100),
+                         c AS (
+                             SELECT a.id, a.amount, b.status
+                             FROM a INNER JOIN b ON b.id = a.id
+                             ORDER BY id ASC
+                         )
+                    SELECT * FROM c ORDER BY id ASC
+                """),
+
+                # 11. Inline FK auto-naming (<table>_<col>_fkey) + ALTER TABLE DROP/ADD CASCADE
+                ("ddl.fk_autoname_parent", "CREATE TABLE fk_p (id int PRIMARY KEY)"),
+                ("ddl.fk_autoname_child", "CREATE TABLE fk_c (id int PRIMARY KEY, pid int REFERENCES fk_p (id))"),
+                ("ddl.fk_autoname_alter", """
+                    ALTER TABLE fk_c
+                        DROP CONSTRAINT fk_c_pid_fkey,
+                        ADD CONSTRAINT fk_c_pid_fkey FOREIGN KEY (pid) REFERENCES fk_p (id) ON DELETE CASCADE
+                """),
+                ("ddl.fk_autoname_seed", "INSERT INTO fk_p VALUES (1); INSERT INTO fk_c VALUES (10, 1)"),
+                ("ddl.fk_autoname_cascade", "DELETE FROM fk_p WHERE id = 1"),
+                ("ddl.fk_autoname_verify", "SELECT count(*) FROM fk_c"),
+
+                # 12. TRUNCATE CASCADE + ALTER SEQUENCE + nextval() in ON CONFLICT DO UPDATE CASE
+                ("ddl.seq_and_upsert_setup", """
+                    CREATE SEQUENCE v54_seq START 10;
+                    ALTER SEQUENCE v54_seq MAXVALUE 1000 NO CYCLE;
+                    CREATE TABLE v54_items (k text PRIMARY KEY, seq bigint, confirmed boolean NOT NULL);
+                    INSERT INTO v54_items VALUES ('a', NULL, false);
+                """),
+                ("dml.upsert_case_nextval", """
+                    INSERT INTO v54_items VALUES ('a', NULL, true)
+                    ON CONFLICT (k) DO UPDATE SET
+                        confirmed = excluded.confirmed,
+                        seq = CASE WHEN excluded.confirmed AND NOT v54_items.confirmed
+                                   THEN nextval('v54_seq') ELSE v54_items.seq END
+                    RETURNING k, seq, confirmed
+                """),
+                ("ddl.alter_seq_restart", "ALTER SEQUENCE v54_seq RESTART WITH 50; SELECT nextval('v54_seq')"),
+                ("dml.truncate_cascade", "INSERT INTO fk_p VALUES (2); INSERT INTO fk_c VALUES (20, 2); TRUNCATE fk_p CASCADE"),
+                ("dml.truncate_verify", "SELECT count(*) FROM fk_c"),
+
+                # 13. Catalog parity (datetime_precision, is_identity, pg_roles, pg_stat_user_tables, pg_constraint.conindid)
+                ("cat.info_schema_cols", """
+                    SELECT column_name, is_identity
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'fk_p' AND datetime_precision IS NULL
+                    ORDER BY ordinal_position
+                """),
+                ("cat.pg_stat_user_tables", """
+                    SELECT relname FROM pg_stat_user_tables
+                    WHERE schemaname = 'public' AND relname = 'fk_p' AND n_tup_ins >= 0 AND n_tup_upd >= 0 AND n_tup_del >= 0
+                """),
+                ("cat.pg_constraint_conindid", """
+                    SELECT conname, (conindid > 0) AS has_ind
+                    FROM pg_constraint
+                    WHERE conname = 'fk_p_pkey'
+                """),
             ]
 
             for item in cases:
