@@ -286,9 +286,7 @@ fn tx_finish_rollback_side_effects(
     mut rt: ExecRuntime,
 ) {
     push_woken_vec(mut rt.woken_conns, lock_release_xact(mut locks, sess.pid))
-    if lock_release_branch_write(mut locks, sess.branch_id, sess.pid) is .Some(wc) {
-        rt.woken_conns.push(wc)
-    }
+    push_woken_vec(mut rt.woken_conns, lock_release_branch_write(mut locks, sess.branch_id, sess.pid))
     sess.staged_listen_ops.clear()
     sess.staged_notifies.clear()
     session_restore_local_gucs(mut sess)
@@ -300,9 +298,7 @@ fn tx_finish_commit_side_effects(
     mut rt: ExecRuntime,
 ) {
     push_woken_vec(mut rt.woken_conns, lock_release_xact(mut locks, sess.pid))
-    if lock_release_branch_write(mut locks, sess.branch_id, sess.pid) is .Some(wc) {
-        rt.woken_conns.push(wc)
-    }
+    push_woken_vec(mut rt.woken_conns, lock_release_branch_write(mut locks, sess.branch_id, sess.pid))
     let lops: Vec<ListenOp> = std.mem.take(mut sess.staged_listen_ops)
     for op in move lops {
         rt.applied_listen_ops.push(move op)

@@ -522,23 +522,24 @@ pub fn lock_park_branch_write(
     .Parked
 }
 
-/// Releases branch write lock and wakes the next waiting connection (if any).
-pub fn lock_release_branch_write(mut lm: LockManager, branch_id: u32, pid: u32) -> Option<u32> {
+/// Releases branch write lock and wakes ALL waiting connections (if any).
+/// Waking all waiters prevents lost wakeups when an autocommit writer is first in
+/// line and finishes without calling `tx_finish`; any competing explicit tx behind
+/// it cleanly re-parks on the new holder.
+pub fn lock_release_branch_write(mut lm: LockManager, branch_id: u32, pid: u32) -> Vec<u32> {
     if lm.branch_holders.lookup(branch_id) is .Some(hp) {
         if hp == pid {
             let _ = lm.branch_holders.remove(branch_id)
         }
     }
-    let .Some(ws) = lm.branch_waiters.remove(branch_id) else { return .None }
-    if ws.len() == 0u64 { return .None }
-    let (wconn, wpid) = ws[0u64]
-    let rem: Vec<(u32, u32)> = Vec.with_capacity(ws.len() - 1u64)
-    for i in 1..ws.len() { rem.push(ws[i]) }
-    if rem.len() > 0u64 {
-        lm.branch_waiters.insert(branch_id, move rem)
+    let .Some(ws) = lm.branch_waiters.remove(branch_id) else { return [] }
+    let out: Vec<u32> = Vec.with_capacity(ws.len())
+    for i in 0..ws.len() {
+        let (wconn, wpid) = ws[i]
+        let _ = lm.waiting_on.remove(wpid)
+        out.push(wconn)
     }
-    let _ = lm.waiting_on.remove(wpid)
-    .Some(wconn)
+    out
 }
 
 /// Disconnect cleanup: cancels any wait, releases ALL advisory + branch locks for `pid`,
@@ -562,8 +563,9 @@ pub fn lock_release_all_for_pid(mut lm: LockManager, pid: u32) -> Vec<u32> {
     for i in 0..bids.len() {
         if lm.branch_holders.lookup(bids[i]) is .Some(hp) {
             if hp == pid {
-                if lock_release_branch_write(mut lm, bids[i], pid) is .Some(wconn) {
-                    woken.push(wconn)
+                let bw: Vec<u32> = lock_release_branch_write(mut lm, bids[i], pid)
+                for k in 0..bw.len() {
+                    woken.push(bw[k])
                 }
             }
         }
