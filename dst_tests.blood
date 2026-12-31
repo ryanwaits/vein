@@ -1822,7 +1822,8 @@ test "m3: pg_catalog 5-way JOIN, regex ~ / !~ / ~* / !~*, array @>, schemas, ext
         )?
         assert query_result_cell_text(h_q[0u64], 0u64, 0u64) == "simple"
         assert query_result_cell_text(h_q[0u64], 0u64, 1u64) == "\"My\"\"Col\""
-        assert query_result_cell_text(h_q[0u64], 0u64, 2u64) == "public.contracts"
+        assert !query_result_is_null(h_q[0u64], 0u64, 2u64)
+        assert query_result_cell_text(h_q[0u64], 0u64, 2u64) == "16384"
         assert query_result_is_null(h_q[0u64], 0u64, 3u64)
         assert query_result_is_null(h_q[0u64], 0u64, 4u64)
         assert query_result_is_null(h_q[0u64], 0u64, 5u64)
@@ -1844,5 +1845,306 @@ test "m3: pg_catalog 5-way JOIN, regex ~ / !~ / ~* / !~*, array @>, schemas, ext
         assert !sql_regex_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "(a+)+b", false)?
         assert sql_regex_match("Hello_World_123", "^[a-z]+_[a-z]+_\\d+$", true)?
         assert !sql_regex_match("Hello_World_123", "^[a-z]+_[a-z]+_\\d+$", false)?
+    }
+}
+
+test "m4a: full ALTER DDL, WAL+checkpoint recovery, sequences/identity, GENERATED STORED, NULLS NOT DISTINCT, expr unique & EXCLUDE USING gist" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m4a_ddl.wal"
+        {
+            let eng: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+
+        // 1. btree_gist extension + GENERATED AS IDENTITY + GENERATED STORED + UNIQUE NULLS NOT DISTINCT
+        let _ = sql_exec(mut eng, mut s, "CREATE EXTENSION IF NOT EXISTS btree_gist")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TABLE items (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                sku TEXT NOT NULL,
+                email TEXT,
+                tag TEXT,
+                slug TEXT GENERATED ALWAYS AS (lower(sku)) STORED,
+                UNIQUE NULLS NOT DISTINCT (tag)
+            )",
+        )?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO items (sku, email, tag) VALUES ('Alpha-1', 'Alice@Ex.com', NULL)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO items (sku, email, tag) VALUES ('Beta-2', 'bob@ex.com', 't1')")?
+        let q1: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id, sku, slug FROM items ORDER BY id ASC")?
+        assert q1[0u64].rows.len() == 2u64
+        assert query_result_cell_text(q1[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(q1[0u64], 0u64, 2u64) == "alpha-1"
+        assert query_result_cell_text(q1[0u64], 1u64, 0u64) == "2"
+        assert query_result_cell_text(q1[0u64], 1u64, 2u64) == "beta-2"
+
+        // UNIQUE NULLS NOT DISTINCT rejects second NULL with 23505
+        let null_dup_err: str = try {
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO items (sku, email, tag) VALUES ('Gamma-3', 'c@ex.com', NULL)")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert null_dup_err == "23505"
+
+        // 2. Expression UNIQUE index `lower(email)` rejects case-insensitive duplicate with 23505
+        let _ = sql_exec(mut eng, mut s, "CREATE UNIQUE INDEX items_email_lower_uniq ON items (lower(email))")?
+        let expr_dup_err: str = try {
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO items (sku, email, tag) VALUES ('Delta-4', 'alice@ex.com', 't2')")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert expr_dup_err == "23505"
+
+        // 3. Multi-action ALTER TABLE: ADD COLUMN, ALTER TYPE USING, SET NOT NULL, DROP DEFAULT, DROP COLUMN, RENAME COLUMN, RENAME TO, ALTER INDEX RENAME
+        let _ = sql_exec(mut eng, mut s, "ALTER TABLE items ADD COLUMN legacy TEXT DEFAULT 'old', ADD COLUMN score TEXT DEFAULT '10'")?
+        let _ = sql_exec(mut eng, mut s, "ALTER TABLE items ALTER COLUMN score TYPE BIGINT USING (score::bigint * 2), ALTER COLUMN score SET NOT NULL, ALTER COLUMN legacy DROP DEFAULT")?
+        let _ = sql_exec(mut eng, mut s, "ALTER TABLE items DROP COLUMN legacy, RENAME COLUMN sku TO code")?
+        let _ = sql_exec(mut eng, mut s, "ALTER TABLE items RENAME TO products")?
+        let _ = sql_exec(mut eng, mut s, "ALTER INDEX items_email_lower_uniq RENAME TO products_email_lower_uniq")?
+
+        let q2: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT * FROM products ORDER BY id ASC")?
+        assert q2[0u64].columns.len() == 6u64 // legacy dropped, 6 live cols: id, code, email, tag, slug, score
+        assert q2[0u64].columns[1u64].name == "code"
+        assert query_result_cell_text(q2[0u64], 0u64, 5u64) == "20"
+
+        // 4. PRIMARY KEY USING INDEX (0153 pattern)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE evs (height BIGINT NOT NULL, ordinal INT NOT NULL, payload TEXT)")?
+        let _ = sql_exec(mut eng, mut s, "CREATE UNIQUE INDEX evs_ho_uniq ON evs (height, ordinal)")?
+        let _ = sql_exec(mut eng, mut s, "ALTER TABLE evs ADD CONSTRAINT evs_pkey PRIMARY KEY USING INDEX evs_ho_uniq")?
+        let pk_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT c.conname, c.contype FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE t.relname = 'evs' AND c.contype = 'p'",
+        )?
+        assert pk_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(pk_q[0u64], 0u64, 0u64) == "evs_pkey"
+
+        // 5. CREATE SEQUENCE / nextval / currval / setval
+        let _ = sql_exec(mut eng, mut s, "CREATE SEQUENCE custom_seq START WITH 100 INCREMENT BY 5")?
+        let sv1: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT nextval('custom_seq')")?
+        assert query_result_cell_text(sv1[0u64], 0u64, 0u64) == "100"
+        let sv2: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT nextval('custom_seq'), currval('custom_seq')")?
+        assert query_result_cell_text(sv2[0u64], 0u64, 0u64) == "105"
+        assert query_result_cell_text(sv2[0u64], 0u64, 1u64) == "105"
+        let _ = sql_exec(mut eng, mut s, "SELECT setval('custom_seq', 500, false)")?
+        let sv3: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT nextval('custom_seq')")?
+        assert query_result_cell_text(sv3[0u64], 0u64, 0u64) == "500"
+
+        // 6. Real EXCLUDE USING gist overlap constraint (0229 pattern -> PG 23P01!)
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "CREATE TABLE cold_ranges (network TEXT NOT NULL, kind TEXT NOT NULL, from_height BIGINT NOT NULL, to_height BIGINT NOT NULL)",
+        )?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "ALTER TABLE cold_ranges ADD CONSTRAINT cold_ranges_no_overlap EXCLUDE USING gist (network WITH =, kind WITH =, int8range(from_height, to_height, '[]') WITH &&)",
+        )?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO cold_ranges VALUES ('mainnet', 'blocks', 100, 200)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO cold_ranges VALUES ('mainnet', 'blocks', 201, 300)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO cold_ranges VALUES ('testnet', 'blocks', 100, 200)")?
+        let ex_err: str = try {
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO cold_ranges VALUES ('mainnet', 'blocks', 200, 250)")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert ex_err == "23P01"
+        let ex_cat: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT c.conname, c.contype FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE t.relname = 'cold_ranges' AND c.contype = 'x'",
+        )?
+        assert ex_cat[0u64].rows.len() == 1u64
+        assert query_result_cell_text(ex_cat[0u64], 0u64, 0u64) == "cold_ranges_no_overlap"
+
+        // 7. Close + reopen from WAL: verify all DDL, sequences & EXCLUDE survive replay!
+        }
+        {
+            let eng2: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng2) }
+            let s2: SessionState = session_new()
+            let q_re: Vec<QueryResult> = sql_exec(mut eng2, mut s2, "SELECT id, code, score FROM products ORDER BY id ASC")?
+            assert q_re[0u64].rows.len() == 2u64
+            assert query_result_cell_text(q_re[0u64], 0u64, 1u64) == "Alpha-1"
+            assert query_result_cell_text(q_re[0u64], 0u64, 2u64) == "20"
+            let sv4: Vec<QueryResult> = sql_exec(mut eng2, mut s2, "SELECT nextval('custom_seq')")?
+            assert query_result_cell_text(sv4[0u64], 0u64, 0u64) == "505"
+            let ex_err2: str = try {
+                let _ = sql_exec(mut eng2, mut s2, "INSERT INTO cold_ranges VALUES ('mainnet', 'blocks', 150, 160)")?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert ex_err2 == "23P01"
+
+            // 8. Online CHECKPOINT + reopen: verify excludes & sequences survive snapshot recovery too!
+            let _ = sql_exec(mut eng2, mut s2, "CHECKPOINT")?
+        }
+        {
+            let eng3: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng3) }
+            let s3: SessionState = session_new()
+            let sv5: Vec<QueryResult> = sql_exec(mut eng3, mut s3, "SELECT nextval('custom_seq')")?
+            assert query_result_cell_text(sv5[0u64], 0u64, 0u64) == "510"
+            let ex_err3: str = try {
+                let _ = sql_exec(mut eng3, mut s3, "INSERT INTO cold_ranges VALUES ('mainnet', 'blocks', 250, 260)")?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert ex_err3 == "23P01"
+        }
+    }
+}
+
+test "m4a: analytical SQL (UPDATE FROM, SET tuple, INSERT SELECT, DISTINCT ON, row_number() OVER, FILTER, array_agg[1], JSONB, LATERAL WITH ORDINALITY, decode/encode, intervals & information_schema)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m4a_sql.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        // 1. UPDATE ... FROM (0225 backfill pattern) + UPDATE SET (a, b) = (SELECT ...)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE txs (tx_id TEXT PRIMARY KEY, tx_index INT NOT NULL, fee BIGINT NOT NULL)")?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE vm_events (id INT PRIMARY KEY, tx_id TEXT NOT NULL, tx_index INT, fee BIGINT)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO txs VALUES ('tx1', 7, 500), ('tx2', 12, 900)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO vm_events VALUES (1, 'tx1', NULL, NULL), (2, 'tx2', NULL, NULL)")?
+        let _ = sql_exec(mut eng, mut s, "UPDATE vm_events vm SET tx_index = t.tx_index FROM txs t WHERE vm.tx_id = t.tx_id")?
+        let _ = sql_exec(mut eng, mut s, "UPDATE vm_events vm SET (tx_index, fee) = (SELECT t.tx_index, t.fee FROM txs t WHERE t.tx_id = vm.tx_id)")?
+        let uq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id, tx_index, fee FROM vm_events ORDER BY id ASC")?
+        assert query_result_cell_text(uq[0u64], 0u64, 1u64) == "7"
+        assert query_result_cell_text(uq[0u64], 0u64, 2u64) == "500"
+        assert query_result_cell_text(uq[0u64], 1u64, 1u64) == "12"
+        assert query_result_cell_text(uq[0u64], 1u64, 2u64) == "900"
+
+        // 2. Window function row_number() OVER inside derived table (exact 0186 pattern!)
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE api_keys (id INT PRIMARY KEY, acct TEXT, name TEXT, created_seq INT, revoked BOOLEAN DEFAULT false)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "INSERT INTO api_keys VALUES (1, 'a1', 'prod', 10, false), (2, 'a1', 'prod', 20, false), (3, 'a1', 'dev', 5, false), (4, 'a2', 'prod', 1, false)",
+        )?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "UPDATE api_keys SET revoked = true WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, row_number() OVER (PARTITION BY acct, name ORDER BY created_seq DESC, id DESC) AS rank
+                    FROM api_keys
+                    WHERE NOT revoked
+                ) ranked
+                WHERE rank > 1
+            )",
+        )?
+        let wq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT id, revoked FROM api_keys ORDER BY id ASC")?
+        assert query_result_cell_text(wq[0u64], 0u64, 1u64) == "t" // older duplicate revoked!
+        assert query_result_cell_text(wq[0u64], 1u64, 1u64) == "f" // newest kept!
+        assert query_result_cell_text(wq[0u64], 2u64, 1u64) == "f"
+        assert query_result_cell_text(wq[0u64], 3u64, 1u64) == "f"
+
+        // 3. INSERT ... SELECT + GROUP BY 1 + FILTER + (array_agg(... ORDER BY ...))[1] + jsonb_agg + DISTINCT ON
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE raw_ops (acct TEXT, seq INT, amt BIGINT, active BOOLEAN, tag TEXT)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "INSERT INTO raw_ops VALUES ('a', 1, 10, true, 'first'), ('a', 2, 25, false, 'second'), ('a', 3, 5, true, 'third'), ('b', 1, 99, true, 'only')",
+        )?
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE summary (acct TEXT PRIMARY KEY, total BIGINT, active_cnt BIGINT, latest_tag TEXT, tags JSONB)")?
+        let _ = sql_exec(
+            mut eng,
+            mut s,
+            "INSERT INTO summary (acct, total, active_cnt, latest_tag, tags)
+             SELECT acct, SUM(amt), COUNT(*) FILTER (WHERE active), (array_agg(tag ORDER BY seq DESC))[1], jsonb_agg(tag ORDER BY seq ASC)
+             FROM raw_ops
+             GROUP BY 1
+             ORDER BY 1",
+        )?
+        let sq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT acct, total, active_cnt, latest_tag, tags->>0 FROM summary ORDER BY acct ASC")?
+        assert sq[0u64].rows.len() == 2u64
+        assert query_result_cell_text(sq[0u64], 0u64, 1u64) == "40"
+        assert query_result_cell_text(sq[0u64], 0u64, 2u64) == "2"
+        assert query_result_cell_text(sq[0u64], 0u64, 3u64) == "third"
+        assert query_result_cell_text(sq[0u64], 0u64, 4u64) == "first"
+
+        let dq: Vec<QueryResult> = sql_exec(mut eng, mut s, "SELECT DISTINCT ON (acct) acct, tag FROM raw_ops ORDER BY acct ASC, seq DESC")?
+        assert dq[0u64].rows.len() == 2u64
+        assert query_result_cell_text(dq[0u64], 0u64, 1u64) == "third"
+        assert query_result_cell_text(dq[0u64], 1u64, 1u64) == "only"
+
+        // 4. Row-value comparison + JSONB operators + LATERAL jsonb_array_elements WITH ORDINALITY
+        let jq: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT
+                (1, 20) < (2, 1),
+                (2, 10) = (2, 10),
+                jsonb_strip_nulls(jsonb_build_object('a', 1, 'b', NULL, 'c', 'hi')) - 'c',
+                ('{\"x\":1,\"y\":2}'::jsonb) ? 'x',
+                ('{\"a\":1,\"b\":[2,3]}'::jsonb) @> ('{\"b\":[3]}'::jsonb),
+                encode(decode('deadbeef', 'hex'), 'hex'),
+                split_part('alpha:beta:gamma', ':', -1),
+                'deadbeef' ~ '^([0-9a-f]{2})*$',
+                'deadbee' ~ '^([0-9a-f]{2})*$'",
+        )?
+        assert query_result_cell_text(jq[0u64], 0u64, 0u64) == "t"
+        assert query_result_cell_text(jq[0u64], 0u64, 1u64) == "t"
+        assert query_result_cell_text(jq[0u64], 0u64, 2u64) == "{\"a\": 1}"
+        assert query_result_cell_text(jq[0u64], 0u64, 3u64) == "t"
+        assert query_result_cell_text(jq[0u64], 0u64, 4u64) == "t"
+        assert query_result_cell_text(jq[0u64], 0u64, 5u64) == "deadbeef"
+        assert query_result_cell_text(jq[0u64], 0u64, 6u64) == "gamma"
+        assert query_result_cell_text(jq[0u64], 0u64, 7u64) == "t"
+        assert query_result_cell_text(jq[0u64], 0u64, 8u64) == "f"
+
+        let lat_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT s.acct, e.val, e.ord
+             FROM summary s
+             JOIN LATERAL jsonb_array_elements_text(s.tags) WITH ORDINALITY AS e(val, ord) ON true
+             WHERE s.acct = 'a'
+             ORDER BY e.ord ASC",
+        )?
+        assert lat_q[0u64].rows.len() == 3u64
+        assert query_result_cell_text(lat_q[0u64], 0u64, 1u64) == "first"
+        assert query_result_cell_text(lat_q[0u64], 0u64, 2u64) == "1"
+        assert query_result_cell_text(lat_q[0u64], 2u64, 1u64) == "third"
+        assert query_result_cell_text(lat_q[0u64], 2u64, 2u64) == "3"
+
+        // 5. information_schema views + to_regclass OID comparison (0153 & 0225 patterns!)
+        let is_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'api_keys' ORDER BY ordinal_position ASC",
+        )?
+        assert is_q[0u64].rows.len() == 5u64
+        assert query_result_cell_text(is_q[0u64], 0u64, 0u64) == "id"
+        assert query_result_cell_text(is_q[0u64], 4u64, 0u64) == "revoked"
+
+        let rc_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT relname FROM pg_class WHERE oid = to_regclass('api_keys')",
+        )?
+        assert rc_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(rc_q[0u64], 0u64, 0u64) == "api_keys"
+
+        // 6. Interval arithmetic & timestamp functions
+        let ts_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT extract(epoch FROM date_trunc('hour', '2026-01-01T12:34:56Z'::timestamptz + INTERVAL '2 hours'))",
+        )?
+        assert query_result_cell_text(ts_q[0u64], 0u64, 0u64) == "1767276000"
     }
 }

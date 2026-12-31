@@ -14,7 +14,7 @@ pub const MANIFEST_MAGIC: u64 = 0x314E_414D_4E49_4556u64 // "VEINMAN1" LE
 pub const MANIFEST_VERSION: u32 = 1u32
 
 pub const SNAP_MAGIC: u64 = 0x3150_4E53_4E49_4556u64 // "VEINSNP1" LE
-pub const SNAP_VERSION: u32 = 1u32
+pub const SNAP_VERSION: u32 = 2u32
 
 pub struct CheckpointManifest {
     pub snap_gen: u64
@@ -145,6 +145,8 @@ fn dyn_idx_to_wal(d: DynIndexDef) -> WalIndexSpec {
         is_unique: d.is_unique,
         is_pk: d.is_pk,
         pred_sql: d.pred_sql.clone(),
+        nulls_not_distinct: d.nulls_not_distinct,
+        expr_sql: d.expr_sql.clone(),
     }
 }
 
@@ -226,6 +228,18 @@ pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Byte
             for fi in 0..sch.fks.len() {
                 encode_fk_spec(dyn_fk_to_wal(sch.fks[fi]), mut out)
             }
+            out.push_u16_le(sch.excludes.len().to_u16())
+            for ei in 0..sch.excludes.len() {
+                let ex: DynExcludeDef = sch.excludes[ei]
+                encode_exclude_spec(WalExcludeSpec {
+                    name: ex.name.clone(),
+                    eq_attnums: ex.eq_attnums.slice(0u64, ex.eq_attnums.len()),
+                    range_lo_att: ex.range_lo_att,
+                    range_hi_att: ex.range_hi_att,
+                    lo_inc: ex.lo_inc,
+                    hi_inc: ex.hi_inc,
+                }, mut out)
+            }
 
             out.push_u64_le(ts.next_row_id)
             // Count actual live rows to keep format strictly consistent
@@ -245,6 +259,18 @@ pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Byte
                 for vi in 0..nvals {
                     encode_dyn_val(eng.dyn_store.rows.rows[rslot.to_u64()].vals[vi], mut out, 0u64)?
                 }
+            }
+        }
+        // Encode branch sequences (SNAP_VERSION >= 2)
+        let seq_keys: Vec<str> = eng.dyn_store.catalogs[cidx].sequences.keys_view().to_vec()
+        out.push_u32_le(seq_keys.len().to_u32())
+        for si in 0..seq_keys.len() {
+            let sk: str = seq_keys[si]
+            if eng.dyn_store.catalogs[cidx].sequences.get_cloned_str(sk) is .Some(st) {
+                push_len_str(mut out, sk)
+                out.push_u64_le(st.current_val.to_u64())
+                out.push_u64_le(st.step.to_u64())
+                out.push_byte(if st.is_called { 1u8 } else { 0u8 })
             }
         }
     }
@@ -277,7 +303,7 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
 
     let (magic, p1) = read_u64_le(data, 0u64, body_end)?
     let (ver, p2) = read_u32_le(data, p1, body_end)?
-    if magic != SNAP_MAGIC || ver != SNAP_VERSION { fail .CorruptRecord }
+    if magic != SNAP_MAGIC || (ver != 1u32 && ver != SNAP_VERSION) { fail .CorruptRecord }
 
     let (checkpoint_lsn, p3) = read_u64_le(data, p2, body_end)?
     let (next_lsn, p4) = read_u64_le(data, p3, body_end)?
@@ -370,6 +396,8 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                     is_unique: ix.is_unique,
                     is_pk: ix.is_pk,
                     pred_sql: ix.pred_sql,
+                    nulls_not_distinct: ix.nulls_not_distinct,
+                    expr_sql: ix.expr_sql,
                 })
                 cur = np
             }
@@ -396,6 +424,23 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                 })
                 cur = np
             }
+            let excludes: Vec<DynExcludeDef> = []
+            if ver >= 2u32 {
+                let (nex_u, n5) = read_u16_le(data, cur, body_end)?
+                cur = n5
+                for _ in 0..nex_u.to_u64() {
+                    let (ex, np) = decode_exclude_spec(data, cur, body_end)?
+                    excludes.push(DynExcludeDef {
+                        name: ex.name,
+                        eq_attnums: ex.eq_attnums,
+                        range_lo_att: ex.range_lo_att,
+                        range_hi_att: ex.range_hi_att,
+                        lo_inc: ex.lo_inc,
+                        hi_inc: ex.hi_inc,
+                    })
+                    cur = np
+                }
+            }
 
             let _ = dyn_store_create_table_with_oid(
                 mut dyn_store,
@@ -408,6 +453,9 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                 move chks,
                 move fks,
             )
+            for ex in move excludes {
+                let _ = dyn_store_add_exclude(mut dyn_store, mut b.dyn_ref, toid, move ex)
+            }
 
             let (next_rid, r1) = read_u64_le(data, cur, body_end)?
             let (live_cnt, r2) = read_u64_le(data, r1, body_end)?
@@ -430,6 +478,23 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                 if dyn_store.catalogs[cidx].tables[tslot.to_u64()].next_row_id < next_rid {
                     dyn_store.catalogs[cidx].tables[tslot.to_u64()].next_row_id = next_rid
                 }
+            }
+        }
+        if ver >= 2u32 {
+            let (scnt_u, sn1) = read_u32_le(data, cur, body_end)?
+            cur = sn1
+            for _ in 0..scnt_u.to_u64() {
+                let (sk, s1) = read_len_str(data, cur, body_end)?
+                let (cv_u, s2) = read_u64_le(data, s1, body_end)?
+                let (st_u, s3) = read_u64_le(data, s2, body_end)?
+                if s3 >= body_end { fail .CorruptRecord }
+                let is_called: bool = data[s3] != 0u8
+                cur = s3 + 1u64
+                dyn_store_seq_put(mut dyn_store, mut b.dyn_ref, sk, SeqState {
+                    current_val: cv_u.to_i64(),
+                    step: st_u.to_i64(),
+                    is_called,
+                })
             }
         }
 

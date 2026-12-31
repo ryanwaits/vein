@@ -188,6 +188,19 @@ fn idx_from_wal(s: WalIndexSpec) -> DynIndexDef {
         is_unique: s.is_unique,
         is_pk: s.is_pk,
         pred_sql: s.pred_sql.clone(),
+        nulls_not_distinct: s.nulls_not_distinct,
+        expr_sql: s.expr_sql.clone(),
+    }
+}
+
+fn excl_from_wal(s: WalExcludeSpec) -> DynExcludeDef {
+    DynExcludeDef {
+        name: s.name.clone(),
+        eq_attnums: s.eq_attnums.slice(0u64, s.eq_attnums.len()),
+        range_lo_att: s.range_lo_att,
+        range_hi_att: s.range_hi_att,
+        lo_inc: s.lo_inc,
+        hi_inc: s.hi_inc,
     }
 }
 
@@ -265,6 +278,38 @@ pub fn apply_dyn_wal_op(
         }
         .AlterDropConstraint { table_oid, constraint_name } => {
             let _ = dyn_store_drop_constraint(mut ds, mut cref, table_oid, constraint_name)
+        }
+        .AlterDropCol { table_oid, attnum } => {
+            let _ = dyn_store_drop_col(mut ds, mut cref, table_oid, attnum)
+        }
+        .AlterRenameTable { table_oid, new_name } => {
+            let _ = dyn_store_rename_table(mut ds, mut cref, table_oid, new_name)
+        }
+        .AlterRenameCol { table_oid, attnum, new_name } => {
+            let _ = dyn_store_rename_col(mut ds, mut cref, table_oid, attnum, new_name)
+        }
+        .AlterColMod { table_oid, attnum, type_oid, not_null, default_kind, default_lit, missing_val } => {
+            track_val_timestamp(missing_val, mut max_ts_us)
+            let _ = dyn_store_alter_col_mod(mut ds, mut cref, table_oid, attnum, type_oid, not_null, default_kind, default_lit, dyn_val_clone(missing_val))
+        }
+        .AlterRenameConstraint { table_oid, old_name, new_name } => {
+            let _ = dyn_store_rename_constraint(mut ds, mut cref, table_oid, old_name, new_name)
+        }
+        .AlterRenameIndex { table_oid, old_name, new_name } => {
+            let _ = dyn_store_rename_index(mut ds, mut cref, table_oid, old_name, new_name)
+        }
+        .AddExclude { table_oid, excl } => {
+            let _ = dyn_store_add_exclude(mut ds, mut cref, table_oid, excl_from_wal(excl))
+        }
+        .SeqSet { seq_name, current_val, is_called, step, is_drop } => {
+            if is_drop {
+                dyn_store_seq_drop(mut ds, mut cref, seq_name)
+            } else {
+                dyn_store_seq_put(mut ds, mut cref, seq_name, SeqState { current_val, is_called, step })
+            }
+        }
+        .PromotePkIndex { table_oid, idx_name, pk_name } => {
+            let _ = dyn_store_promote_pk_index(mut ds, mut cref, table_oid, idx_name, pk_name)
         }
         .DynInsert { table_oid, row_id, vals } => {
             let cloned: Vec<DynVal> = Vec.with_capacity(vals.len())

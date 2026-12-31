@@ -312,8 +312,14 @@ fn make_select_plan_from_stmt(
     order_by: Vec<OrderItem>,
     limit: Option<ExprId>,
     offset: Option<ExprId>,
+    distinct: bool,
+    distinct_on: Vec<ExprId>,
+    from_subquery: Option<u32>,
+    from_func: Option<ExprId>,
+    from_with_ordinality: bool,
+    from_col_aliases: Vec<str>,
 ) -> SubqueryPlan {
-    make_subquery_plan(
+    make_subquery_plan_full(
         items.view_of(),
         from_schema,
         from_table,
@@ -325,6 +331,12 @@ fn make_select_plan_from_stmt(
         order_by.view_of(),
         limit,
         offset,
+        distinct,
+        distinct_on.view_of(),
+        from_subquery,
+        from_func,
+        from_with_ordinality,
+        from_col_aliases.view_of(),
     )
 }
 
@@ -355,7 +367,10 @@ fn describe_pg_catalog_select(
         let fsch: str = plan.from_schema ?? "pg_catalog"
         let toid_opt: Option<u32> = match dyn_store_find_table(scratch_ds, scratch_ref, fsch, ft) {
             .Some(id) => .Some(id),
-            .None => dyn_store_find_table(scratch_ds, scratch_ref, "pg_catalog", ft),
+            .None => match dyn_store_find_table(scratch_ds, scratch_ref, "pg_catalog", ft) {
+                .Some(id) => .Some(id),
+                .None => dyn_store_find_table(scratch_ds, scratch_ref, "information_schema", ft),
+            },
         }
         if toid_opt is .Some(toid) {
             if dyn_store_table_state(scratch_ds, scratch_ref, toid) is .Some(ts) {
@@ -418,7 +433,7 @@ pub fn sql_describe_stmt(
     }
 
     match stmt {
-        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, .. } => {
             if from_table is .Some(tbl) {
                 let plan: SubqueryPlan = make_select_plan_from_stmt(
                     items,
@@ -432,6 +447,12 @@ pub fn sql_describe_stmt(
                     order_by,
                     limit,
                     offset,
+                    distinct,
+                    distinct_on,
+                    from_subquery,
+                    from_func,
+                    from_with_ordinality,
+                    from_col_aliases,
                 )
                 if describe_pg_catalog_select(eng, sess, plan, arena, mut param_oids) is .Some(pcols) {
                     return (param_oids, pcols)
@@ -604,7 +625,7 @@ fn exec_constant_select(
     arena: ExprArena,
     params: Vec<DynVal>,
     mut rt: ExecRuntime,
-) -> QueryResult needs { std.sys.Clock, std.sys.Random } fails { SqlError } {
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
     let now_us: i64 = if sess.tx_status == .Active { sess.tx_now_us } else { engine_alloc_now_us(mut eng) }
     let uuid_nonce: u64 = eng.uuid_nonce
     defer { eng.uuid_nonce = uuid_nonce }
@@ -713,6 +734,74 @@ fn exec_constant_select(
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
                     row_vals.push(.Text(""))
                     handled = true
+                } else if lo == "nextval" && args.len() == 1u64 {
+                    let av: DynVal = eval_expr_ctx(arena, args[0u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    if av is .Null { fail SqlError { sqlstate: "22004", message: "sequence name cannot be null", hint: "" } }
+                    let sname: str = dyn_val_to_cell(av).text.trim()
+                    let .Some(st) = dyn_store_seq_get(eng.dyn_store, vis_ref, sname) else {
+                        fail SqlError { sqlstate: "42P01", message: "relation \"$sname\" does not exist", hint: "" }
+                    }
+                    let next_v: i64 = if st.is_called { st.current_val + st.step } else { st.current_val }
+                    let norm_k: str = dyn_seq_key(sname)
+                    engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.SeqSet {
+                        seq_name: norm_k,
+                        current_val: next_v,
+                        is_called: true,
+                        step: st.step,
+                        is_drop: false,
+                    }]) catch {
+                        EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
+                        EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
+                        EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
+                        EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
+                        EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+                        EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
+                        EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
+                        EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
+                        _ => ?,
+                    }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_INT8 })
+                    row_vals.push(.Int(next_v))
+                    handled = true
+                } else if lo == "setval" && (args.len() == 2u64 || args.len() == 3u64) {
+                    let av: DynVal = eval_expr_ctx(arena, args[0u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    let bv: DynVal = eval_expr_ctx(arena, args[1u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    if (av is .Null) || (bv is .Null) { fail SqlError { sqlstate: "22004", message: "setval arguments cannot be null", hint: "" } }
+                    let sname: str = dyn_val_to_cell(av).text.trim()
+                    let .Some(new_v) = dyn_val_as_i64(bv) else {
+                        fail SqlError { sqlstate: "22P02", message: "setval value must be bigint", hint: "" }
+                    }
+                    let is_c: bool = if args.len() == 3u64 {
+                        let cv: DynVal = eval_expr_ctx(arena, args[2u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                        tri_is_true(dyn_val_to_tribool(cv))
+                    } else {
+                        true
+                    }
+                    let step: i64 = match dyn_store_seq_get(eng.dyn_store, vis_ref, sname) {
+                        .Some(st) => st.step,
+                        .None => 1i64,
+                    }
+                    let norm_k: str = dyn_seq_key(sname)
+                    engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.SeqSet {
+                        seq_name: norm_k,
+                        current_val: new_v,
+                        is_called: is_c,
+                        step,
+                        is_drop: false,
+                    }]) catch {
+                        EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
+                        EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
+                        EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
+                        EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
+                        EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+                        EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
+                        EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
+                        EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
+                        _ => ?,
+                    }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_INT8 })
+                    row_vals.push(.Int(new_v))
+                    handled = true
                 }
             }
             _ => (),
@@ -755,7 +844,7 @@ fn exec_constant_select(
 
 fn is_supported_extension(name: str) -> bool {
     let lo: str = std.text.ascii_lower_str(name)
-    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext"
+    lo == "pgcrypto" || lo == "uuid-ossp" || lo == "plpgsql" || lo == "citext" || lo == "btree_gist"
 }
 
 fn exec_single_stmt_raw(
@@ -896,11 +985,15 @@ fn exec_single_stmt_raw(
                 fail SqlError {
                     sqlstate: "0A000",
                     message: "extension \"$name\" is not supported by vein",
-                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext",
+                    hint: "supported built-in extensions: pgcrypto, uuid-ossp, plpgsql, citext, btree_gist",
                 }
             }
             return QueryResult { tag: "CREATE EXTENSION", columns: [], rows: [] }
         }
+        .CommentOn => return QueryResult { tag: "COMMENT", columns: [], rows: [] },
+        .AlterTriggerRename { .. } => return QueryResult { tag: "ALTER TRIGGER", columns: [], rows: [] },
+        .DropFunction { .. } => return QueryResult { tag: "DROP FUNCTION", columns: [], rows: [] },
+        .DropTrigger { .. } => return QueryResult { tag: "DROP TRIGGER", columns: [], rows: [] },
         _ => (),
     }
 
@@ -1040,14 +1133,15 @@ fn exec_single_stmt_raw(
                 rows: [[.Text(j)]],
             }
         }
-        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract } => {
-            let .Some(tbl) = from_table else {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases } => {
+            if from_table.is_none() && from_subquery.is_none() && from_func.is_none() {
                 return exec_constant_select(mut eng, mut sess, mut locks, items, arena, params, mut rt)?
             }
+            let tbl: str = from_table ?? ""
             let plan: SubqueryPlan = make_select_plan_from_stmt(
                 items,
                 from_schema,
-                .Some(tbl.clone()),
+                from_table,
                 from_alias,
                 joins,
                 where_expr,
@@ -1056,6 +1150,12 @@ fn exec_single_stmt_raw(
                 order_by,
                 limit,
                 offset,
+                distinct,
+                distinct_on,
+                from_subquery,
+                from_func,
+                from_with_ordinality,
+                from_col_aliases,
             )
             if plan_uses_pg_catalog(plan, arena) {
                 let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?

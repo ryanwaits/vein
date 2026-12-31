@@ -143,6 +143,11 @@ pub struct JoinClause {
     pub table: str
     pub alias: Option<str>
     pub on_expr: Option<ExprId>
+    pub is_lateral: bool = false
+    pub func_expr: Option<ExprId> = .None
+    pub with_ordinality: bool = false
+    pub col_aliases: Vec<str> = []
+    pub subq_id: Option<u32> = .None
 }
 
 @derive(std.Eq)
@@ -174,6 +179,12 @@ pub struct SubqueryPlan {
     pub order_by: Vec<OrderItem>
     pub limit: Option<ExprId>
     pub offset: Option<ExprId>
+    pub distinct: bool = false
+    pub distinct_on: Vec<ExprId> = []
+    pub from_subquery: Option<u32> = .None
+    pub from_func: Option<ExprId> = .None
+    pub from_with_ordinality: bool = false
+    pub from_col_aliases: Vec<str> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +217,25 @@ pub enum ExprNode {
     Between { expr: ExprId, low: ExprId, high: ExprId, negated: bool },
     Cast { expr: ExprId, target: SqlType },
     ArrayLit { elems: Vec<ExprId> },
-    FuncCall { name: str, args: Vec<ExprId>, star: bool, distinct: bool },
+    RowLit { elems: Vec<ExprId> },
+    Subscript { expr: ExprId, index: ExprId },
+    IntervalLit { spec: str },
+    AtTimeZone { expr: ExprId, tz: ExprId },
+    FuncCall {
+        name: str,
+        args: Vec<ExprId>,
+        star: bool,
+        distinct: bool,
+        filter: Option<ExprId> = .None,
+        order_by: Vec<OrderItem> = [],
+    },
+    WindowFunc {
+        name: str,
+        args: Vec<ExprId>,
+        star: bool,
+        partition_by: Vec<ExprId>,
+        order_by: Vec<OrderItem>,
+    },
     Case { operand: Option<ExprId>, whens: Vec<CaseWhen>, else_expr: Option<ExprId> },
 }
 
@@ -252,7 +281,8 @@ pub const FK_SET_NULL: u8 = 3u8
 @derive(std.Eq)
 pub enum AstTableConstraint {
     PrimaryKey { name: str, cols: Vec<str> },
-    Unique { name: str, cols: Vec<str> },
+    PrimaryKeyUsingIndex { name: str, idx_name: str },
+    Unique { name: str, cols: Vec<str>, nulls_not_distinct: bool = false },
     Check { name: str, expr_sql: str },
     ForeignKey {
         name: str,
@@ -261,6 +291,14 @@ pub enum AstTableConstraint {
         ref_table: str,
         ref_cols: Vec<str>,
         on_delete: u8,
+    },
+    ExcludeGist {
+        name: str,
+        eq_cols: Vec<str>,
+        range_lo_col: str,
+        range_hi_col: str,
+        lo_inc: bool,
+        hi_inc: bool,
     },
 }
 
@@ -274,6 +312,26 @@ pub struct AstColDef {
     pub default_expr: Option<ExprId>
     pub check_exprs: Vec<(str, str)> // (constraint_name, expr_sql)
     pub fk: Option<AstTableConstraint>
+    pub is_serial: bool = false
+    pub is_identity: bool = false
+    pub generated_expr: str = ""
+}
+
+@derive(std.Eq)
+pub enum AlterAction {
+    AddCol { if_not_exists: bool, col: AstColDef },
+    DropCol { if_exists: bool, name: str },
+    RenameCol { old_name: str, new_name: str },
+    RenameTable { new_name: str },
+    AlterColType { col_name: str, new_type: SqlType, using_expr: Option<ExprId> },
+    AlterColSetNotNull { col_name: str },
+    AlterColDropNotNull { col_name: str },
+    AlterColSetDefault { col_name: str, expr: ExprId },
+    AlterColDropDefault { col_name: str },
+    AddConstraint { constraint: AstTableConstraint, not_valid: bool },
+    DropConstraint { name: str, if_exists: bool },
+    ValidateConstraint { name: str },
+    RenameConstraint { old_name: str, new_name: str },
 }
 
 @derive(std.Eq)
@@ -305,6 +363,13 @@ pub enum Stmt {
     CreateSchema { if_not_exists: bool, name: str },
     DropSchema { if_exists: bool, name: str },
     CreateExtension { if_not_exists: bool, name: str },
+    CreateSequence { if_not_exists: bool, schema: str, name: str, start: i64, step: i64 },
+    DropSequence { if_exists: bool, schema: str, name: str },
+    AlterIndexRename { schema: str, old_name: str, new_name: str, if_exists: bool },
+    AlterTriggerRename { old_name: str, schema: str, table: str, new_name: str },
+    DropFunction { if_exists: bool, name: str },
+    DropTrigger { if_exists: bool, name: str, schema: str, table: str },
+    CommentOn,
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
     DropBranch { name: str },
@@ -325,28 +390,11 @@ pub enum Stmt {
         schema: str,
         name: str,
     },
-    AlterTableAddCol {
+    AlterTable {
         schema: str,
         name: str,
-        if_not_exists: bool,
-        col: AstColDef,
-    },
-    AlterTableAddConstraint {
-        schema: str,
-        name: str,
-        constraint: AstTableConstraint,
-        not_valid: bool,
-    },
-    AlterTableDropConstraint {
-        schema: str,
-        name: str,
-        constraint_name: str,
         if_exists: bool,
-    },
-    AlterTableValidateConstraint {
-        schema: str,
-        name: str,
-        constraint_name: str,
+        actions: Vec<AlterAction>,
     },
     CreateIndex {
         unique: bool,
@@ -356,6 +404,8 @@ pub enum Stmt {
         table: str,
         cols: Vec<str>,
         where_sql: str,
+        nulls_not_distinct: bool = false,
+        expr_sql: str = "",
     },
     DropIndex {
         if_exists: bool,
@@ -370,6 +420,7 @@ pub enum Stmt {
         on_conflict_cols: Vec<str>,
         on_conflict: OnConflictAction,
         returning: Vec<SelectItem>,
+        select_subq: Option<u32> = .None,
     },
     Update {
         schema: str,
@@ -378,6 +429,11 @@ pub enum Stmt {
         sets: Vec<SetAssign>,
         where_expr: Option<ExprId>,
         returning: Vec<SelectItem>,
+        multi_sets: Vec<(Vec<str>, ExprId)> = [],
+        from_schema: Option<str> = .None,
+        from_table: Option<str> = .None,
+        from_alias: Option<str> = .None,
+        from_joins: Vec<JoinClause> = [],
     },
     Delete {
         schema: str,
@@ -399,6 +455,12 @@ pub enum Stmt {
         limit: Option<ExprId>,
         offset: Option<ExprId>,
         contract: PlanContract,
+        distinct: bool = false,
+        distinct_on: Vec<ExprId> = [],
+        from_subquery: Option<u32> = .None,
+        from_func: Option<ExprId> = .None,
+        from_with_ordinality: bool = false,
+        from_col_aliases: Vec<str> = [],
     },
     Explain {
         from_schema: Option<str>,

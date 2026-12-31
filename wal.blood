@@ -40,6 +40,15 @@ pub const OP_CREATE_INDEX: u8 = 12u8
 pub const OP_DROP_INDEX: u8 = 13u8
 pub const OP_ALTER_ADD_CONSTRAINT: u8 = 14u8
 pub const OP_ALTER_DROP_CONSTRAINT: u8 = 15u8
+pub const OP_ALTER_DROP_COL: u8 = 16u8
+pub const OP_ALTER_RENAME_TABLE: u8 = 17u8
+pub const OP_ALTER_RENAME_COL: u8 = 18u8
+pub const OP_ALTER_COL_MOD: u8 = 19u8
+pub const OP_ALTER_RENAME_CONSTRAINT: u8 = 20u8
+pub const OP_ALTER_RENAME_INDEX: u8 = 21u8
+pub const OP_ADD_EXCLUDE: u8 = 22u8
+pub const OP_SEQ_SET: u8 = 23u8
+pub const OP_PROMOTE_PK_INDEX: u8 = 24u8
 
 pub const CON_KIND_CHECK: u8 = 1u8
 pub const CON_KIND_UNIQUE: u8 = 2u8
@@ -87,6 +96,9 @@ pub struct WalColSpec {
     pub default_kind: u8
     pub default_lit: str
     pub missing_val: DynVal
+    pub is_dropped: bool = false
+    pub identity_seq: str = ""
+    pub generated_expr: str = ""
 }
 
 pub struct WalColDiff {
@@ -100,6 +112,17 @@ pub struct WalIndexSpec {
     pub is_unique: bool
     pub is_pk: bool
     pub pred_sql: str
+    pub nulls_not_distinct: bool = false
+    pub expr_sql: str = ""
+}
+
+pub struct WalExcludeSpec {
+    pub name: str
+    pub eq_attnums: Vec<u16>
+    pub range_lo_att: u16
+    pub range_hi_att: u16
+    pub lo_inc: bool
+    pub hi_inc: bool
 }
 
 pub struct WalCheckSpec {
@@ -147,6 +170,23 @@ pub enum WalOp {
         fk: Option<WalFkSpec>,
     },
     AlterDropConstraint { table_oid: u32, constraint_name: str },
+    AlterDropCol { table_oid: u32, attnum: u16 },
+    AlterRenameTable { table_oid: u32, new_name: str },
+    AlterRenameCol { table_oid: u32, attnum: u16, new_name: str },
+    AlterColMod {
+        table_oid: u32,
+        attnum: u16,
+        type_oid: u32,
+        not_null: bool,
+        default_kind: u8,
+        default_lit: str,
+        missing_val: DynVal,
+    },
+    AlterRenameConstraint { table_oid: u32, old_name: str, new_name: str },
+    AlterRenameIndex { table_oid: u32, old_name: str, new_name: str },
+    AddExclude { table_oid: u32, excl: WalExcludeSpec },
+    SeqSet { seq_name: str, current_val: i64, is_called: bool, step: i64, is_drop: bool },
+    PromotePkIndex { table_oid: u32, idx_name: str, pk_name: str },
 }
 
 pub struct WalRecord {
@@ -235,22 +275,49 @@ pub fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalErr
     out.push_u16_le(col.attnum)
     push_len_str(mut out, col.name)
     out.push_u32_le(col.type_oid)
-    let flags: u8 = (if col.not_null { 1u8 } else { 0u8 }) | (if col.is_pk { 2u8 } else { 0u8 })
+    let has_ext: bool = col.identity_seq.len() > 0u64 || col.generated_expr.len() > 0u64
+    let flags: u8 = (if col.not_null { 1u8 } else { 0u8 })
+        | (if col.is_pk { 2u8 } else { 0u8 })
+        | (if col.is_dropped { 4u8 } else { 0u8 })
+        | (if has_ext { 8u8 } else { 0u8 })
     out.push_byte(flags)
     out.push_byte(col.default_kind)
     push_len_str(mut out, col.default_lit)
     encode_dyn_val(col.missing_val, mut out, 0u64)?
+    if has_ext {
+        push_len_str(mut out, col.identity_seq)
+        push_len_str(mut out, col.generated_expr)
+    }
 }
 
 pub fn encode_index_spec(idx: WalIndexSpec, mut out: std.bytes.Bytes) {
     push_len_str(mut out, idx.name)
-    let flags: u8 = (if idx.is_unique { 1u8 } else { 0u8 }) | (if idx.is_pk { 2u8 } else { 0u8 })
+    let has_expr: bool = idx.expr_sql.len() > 0u64
+    let flags: u8 = (if idx.is_unique { 1u8 } else { 0u8 })
+        | (if idx.is_pk { 2u8 } else { 0u8 })
+        | (if idx.nulls_not_distinct { 4u8 } else { 0u8 })
+        | (if has_expr { 8u8 } else { 0u8 })
     out.push_byte(flags)
     out.push_u16_le(idx.col_attnums.len().to_u16())
     for i in 0..idx.col_attnums.len() {
         out.push_u16_le(idx.col_attnums[i])
     }
     push_len_str(mut out, idx.pred_sql)
+    if has_expr {
+        push_len_str(mut out, idx.expr_sql)
+    }
+}
+
+pub fn encode_exclude_spec(ex: WalExcludeSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, ex.name)
+    out.push_u16_le(ex.eq_attnums.len().to_u16())
+    for i in 0..ex.eq_attnums.len() {
+        out.push_u16_le(ex.eq_attnums[i])
+    }
+    out.push_u16_le(ex.range_lo_att)
+    out.push_u16_le(ex.range_hi_att)
+    let bflags: u8 = (if ex.lo_inc { 1u8 } else { 0u8 }) | (if ex.hi_inc { 2u8 } else { 0u8 })
+    out.push_byte(bflags)
 }
 
 pub fn encode_check_spec(chk: WalCheckSpec, mut out: std.bytes.Bytes) {
@@ -399,6 +466,63 @@ pub fn encode_op_v2(
             out.push_u32_le(table_oid)
             push_len_str(mut out, constraint_name)
         }
+        .AlterDropCol { table_oid, attnum } => {
+            out.push_byte(OP_ALTER_DROP_COL)
+            out.push_u32_le(table_oid)
+            out.push_u16_le(attnum)
+        }
+        .AlterRenameTable { table_oid, new_name } => {
+            out.push_byte(OP_ALTER_RENAME_TABLE)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, new_name)
+        }
+        .AlterRenameCol { table_oid, attnum, new_name } => {
+            out.push_byte(OP_ALTER_RENAME_COL)
+            out.push_u32_le(table_oid)
+            out.push_u16_le(attnum)
+            push_len_str(mut out, new_name)
+        }
+        .AlterColMod { table_oid, attnum, type_oid, not_null, default_kind, default_lit, missing_val } => {
+            out.push_byte(OP_ALTER_COL_MOD)
+            out.push_u32_le(table_oid)
+            out.push_u16_le(attnum)
+            out.push_u32_le(type_oid)
+            out.push_byte(if not_null { 1u8 } else { 0u8 })
+            out.push_byte(default_kind)
+            push_len_str(mut out, default_lit)
+            encode_dyn_val(missing_val, mut out, 0u64)?
+        }
+        .AlterRenameConstraint { table_oid, old_name, new_name } => {
+            out.push_byte(OP_ALTER_RENAME_CONSTRAINT)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, old_name)
+            push_len_str(mut out, new_name)
+        }
+        .AlterRenameIndex { table_oid, old_name, new_name } => {
+            out.push_byte(OP_ALTER_RENAME_INDEX)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, old_name)
+            push_len_str(mut out, new_name)
+        }
+        .AddExclude { table_oid, excl } => {
+            out.push_byte(OP_ADD_EXCLUDE)
+            out.push_u32_le(table_oid)
+            encode_exclude_spec(excl, mut out)
+        }
+        .SeqSet { seq_name, current_val, is_called, step, is_drop } => {
+            out.push_byte(OP_SEQ_SET)
+            push_len_str(mut out, seq_name)
+            out.push_u64_le(current_val.to_u64())
+            out.push_u64_le(step.to_u64())
+            let fl: u8 = (if is_called { 1u8 } else { 0u8 }) | (if is_drop { 2u8 } else { 0u8 })
+            out.push_byte(fl)
+        }
+        .PromotePkIndex { table_oid, idx_name, pk_name } => {
+            out.push_byte(OP_PROMOTE_PK_INDEX)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, idx_name)
+            push_len_str(mut out, pk_name)
+        }
     }
 
     let body_end: u64 = out.len()
@@ -518,6 +642,16 @@ pub fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fail
     let default_kind: u8 = data[p3 + 1u64]
     let (default_lit, p4) = read_len_str(data, p3 + 2u64, end)?
     let (missing_val, p5) = decode_dyn_val(data, p4, end, 0u64)?
+    let id_seq: str = ""
+    let gen_expr: str = ""
+    let cur: u64 = p5
+    if (flags & 8u8) != 0u8 {
+        let (s1, p6) = read_len_str(data, cur, end)?
+        let (s2, p7) = read_len_str(data, p6, end)?
+        id_seq = s1
+        gen_expr = s2
+        cur = p7
+    }
     (
         WalColSpec {
             attnum,
@@ -528,8 +662,11 @@ pub fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fail
             default_kind,
             default_lit,
             missing_val,
+            is_dropped: (flags & 4u8) != 0u8,
+            identity_seq: id_seq,
+            generated_expr: gen_expr,
         },
-        p5,
+        cur,
     )
 }
 
@@ -547,6 +684,13 @@ pub fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) 
         cur = np
     }
     let (pred_sql, p3) = read_len_str(data, cur, end)?
+    let expr_sql: str = ""
+    let p_end: u64 = p3
+    if (flags & 8u8) != 0u8 {
+        let (es, p4) = read_len_str(data, p3, end)?
+        expr_sql = es
+        p_end = p4
+    }
     (
         WalIndexSpec {
             name,
@@ -554,8 +698,38 @@ pub fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) 
             is_unique: (flags & 1u8) != 0u8,
             is_pk: (flags & 2u8) != 0u8,
             pred_sql,
+            nulls_not_distinct: (flags & 4u8) != 0u8,
+            expr_sql,
         },
-        p3,
+        p_end,
+    )
+}
+
+pub fn decode_exclude_spec(data: [u8], pos: u64, end: u64) -> (WalExcludeSpec, u64) fails { WalError } {
+    let (name, p1) = read_len_str(data, pos, end)?
+    let (ne_u, p2) = read_u16_le(data, p1, end)?
+    let ne: u64 = ne_u.to_u64()
+    let eq_attnums: Vec<u16> = Vec.with_capacity(ne)
+    let cur: u64 = p2
+    for _ in 0..ne {
+        let (att, np) = read_u16_le(data, cur, end)?
+        eq_attnums.push(att)
+        cur = np
+    }
+    let (lo_att, p3) = read_u16_le(data, cur, end)?
+    let (hi_att, p4) = read_u16_le(data, p3, end)?
+    if p4 >= end { fail .CorruptRecord }
+    let bf: u8 = data[p4]
+    (
+        WalExcludeSpec {
+            name,
+            eq_attnums,
+            range_lo_att: lo_att,
+            range_hi_att: hi_att,
+            lo_inc: (bf & 1u8) != 0u8,
+            hi_inc: (bf & 2u8) != 0u8,
+        },
+        p4 + 1u64,
     )
 }
 
@@ -760,6 +934,72 @@ fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fai
         let (constraint_name, p2) = read_len_str(data, p1, body_end)?
         if p2 != body_end { fail .CorruptRecord }
         return .AlterDropConstraint { table_oid, constraint_name }
+    }
+    if op_tag == OP_ALTER_DROP_COL {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (attnum, p2) = read_u16_le(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .AlterDropCol { table_oid, attnum }
+    }
+    if op_tag == OP_ALTER_RENAME_TABLE {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (new_name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .AlterRenameTable { table_oid, new_name }
+    }
+    if op_tag == OP_ALTER_RENAME_COL {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (attnum, p2) = read_u16_le(data, p1, body_end)?
+        let (new_name, p3) = read_len_str(data, p2, body_end)?
+        if p3 != body_end { fail .CorruptRecord }
+        return .AlterRenameCol { table_oid, attnum, new_name }
+    }
+    if op_tag == OP_ALTER_COL_MOD {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (attnum, p2) = read_u16_le(data, p1, body_end)?
+        let (type_oid, p3) = read_u32_le(data, p2, body_end)?
+        if p3 + 2u64 > body_end { fail .CorruptRecord }
+        let not_null: bool = data[p3] != 0u8
+        let default_kind: u8 = data[p3 + 1u64]
+        let (default_lit, p4) = read_len_str(data, p3 + 2u64, body_end)?
+        let (missing_val, p5) = decode_dyn_val(data, p4, body_end, 0u64)?
+        if p5 != body_end { fail .CorruptRecord }
+        return .AlterColMod { table_oid, attnum, type_oid, not_null, default_kind, default_lit, missing_val }
+    }
+    if op_tag == OP_ALTER_RENAME_CONSTRAINT {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (old_name, p2) = read_len_str(data, p1, body_end)?
+        let (new_name, p3) = read_len_str(data, p2, body_end)?
+        if p3 != body_end { fail .CorruptRecord }
+        return .AlterRenameConstraint { table_oid, old_name, new_name }
+    }
+    if op_tag == OP_ALTER_RENAME_INDEX {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (old_name, p2) = read_len_str(data, p1, body_end)?
+        let (new_name, p3) = read_len_str(data, p2, body_end)?
+        if p3 != body_end { fail .CorruptRecord }
+        return .AlterRenameIndex { table_oid, old_name, new_name }
+    }
+    if op_tag == OP_ADD_EXCLUDE {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (excl, p2) = decode_exclude_spec(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .AddExclude { table_oid, excl }
+    }
+    if op_tag == OP_SEQ_SET {
+        let (seq_name, p1) = read_len_str(data, p, body_end)?
+        let (cv_u, p2) = read_u64_le(data, p1, body_end)?
+        let (st_u, p3) = read_u64_le(data, p2, body_end)?
+        if p3 + 1u64 != body_end { fail .CorruptRecord }
+        let fl: u8 = data[p3]
+        return .SeqSet { seq_name, current_val: cv_u.to_i64(), is_called: (fl & 1u8) != 0u8, step: st_u.to_i64(), is_drop: (fl & 2u8) != 0u8 }
+    }
+    if op_tag == OP_PROMOTE_PK_INDEX {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (idx_name, p2) = read_len_str(data, p1, body_end)?
+        let (pk_name, p3) = read_len_str(data, p2, body_end)?
+        if p3 != body_end { fail .CorruptRecord }
+        return .PromotePkIndex { table_oid, idx_name, pk_name }
     }
     fail .CorruptRecord
 }

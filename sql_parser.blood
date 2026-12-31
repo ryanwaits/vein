@@ -46,6 +46,7 @@ pub enum TokKind {
     TildeStar,   // ~*
     BangTilde,   // !~
     BangTildeStar, // !~*
+    Overlap,     // &&
     Eof,
 }
 
@@ -324,6 +325,11 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
                 i += 2u64
                 continue
             }
+            if b == '&' && b2 == '&' {
+                out.push(Token { kind: .Overlap, start: i.to_u32(), len: 2u32 })
+                i += 2u64
+                continue
+            }
         }
 
         // Single-char punctuation / operators
@@ -546,7 +552,7 @@ fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
         else if name == "int8" || name == "bigint" || name == "bigserial" { 20u32 }
         else if name == "int2" || name == "smallint" || name == "smallserial" { 21u32 }
         else if name == "int4" || name == "int" || name == "integer" || name == "serial" { 23u32 }
-        else if name == "oid" { 26u32 }
+        else if name == "oid" || name == "regclass" { 26u32 }
         else if name == "float8" || name == "double precision" || name == "real" || name == "float4" { 701u32 }
         else if name == "varchar" || name == "character varying" || name == "char" || name == "character" { 1043u32 }
         else if name == "timestamp" || name == "timestamp without time zone" { 1114u32 }
@@ -639,12 +645,28 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
     while true {
         let tk: Token = p_peek(p)
 
-        // Postfix: ::type cast (highest precedence = 90)
+        // Postfix: ::type cast (bp = 90) or array subscript [idx] (bp = 88)
         if tk.kind == .ColonColon {
             if 90u8 < min_bp { break }
             p.pos += 1u64
             let target: SqlType = p_parse_sql_type(mut p)?
             lhs = expr_arena_push(mut arena, .Cast { expr: lhs, target })
+            continue
+        }
+        if tk.kind == .LBracket {
+            if 88u8 < min_bp { break }
+            p.pos += 1u64
+            let idx_e: ExprId = p_parse_expr(mut p, mut arena)?
+            p_expect_kind(mut p, .RBracket, "']' closing subscript")?
+            lhs = expr_arena_push(mut arena, .Subscript { expr: lhs, index: idx_e })
+            continue
+        }
+        // Postfix: AT TIME ZONE expr (bp = 55)
+        if tok_is_kw(p.sql, tk, "at") && p_is_kw_at(p, 1u64, "time") && p_is_kw_at(p, 2u64, "zone") {
+            if 55u8 < min_bp { break }
+            p.pos += 3u64
+            let tz_e: ExprId = p_parse_expr_bp(mut p, mut arena, 56u8)?
+            lhs = expr_arena_push(mut arena, .AtTimeZone { expr: lhs, tz: tz_e })
             continue
         }
 
@@ -836,7 +858,7 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
         return expr_arena_push(mut arena, .Unary { op: .Pos, expr: inner })
     }
 
-    // Parenthesized expression OR scalar subquery `(SELECT ...)`
+    // Parenthesized expression, row-value tuple `(a, b)`, OR scalar subquery `(SELECT ...)`
     if tk.kind == .LParen {
         p.pos += 1u64
         if p_is_kw(p, "select") {
@@ -845,9 +867,36 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
             let sid: u32 = expr_arena_push_subquery(mut arena, move plan)
             return expr_arena_push(mut arena, .ScalarSubquery { subq_id: sid })
         }
-        let inner: ExprId = p_parse_expr(mut p, mut arena)?
+        let first: ExprId = p_parse_expr(mut p, mut arena)?
+        if p_eat_kind(mut p, .Comma) {
+            let elems: Vec<ExprId> = [first]
+            while true {
+                elems.push(p_parse_expr(mut p, mut arena)?)
+                if !p_eat_kind(mut p, .Comma) { break }
+            }
+            p_expect_kind(mut p, .RParen, "')' closing row value")?
+            return expr_arena_push(mut arena, .RowLit { elems })
+        }
         p_expect_kind(mut p, .RParen, "')'")?
-        return inner
+        return first
+    }
+
+    // INTERVAL '1 day'
+    if tok_is_kw(p.sql, tk, "interval") && p_peek_at(p, 1u64).kind == .StrLit {
+        p.pos += 1u64
+        let stk: Token = p_bump(mut p)
+        return expr_arena_push(mut arena, .IntervalLit { spec: decode_str_lit(p.sql, stk) })
+    }
+
+    // EXTRACT(field FROM expr)
+    if tok_is_kw(p.sql, tk, "extract") && p_peek_at(p, 1u64).kind == .LParen {
+        p.pos += 2u64
+        let field: str = p_expect_ident(mut p)?
+        p_expect_kw(mut p, "from")?
+        let src: ExprId = p_parse_expr(mut p, mut arena)?
+        p_expect_kind(mut p, .RParen, "')' closing EXTRACT")?
+        let f_eid: ExprId = expr_arena_push(mut arena, .Str(field))
+        return expr_arena_push(mut arena, .FuncCall { name: "extract", args: [f_eid, src], star: false, distinct: false })
     }
 
     // NULL / TRUE / FALSE
@@ -944,7 +993,7 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
         return expr_arena_push(mut arena, .Param(num.to_u32()))
     }
 
-    // Identifier: function call `fn(...)` OR column ref `[table.]col`
+    // Identifier: function call `fn(...) [ORDER BY ...] [FILTER (WHERE ...)] [OVER (...)]` OR column ref `[table.]col`
     if tk.kind == .Ident || tk.kind == .QuotedIdent {
         p.pos += 1u64
         let name: str = decode_ident(p.sql, tk)
@@ -952,6 +1001,7 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
             let star: bool = false
             let distinct: bool = false
             let args: Vec<ExprId> = []
+            let fn_order: Vec<OrderItem> = []
             if !p_eat_kind(mut p, .RParen) {
                 if p_eat_kind(mut p, .Star) {
                     star = true
@@ -962,10 +1012,47 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
                         args.push(p_parse_expr(mut p, mut arena)?)
                         if !p_eat_kind(mut p, .Comma) { break }
                     }
+                    if p_is_kw(p, "order") && p_is_kw_at(p, 1u64, "by") {
+                        p.pos += 2u64
+                        fn_order = p_parse_order_items(mut p, mut arena)?
+                    }
                     p_expect_kind(mut p, .RParen, "')'")?
                 }
             }
-            return expr_arena_push(mut arena, .FuncCall { name, args, star, distinct })
+            // Optional aggregate FILTER (WHERE pred)
+            let filter_expr: Option<ExprId> = .None
+            if p_is_kw(p, "filter") && p_peek_at(p, 1u64).kind == .LParen {
+                p.pos += 2u64
+                p_expect_kw(mut p, "where")?
+                filter_expr = .Some(p_parse_expr(mut p, mut arena)?)
+                p_expect_kind(mut p, .RParen, "')' closing FILTER")?
+            }
+            // Optional window OVER ([PARTITION BY ...] [ORDER BY ...])
+            if p_is_kw(p, "over") && p_peek_at(p, 1u64).kind == .LParen {
+                p.pos += 2u64
+                let part_by: Vec<ExprId> = []
+                let win_ord: Vec<OrderItem> = []
+                if p_is_kw(p, "partition") && p_is_kw_at(p, 1u64, "by") {
+                    p.pos += 2u64
+                    while true {
+                        part_by.push(p_parse_expr(mut p, mut arena)?)
+                        if !p_eat_kind(mut p, .Comma) { break }
+                    }
+                }
+                if p_is_kw(p, "order") && p_is_kw_at(p, 1u64, "by") {
+                    p.pos += 2u64
+                    win_ord = p_parse_order_items(mut p, mut arena)?
+                }
+                p_expect_kind(mut p, .RParen, "')' closing OVER(...)")?
+                return expr_arena_push(mut arena, .WindowFunc {
+                    name,
+                    args,
+                    star,
+                    partition_by: part_by,
+                    order_by: win_ord,
+                })
+            }
+            return expr_arena_push(mut arena, .FuncCall { name, args, star, distinct, filter: filter_expr, order_by: fn_order })
         }
         if p_eat_kind(mut p, .Dot) {
             let col: str = p_expect_ident(mut p)?
@@ -1087,12 +1174,32 @@ fn p_parse_fk_on_delete(mut p: Parser) -> u8 {
     on_del
 }
 
+fn p_parse_order_items(mut p: Parser, mut arena: ExprArena) -> Vec<OrderItem> fails { SqlError } {
+    let order_by: Vec<OrderItem> = []
+    while true {
+        let oe: ExprId = p_parse_expr(mut p, mut arena)?
+        let desc: bool = if p_eat_kw(mut p, "desc") { true } else { let _ = p_eat_kw(mut p, "asc"); false }
+        let nulls_first: Option<bool> = if p_eat_kw(mut p, "nulls") {
+            if p_eat_kw(mut p, "first") { .Some(true) }
+            else { p_expect_kw(mut p, "last")?; .Some(false) }
+        } else {
+            .None
+        }
+        order_by.push(OrderItem { expr: oe, desc, nulls_first })
+        if !p_eat_kind(mut p, .Comma) { break }
+    }
+    order_by
+}
+
 fn p_parse_col_def(mut p: Parser, mut arena: ExprArena) -> AstColDef fails { SqlError } {
     let name: str = p_expect_ident(mut p)?
     let sql_type: SqlType = p_parse_sql_type(mut p)?
-    let not_null: bool = false
+    let is_serial: bool = sql_type.name == "serial" || sql_type.name == "bigserial" || sql_type.name == "smallserial"
+    let not_null: bool = is_serial
     let is_pk: bool = false
     let is_unique: bool = false
+    let is_identity: bool = false
+    let generated_expr: str = ""
     let default_expr: Option<ExprId> = .None
     let check_exprs: Vec<(str, str)> = []
     let fk: Option<AstTableConstraint> = .None
@@ -1101,6 +1208,20 @@ fn p_parse_col_def(mut p: Parser, mut arena: ExprArena) -> AstColDef fails { Sql
     while p_peek(p).kind != .Comma && p_peek(p).kind != .RParen && p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
         if p_eat_kw(mut p, "constraint") {
             pending_cname = p_expect_ident(mut p)?
+            continue
+        }
+        if p_eat_kw(mut p, "generated") {
+            let _ = p_eat_kw(mut p, "always") || (p_eat_kw(mut p, "by") && p_eat_kw(mut p, "default"))
+            p_expect_kw(mut p, "as")?
+            if p_eat_kw(mut p, "identity") {
+                is_identity = true
+                not_null = true
+                if p_peek(p).kind == .LParen { p_skip_balanced_parens(mut p)? }
+            } else if p_peek(p).kind == .LParen {
+                generated_expr = p_capture_balanced_parens_sql(mut p)?
+                let _ = parse_sql_expr(generated_expr)?
+                let _ = p_eat_kw(mut p, "stored")
+            }
             continue
         }
         if p_eat_kw(mut p, "primary") {
@@ -1131,7 +1252,6 @@ fn p_parse_col_def(mut p: Parser, mut arena: ExprArena) -> AstColDef fails { Sql
         }
         if p_eat_kw(mut p, "check") {
             let expr_sql: str = p_capture_balanced_parens_sql(mut p)?
-            // Validate CHECK expression parses cleanly at DDL time
             let _ = parse_sql_expr(expr_sql)?
             let cname: str = if pending_cname.len() > 0u64 { pending_cname.clone() } else { "${name}_check" }
             check_exprs.push((cname, expr_sql))
@@ -1158,11 +1278,22 @@ fn p_parse_col_def(mut p: Parser, mut arena: ExprArena) -> AstColDef fails { Sql
             pending_cname = ""
             continue
         }
-        // Skip unknown trailing constraint token safely
         p.pos += 1u64
     }
 
-    AstColDef { name, sql_type, not_null, is_pk, is_unique, default_expr, check_exprs, fk }
+    AstColDef {
+        name,
+        sql_type,
+        not_null,
+        is_pk,
+        is_unique,
+        default_expr,
+        check_exprs,
+        fk,
+        is_serial,
+        is_identity,
+        generated_expr,
+    }
 }
 
 fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableConstraint> fails { SqlError } {
@@ -1172,19 +1303,25 @@ fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableCo
     }
     if p_eat_kw(mut p, "primary") {
         p_expect_kw(mut p, "key")?
+        if p_eat_kw(mut p, "using") {
+            p_expect_kw(mut p, "index")?
+            let idx_name: str = p_expect_ident(mut p)?
+            let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_pkey" }
+            return .Some(.PrimaryKeyUsingIndex { name: nm, idx_name })
+        }
         let cols: Vec<str> = p_parse_ident_list_parens(mut p)?
         let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_pkey" }
         return .Some(.PrimaryKey { name: nm, cols })
     }
     if p_eat_kw(mut p, "unique") {
-        // Optional NULLS [NOT] DISTINCT (accepted; default is NULLS DISTINCT)
+        let nulls_not_distinct: bool = false
         if p_eat_kw(mut p, "nulls") {
-            let _ = p_eat_kw(mut p, "not")
+            nulls_not_distinct = p_eat_kw(mut p, "not")
             p_expect_kw(mut p, "distinct")?
         }
         let cols: Vec<str> = p_parse_ident_list_parens(mut p)?
         let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_unique" }
-        return .Some(.Unique { name: nm, cols })
+        return .Some(.Unique { name: nm, cols, nulls_not_distinct })
     }
     if p_eat_kw(mut p, "check") {
         let expr_sql: str = p_capture_balanced_parens_sql(mut p)?
@@ -1205,6 +1342,55 @@ fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableCo
         let on_delete: u8 = p_parse_fk_on_delete(mut p)
         let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_fkey" }
         return .Some(.ForeignKey { name: nm, cols, ref_schema, ref_table, ref_cols, on_delete })
+    }
+    if p_eat_kw(mut p, "exclude") {
+        if p_eat_kw(mut p, "using") {
+            let _ = p_expect_ident(mut p)?
+        }
+        p_expect_kind(mut p, .LParen, "'(' in EXCLUDE USING gist")?
+        let eq_cols: Vec<str> = []
+        let range_lo_col: str = ""
+        let range_hi_col: str = ""
+        let lo_inc: bool = true
+        let hi_inc: bool = false
+        let saw_range: bool = false
+        while !p_eat_kind(mut p, .RParen) {
+            if p_peek(p).kind == .Eof { fail syn_err("unterminated EXCLUDE constraint") }
+            let item_name: str = p_expect_ident(mut p)?
+            if p_eat_kind(mut p, .LParen) {
+                // Range constructor: int8range(lo, hi [, bounds]) / int4range / numrange / tstzrange
+                let lo_c: str = p_expect_ident(mut p)?
+                p_expect_kind(mut p, .Comma, "',' in range exclude")?
+                let hi_c: str = p_expect_ident(mut p)?
+                let bstr: str = "[)"
+                if p_eat_kind(mut p, .Comma) {
+                    let btk: Token = p_bump(mut p)
+                    if btk.kind == .StrLit { bstr = decode_str_lit(p.sql, btk) }
+                }
+                p_expect_kind(mut p, .RParen, "')' closing range constructor")?
+                p_expect_kw(mut p, "with")?
+                // Expect `&&` (lexed as two unexpected chars? wait - handle `&&` or skip operator token)
+                // Consume operator token(s) up to ',' or ')'
+                while p_peek(p).kind != .Comma && p_peek(p).kind != .RParen && p_peek(p).kind != .Eof {
+                    p.pos += 1u64
+                }
+                range_lo_col = lo_c
+                range_hi_col = hi_c
+                lo_inc = bstr.len() >= 1u64 && bstr.byte(0u64) == '['
+                hi_inc = bstr.len() >= 2u64 && bstr.byte(1u64) == ']'
+                saw_range = true
+            } else {
+                p_expect_kw(mut p, "with")?
+                p_expect_kind(mut p, .Eq, "'=' after WITH in EXCLUDE")?
+                eq_cols.push(item_name)
+            }
+            let _ = p_eat_kind(mut p, .Comma)
+        }
+        if !saw_range {
+            fail SqlError { sqlstate: "0A000", message: "EXCLUDE constraint without range overlap clause is not supported", hint: "" }
+        }
+        let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_excl" }
+        return .Some(.ExcludeGist { name: nm, eq_cols, range_lo_col, range_hi_col, lo_inc, hi_inc })
     }
     p_skip_table_constraint(mut p)
     .None
@@ -1394,6 +1580,34 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
             return .CreateExtension { if_not_exists, name }
         }
+        if p_eat_kw(mut p, "sequence") {
+            let if_not_exists: bool = false
+            if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                if_not_exists = true
+                p.pos += 3u64
+            }
+            let (schema, name) = p_parse_table_name(mut p)?
+            let start_v: i64 = 1i64
+            let step_v: i64 = 1i64
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "start") {
+                    let _ = p_eat_kw(mut p, "with")
+                    let neg: bool = p_eat_kind(mut p, .Minus)
+                    let tk: Token = p_bump(mut p)
+                    let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, tk))).ok() ?? 1i64
+                    start_v = if neg { -v } else { v }
+                } else if p_eat_kw(mut p, "increment") {
+                    let _ = p_eat_kw(mut p, "by")
+                    let neg: bool = p_eat_kind(mut p, .Minus)
+                    let tk: Token = p_bump(mut p)
+                    let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, tk))).ok() ?? 1i64
+                    step_v = if neg { -v } else { v }
+                } else {
+                    p.pos += 1u64
+                }
+            }
+            return .CreateSequence { if_not_exists, schema, name, start: start_v, step: step_v }
+        }
         if p_eat_kw(mut p, "branch") {
             let name: str = p_expect_ident(mut p)?
             let parent: Option<str> = if p_eat_kw(mut p, "from") {
@@ -1428,7 +1642,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             let constraints: Vec<AstTableConstraint> = []
             while !p_eat_kind(mut p, .RParen) {
                 if p_peek(p).kind == .Eof { fail syn_err("unterminated CREATE TABLE") }
-                if p_is_kw(p, "primary") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "constraint") || p_is_kw(p, "foreign") {
+                if p_is_kw(p, "primary") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "constraint") || p_is_kw(p, "foreign") || p_is_kw(p, "exclude") {
                     if p_parse_table_constraint(mut p, name)? is .Some(tc) {
                         constraints.push(move tc)
                     }
@@ -1454,7 +1668,40 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             if p_eat_kw(mut p, "using") {
                 let _ = p_expect_ident(mut p)?
             }
-            let cols: Vec<str> = p_parse_ident_list_parens(mut p)?
+            // Parse index column list OR single expression index `(lower(email))`
+            let cols: Vec<str> = []
+            let expr_sql: str = ""
+            let open_pos: u64 = p.pos
+            let is_expr_idx: bool = false
+            p_expect_kind(mut p, .LParen, "'(' in CREATE INDEX")?
+            let first_inner_start: u64 = p_peek(p).start.to_u64()
+            if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent) && p_peek_at(p, 1u64).kind == .LParen {
+                is_expr_idx = true
+            } else if p_peek(p).kind == .LParen {
+                is_expr_idx = true
+            }
+            if is_expr_idx {
+                p.pos = open_pos
+                expr_sql = p_capture_balanced_parens_sql(mut p)?
+            } else {
+                let _ = first_inner_start
+                if !p_eat_kind(mut p, .RParen) {
+                    while true {
+                        cols.push(p_expect_ident(mut p)?)
+                        let _ = p_eat_kw(mut p, "asc") || p_eat_kw(mut p, "desc")
+                        if p_eat_kw(mut p, "nulls") {
+                            let _ = p_eat_kw(mut p, "first") || p_eat_kw(mut p, "last")
+                        }
+                        if !p_eat_kind(mut p, .Comma) { break }
+                    }
+                    p_expect_kind(mut p, .RParen, "')'")?
+                }
+            }
+            let nulls_not_distinct: bool = false
+            if p_eat_kw(mut p, "nulls") {
+                nulls_not_distinct = p_eat_kw(mut p, "not")
+                p_expect_kw(mut p, "distinct")?
+            }
             let where_sql: str = ""
             if p_eat_kw(mut p, "where") {
                 let start_pos: u64 = p_peek(p).start.to_u64()
@@ -1470,19 +1717,76 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 }
             }
             let final_name: str = if idx_name.len() > 0u64 { idx_name } else { "${table}_idx" }
-            return .CreateIndex { unique: is_unique_idx, if_not_exists, name: final_name, schema, table, cols, where_sql }
+            return .CreateIndex { unique: is_unique_idx, if_not_exists, name: final_name, schema, table, cols, where_sql, nulls_not_distinct, expr_sql }
         }
         fail syn_err("unsupported CREATE statement")
     }
 
+    // COMMENT ON ...
+    if p_eat_kw(mut p, "comment") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .CommentOn
+    }
+
     // DROP ...
     if p_eat_kw(mut p, "drop") {
+        if p_eat_kw(mut p, "sequence") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let (schema, name) = p_parse_table_name(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropSequence { if_exists, schema, name }
+        }
+        if p_eat_kw(mut p, "function") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let name: str = p_expect_ident(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropFunction { if_exists, name }
+        }
+        if p_eat_kw(mut p, "trigger") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let name: str = p_expect_ident(mut p)?
+            p_expect_kw(mut p, "on")?
+            let (schema, table) = p_parse_table_name(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropTrigger { if_exists, name, schema, table }
+        }
         if p_eat_kw(mut p, "schema") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
             let name: str = p_expect_ident(mut p)?
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
             return .DropSchema { if_exists, name }
+        }
+        if p_eat_kw(mut p, "sequence") {
+            let if_not_exists: bool = false
+            if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                if_not_exists = true
+                p.pos += 3u64
+            }
+            let (schema, name) = p_parse_table_name(mut p)?
+            let start_v: i64 = 1i64
+            let step_v: i64 = 1i64
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "start") {
+                    let _ = p_eat_kw(mut p, "with")
+                    let neg: bool = p_eat_kind(mut p, .Minus)
+                    let tk: Token = p_bump(mut p)
+                    let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, tk))).ok() ?? 1i64
+                    start_v = if neg { -v } else { v }
+                } else if p_eat_kw(mut p, "increment") {
+                    let _ = p_eat_kw(mut p, "by")
+                    let neg: bool = p_eat_kind(mut p, .Minus)
+                    let tk: Token = p_bump(mut p)
+                    let v: i64 = (try std.num.parse_i64(tok_raw(p.sql, tk))).ok() ?? 1i64
+                    step_v = if neg { -v } else { v }
+                } else {
+                    p.pos += 1u64
+                }
+            }
+            return .CreateSequence { if_not_exists, schema, name, start: start_v, step: step_v }
         }
         if p_eat_kw(mut p, "branch") {
             let name: str = p_expect_ident(mut p)?
@@ -1513,44 +1817,129 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         fail syn_err("unsupported DROP statement")
     }
 
-    // ALTER TABLE [ONLY] <tbl> ADD COLUMN | ADD CONSTRAINT | DROP CONSTRAINT | VALIDATE CONSTRAINT
+    // ALTER INDEX / ALTER TRIGGER / ALTER TABLE (multi-action!)
     if p_eat_kw(mut p, "alter") {
-        p_expect_kw(mut p, "table")?
-        let _ = p_eat_kw(mut p, "only")
-        let (schema, name) = p_parse_table_name(mut p)?
-        if p_eat_kw(mut p, "drop") {
-            p_expect_kw(mut p, "constraint")?
+        if p_eat_kw(mut p, "index") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
-            let cname: str = p_expect_ident(mut p)?
-            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-            return .AlterTableDropConstraint { schema, name, constraint_name: cname, if_exists }
+            let (schema, old_name) = p_parse_table_name(mut p)?
+            p_expect_kw(mut p, "rename")?
+            p_expect_kw(mut p, "to")?
+            let new_name: str = p_expect_ident(mut p)?
+            return .AlterIndexRename { schema, old_name, new_name, if_exists }
         }
-        if p_eat_kw(mut p, "validate") {
-            p_expect_kw(mut p, "constraint")?
-            let cname: str = p_expect_ident(mut p)?
-            return .AlterTableValidateConstraint { schema, name, constraint_name: cname }
+        if p_eat_kw(mut p, "trigger") {
+            let old_name: str = p_expect_ident(mut p)?
+            p_expect_kw(mut p, "on")?
+            let (schema, table) = p_parse_table_name(mut p)?
+            p_expect_kw(mut p, "rename")?
+            p_expect_kw(mut p, "to")?
+            let new_name: str = p_expect_ident(mut p)?
+            return .AlterTriggerRename { old_name, schema, table, new_name }
         }
-        p_expect_kw(mut p, "add")?
-        if p_is_kw(p, "constraint") || p_is_kw(p, "check") || p_is_kw(p, "unique") || p_is_kw(p, "primary") || p_is_kw(p, "foreign") {
-            let .Some(constraint) = p_parse_table_constraint(mut p, name)? else {
-                fail syn_err("invalid ALTER TABLE ADD CONSTRAINT clause")
+        p_expect_kw(mut p, "table")?
+        let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+        if if_exists { p.pos += 2u64 }
+        let _ = p_eat_kw(mut p, "only")
+        let (schema, name) = p_parse_table_name(mut p)?
+        let actions: Vec<AlterAction> = []
+        while true {
+            if p_eat_kw(mut p, "rename") {
+                if p_eat_kw(mut p, "to") {
+                    let new_name: str = p_expect_ident(mut p)?
+                    actions.push(.RenameTable { new_name })
+                } else if p_eat_kw(mut p, "constraint") {
+                    let old_name: str = p_expect_ident(mut p)?
+                    p_expect_kw(mut p, "to")?
+                    let new_name: str = p_expect_ident(mut p)?
+                    actions.push(.RenameConstraint { old_name, new_name })
+                } else {
+                    let _ = p_eat_kw(mut p, "column")
+                    let old_name: str = p_expect_ident(mut p)?
+                    p_expect_kw(mut p, "to")?
+                    let new_name: str = p_expect_ident(mut p)?
+                    actions.push(.RenameCol { old_name, new_name })
+                }
+            } else if p_eat_kw(mut p, "drop") {
+                if p_eat_kw(mut p, "constraint") {
+                    let cie: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+                    if cie { p.pos += 2u64 }
+                    let cname: str = p_expect_ident(mut p)?
+                    let _ = p_eat_kw(mut p, "cascade") || p_eat_kw(mut p, "restrict")
+                    actions.push(.DropConstraint { name: cname, if_exists: cie })
+                } else {
+                    let _ = p_eat_kw(mut p, "column")
+                    let cie: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+                    if cie { p.pos += 2u64 }
+                    let col_name: str = p_expect_ident(mut p)?
+                    let _ = p_eat_kw(mut p, "cascade") || p_eat_kw(mut p, "restrict")
+                    actions.push(.DropCol { if_exists: cie, name: col_name })
+                }
+            } else if p_eat_kw(mut p, "validate") {
+                p_expect_kw(mut p, "constraint")?
+                let cname: str = p_expect_ident(mut p)?
+                actions.push(.ValidateConstraint { name: cname })
+            } else if p_eat_kw(mut p, "alter") {
+                let _ = p_eat_kw(mut p, "column")
+                let col_name: str = p_expect_ident(mut p)?
+                if p_eat_kw(mut p, "set") {
+                    if p_eat_kw(mut p, "not") {
+                        p_expect_kw(mut p, "null")?
+                        actions.push(.AlterColSetNotNull { col_name })
+                    } else if p_eat_kw(mut p, "default") {
+                        let expr: ExprId = p_parse_expr(mut p, mut arena)?
+                        actions.push(.AlterColSetDefault { col_name, expr })
+                    } else if p_eat_kw(mut p, "data") {
+                        p_expect_kw(mut p, "type")?
+                        let new_type: SqlType = p_parse_sql_type(mut p)?
+                        let using_expr: Option<ExprId> = if p_eat_kw(mut p, "using") { .Some(p_parse_expr(mut p, mut arena)?) } else { .None }
+                        actions.push(.AlterColType { col_name, new_type, using_expr })
+                    } else {
+                        fail syn_err("unsupported ALTER COLUMN SET clause")
+                    }
+                } else if p_eat_kw(mut p, "drop") {
+                    if p_eat_kw(mut p, "not") {
+                        p_expect_kw(mut p, "null")?
+                        actions.push(.AlterColDropNotNull { col_name })
+                    } else if p_eat_kw(mut p, "default") {
+                        actions.push(.AlterColDropDefault { col_name })
+                    } else {
+                        fail syn_err("unsupported ALTER COLUMN DROP clause")
+                    }
+                } else if p_eat_kw(mut p, "type") {
+                    let new_type: SqlType = p_parse_sql_type(mut p)?
+                    let using_expr: Option<ExprId> = if p_eat_kw(mut p, "using") { .Some(p_parse_expr(mut p, mut arena)?) } else { .None }
+                    actions.push(.AlterColType { col_name, new_type, using_expr })
+                } else {
+                    fail syn_err("unsupported ALTER COLUMN action")
+                }
+            } else if p_eat_kw(mut p, "add") {
+                if p_is_kw(p, "constraint") || p_is_kw(p, "check") || p_is_kw(p, "unique") || p_is_kw(p, "primary") || p_is_kw(p, "foreign") || p_is_kw(p, "exclude") {
+                    let .Some(constraint) = p_parse_table_constraint(mut p, name)? else {
+                        fail syn_err("invalid ALTER TABLE ADD CONSTRAINT clause")
+                    }
+                    let not_valid: bool = p_is_kw(p, "not") && p_is_kw_at(p, 1u64, "valid")
+                    if not_valid { p.pos += 2u64 }
+                    actions.push(.AddConstraint { constraint, not_valid })
+                } else {
+                    let _ = p_eat_kw(mut p, "column")
+                    let if_not_exists: bool = false
+                    if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                        if_not_exists = true
+                        p.pos += 3u64
+                    }
+                    let col: AstColDef = p_parse_col_def(mut p, mut arena)?
+                    actions.push(.AddCol { if_not_exists, col })
+                }
+            } else {
+                fail syn_err("unsupported ALTER TABLE action")
             }
-            let not_valid: bool = p_is_kw(p, "not") && p_is_kw_at(p, 1u64, "valid")
-            if not_valid { p.pos += 2u64 }
-            return .AlterTableAddConstraint { schema, name, constraint, not_valid }
+            if !p_eat_kind(mut p, .Comma) { break }
         }
-        let _ = p_eat_kw(mut p, "column")
-        let if_not_exists: bool = false
-        if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
-            if_not_exists = true
-            p.pos += 3u64
-        }
-        let col: AstColDef = p_parse_col_def(mut p, mut arena)?
-        return .AlterTableAddCol { schema, name, if_not_exists, col }
+        return .AlterTable { schema, name, if_exists, actions }
     }
 
-    // INSERT INTO <tbl> [(cols)] VALUES (...), ... [ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]] [RETURNING ...]
+    // INSERT INTO <tbl> [(cols)] (VALUES (...) | SELECT ...) [ON CONFLICT ...] [RETURNING ...]
     if p_eat_kw(mut p, "insert") {
         p_expect_kw(mut p, "into")?
         let (schema, table) = p_parse_table_name(mut p)?
@@ -1564,20 +1953,26 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 }
             }
         }
-        p_expect_kw(mut p, "values")?
         let rows: Vec<Vec<ExprId>> = []
-        while true {
-            p_expect_kind(mut p, .LParen, "'(' in VALUES")?
-            let row: Vec<ExprId> = []
-            if !p_eat_kind(mut p, .RParen) {
-                while true {
-                    row.push(p_parse_expr(mut p, mut arena)?)
-                    if !p_eat_kind(mut p, .Comma) { break }
+        let select_subq: Option<u32> = .None
+        if p_is_kw(p, "select") {
+            let sp: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+            select_subq = .Some(expr_arena_push_subquery(mut arena, move sp))
+        } else {
+            p_expect_kw(mut p, "values")?
+            while true {
+                p_expect_kind(mut p, .LParen, "'(' in VALUES")?
+                let row: Vec<ExprId> = []
+                if !p_eat_kind(mut p, .RParen) {
+                    while true {
+                        row.push(p_parse_expr(mut p, mut arena)?)
+                        if !p_eat_kind(mut p, .Comma) { break }
+                    }
+                    p_expect_kind(mut p, .RParen, "')' in VALUES")?
                 }
-                p_expect_kind(mut p, .RParen, "')' in VALUES")?
+                rows.push(row)
+                if !p_eat_kind(mut p, .Comma) { break }
             }
-            rows.push(row)
-            if !p_eat_kind(mut p, .Comma) { break }
         }
         let on_conflict_cols: Vec<str> = []
         let on_conflict: OnConflictAction = .None
@@ -1609,10 +2004,10 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
         }
         let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
-        return .Insert { schema, table, cols, rows, on_conflict_cols, on_conflict, returning }
+        return .Insert { schema, table, cols, rows, on_conflict_cols, on_conflict, returning, select_subq }
     }
 
-    // UPDATE <tbl> [AS alias] SET col = expr, ... [WHERE ...] [RETURNING ...]
+    // UPDATE <tbl> [AS alias] SET (col = expr | (a, b) = expr), ... [FROM tbl2 ...] [WHERE ...] [RETURNING ...]
     if p_eat_kw(mut p, "update") {
         let (schema, table) = p_parse_table_name(mut p)?
         let alias: Option<str> = if p_eat_kw(mut p, "as") {
@@ -1624,12 +2019,50 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         }
         p_expect_kw(mut p, "set")?
         let sets: Vec<SetAssign> = []
+        let multi_sets: Vec<(Vec<str>, ExprId)> = []
         while true {
-            let col: str = p_expect_ident(mut p)?
-            p_expect_kind(mut p, .Eq, "'=' in UPDATE SET")?
-            let expr: ExprId = p_parse_expr(mut p, mut arena)?
-            sets.push(SetAssign { col, expr })
+            if p_peek(p).kind == .LParen {
+                let mcols: Vec<str> = p_parse_ident_list_parens(mut p)?
+                p_expect_kind(mut p, .Eq, "'=' after SET (cols)")?
+                let expr: ExprId = p_parse_expr(mut p, mut arena)?
+                multi_sets.push((mcols, expr))
+            } else {
+                let col: str = p_expect_ident(mut p)?
+                p_expect_kind(mut p, .Eq, "'=' in UPDATE SET")?
+                let expr: ExprId = p_parse_expr(mut p, mut arena)?
+                sets.push(SetAssign { col, expr })
+            }
             if !p_eat_kind(mut p, .Comma) { break }
+        }
+        let from_schema: Option<str> = .None
+        let from_table: Option<str> = .None
+        let from_alias: Option<str> = .None
+        let from_joins: Vec<JoinClause> = []
+        if p_eat_kw(mut p, "from") {
+            let (fsch, ftbl) = p_parse_table_name(mut p)?
+            from_schema = .Some(fsch)
+            from_table = .Some(ftbl)
+            if p_eat_kw(mut p, "as") {
+                from_alias = .Some(p_expect_ident(mut p)?)
+            } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+                && !p_is_kw(p, "where")
+                && !p_is_kw(p, "returning")
+                && !p_is_kw(p, "join")
+                && !p_is_kw(p, "inner")
+                && !p_is_kw(p, "left")
+            {
+                from_alias = .Some(p_expect_ident(mut p)?)
+            }
+            while p_is_kw(p, "join") || p_is_kw(p, "inner") || p_is_kw(p, "left") {
+                let jkind: JoinKind = if p_eat_kw(mut p, "left") { let _ = p_eat_kw(mut p, "outer"); .Left } else { let _ = p_eat_kw(mut p, "inner"); .Inner }
+                p_expect_kw(mut p, "join")?
+                let (jsch, jtbl) = p_parse_table_name(mut p)?
+                let jal: Option<str> = if p_eat_kw(mut p, "as") { .Some(p_expect_ident(mut p)?) }
+                    else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent) && !p_is_kw(p, "on") && !p_is_kw(p, "where") { .Some(p_expect_ident(mut p)?) }
+                    else { .None }
+                let on_e: Option<ExprId> = if p_eat_kw(mut p, "on") { .Some(p_parse_expr(mut p, mut arena)?) } else { .None }
+                from_joins.push(JoinClause { kind: jkind, schema: jsch, table: jtbl, alias: jal, on_expr: on_e })
+            }
         }
         let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
             .Some(p_parse_expr(mut p, mut arena)?)
@@ -1637,7 +2070,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             .None
         }
         let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
-        return .Update { schema, table, alias, sets, where_expr, returning }
+        return .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins }
     }
 
     // DELETE FROM <tbl> [AS alias] [WHERE ...] [RETURNING ...]
@@ -1697,41 +2130,102 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             limit: plan.limit,
             offset: plan.offset,
             contract,
+            distinct: plan.distinct,
+            distinct_on: plan.distinct_on,
+            from_subquery: plan.from_subquery,
+            from_func: plan.from_func,
+            from_with_ordinality: plan.from_with_ordinality,
+            from_col_aliases: plan.from_col_aliases,
         }
     }
 
     fail syn_err("unsupported SQL statement")
 }
 
+fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails { SqlError } {
+    let al: Option<str> = if p_eat_kw(mut p, "as") {
+        .Some(p_expect_ident(mut p)?)
+    } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
+        && !p_is_kw(p, "where")
+        && !p_is_kw(p, "order")
+        && !p_is_kw(p, "group")
+        && !p_is_kw(p, "having")
+        && !p_is_kw(p, "limit")
+        && !p_is_kw(p, "offset")
+        && !p_is_kw(p, "with")
+        && !p_is_kw(p, "join")
+        && !p_is_kw(p, "inner")
+        && !p_is_kw(p, "left")
+        && !p_is_kw(p, "right")
+        && !p_is_kw(p, "full")
+        && !p_is_kw(p, "cross")
+        && !p_is_kw(p, "on")
+        && !p_is_kw(p, "using")
+    {
+        .Some(p_expect_ident(mut p)?)
+    } else {
+        .None
+    }
+    let cols: Vec<str> = if al.is_some() && p_peek(p).kind == .LParen {
+        p_parse_ident_list_parens(mut p)?
+    } else {
+        []
+    }
+    (al, cols)
+}
+
 fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fails { SqlError } {
     p_expect_kw(mut p, "select")?
+    let distinct: bool = false
+    let distinct_on: Vec<ExprId> = []
+    if p_eat_kw(mut p, "distinct") {
+        distinct = true
+        if p_eat_kw(mut p, "on") {
+            p_expect_kind(mut p, .LParen, "'(' after DISTINCT ON")?
+            while true {
+                distinct_on.push(p_parse_expr(mut p, mut arena)?)
+                if !p_eat_kind(mut p, .Comma) { break }
+            }
+            p_expect_kind(mut p, .RParen, "')' closing DISTINCT ON")?
+        }
+    } else {
+        let _ = p_eat_kw(mut p, "all")
+    }
     let items: Vec<SelectItem> = p_parse_select_items(mut p, mut arena)?
     let from_schema: Option<str> = .None
     let from_table: Option<str> = .None
     let from_alias: Option<str> = .None
+    let from_subquery: Option<u32> = .None
+    let from_func: Option<ExprId> = .None
+    let from_with_ordinality: bool = false
+    let from_col_aliases: Vec<str> = []
     let joins: Vec<JoinClause> = []
     if p_eat_kw(mut p, "from") {
-        let (sch, tbl) = p_parse_table_name(mut p)?
-        from_schema = .Some(sch)
-        from_table = .Some(tbl)
-        if p_eat_kw(mut p, "as") {
-            from_alias = .Some(p_expect_ident(mut p)?)
-        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
-            && !p_is_kw(p, "where")
-            && !p_is_kw(p, "order")
-            && !p_is_kw(p, "group")
-            && !p_is_kw(p, "having")
-            && !p_is_kw(p, "limit")
-            && !p_is_kw(p, "offset")
-            && !p_is_kw(p, "with")
-            && !p_is_kw(p, "join")
-            && !p_is_kw(p, "inner")
-            && !p_is_kw(p, "left")
-            && !p_is_kw(p, "right")
-            && !p_is_kw(p, "full")
-            && !p_is_kw(p, "cross")
-        {
-            from_alias = .Some(p_expect_ident(mut p)?)
+        let _ = p_eat_kw(mut p, "lateral")
+        if p_peek(p).kind == .LParen {
+            p.pos += 1u64
+            let sub_p: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+            p_expect_kind(mut p, .RParen, "')' closing derived table")?
+            from_subquery = .Some(expr_arena_push_subquery(mut arena, move sub_p))
+            let (al, cal) = p_parse_from_alias_and_cols(mut p)?
+            from_alias = al
+            from_col_aliases = cal
+        } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent) && p_peek_at(p, 1u64).kind == .LParen {
+            from_func = .Some(p_parse_expr(mut p, mut arena)?)
+            if p_is_kw(p, "with") && p_is_kw_at(p, 1u64, "ordinality") {
+                p.pos += 2u64
+                from_with_ordinality = true
+            }
+            let (al, cal) = p_parse_from_alias_and_cols(mut p)?
+            from_alias = al
+            from_col_aliases = cal
+        } else {
+            let (sch, tbl) = p_parse_table_name(mut p)?
+            from_schema = .Some(sch)
+            from_table = .Some(tbl)
+            let (al, cal) = p_parse_from_alias_and_cols(mut p)?
+            from_alias = al
+            from_col_aliases = cal
         }
         while p_is_kw(p, "join")
             || p_is_kw(p, "inner")
@@ -1739,42 +2233,62 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
             || p_is_kw(p, "right")
             || p_is_kw(p, "full")
             || p_is_kw(p, "cross")
+            || p_peek(p).kind == .Comma
         {
-            let jkind: JoinKind = if p_eat_kw(mut p, "left") {
+            let jkind: JoinKind = if p_eat_kind(mut p, .Comma) {
+                .Inner
+            } else if p_eat_kw(mut p, "left") {
                 let _ = p_eat_kw(mut p, "outer")
+                p_expect_kw(mut p, "join")?
                 .Left
             } else {
                 let _ = p_eat_kw(mut p, "inner") || p_eat_kw(mut p, "cross")
                 if p_eat_kw(mut p, "right") || p_eat_kw(mut p, "full") {
                     fail SqlError { sqlstate: "0A000", message: "RIGHT/FULL JOIN is not supported yet", hint: "" }
                 }
+                p_expect_kw(mut p, "join")?
                 .Inner
             }
-            p_expect_kw(mut p, "join")?
-            let (jsch, jtbl) = p_parse_table_name(mut p)?
-            let jalias: Option<str> = if p_eat_kw(mut p, "as") {
-                .Some(p_expect_ident(mut p)?)
-            } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
-                && !p_is_kw(p, "on")
-                && !p_is_kw(p, "using")
-                && !p_is_kw(p, "where")
-                && !p_is_kw(p, "join")
-                && !p_is_kw(p, "inner")
-                && !p_is_kw(p, "left")
-                && !p_is_kw(p, "group")
-                && !p_is_kw(p, "order")
-                && !p_is_kw(p, "limit")
-            {
-                .Some(p_expect_ident(mut p)?)
+            let is_lateral: bool = p_eat_kw(mut p, "lateral")
+            let jsch: str = "public"
+            let jtbl: str = ""
+            let jfunc: Option<ExprId> = .None
+            let jsubq: Option<u32> = .None
+            let jwith_ord: bool = false
+            if p_peek(p).kind == .LParen {
+                p.pos += 1u64
+                let sub_p: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+                p_expect_kind(mut p, .RParen, "')' closing joined subquery")?
+                jsubq = .Some(expr_arena_push_subquery(mut arena, move sub_p))
+            } else if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent) && p_peek_at(p, 1u64).kind == .LParen {
+                jfunc = .Some(p_parse_expr(mut p, mut arena)?)
+                if p_is_kw(p, "with") && p_is_kw_at(p, 1u64, "ordinality") {
+                    p.pos += 2u64
+                    jwith_ord = true
+                }
             } else {
-                .None
+                let (s, t) = p_parse_table_name(mut p)?
+                jsch = s
+                jtbl = t
             }
+            let (jalias, jcols) = p_parse_from_alias_and_cols(mut p)?
             let on_expr: Option<ExprId> = if p_eat_kw(mut p, "on") {
                 .Some(p_parse_expr(mut p, mut arena)?)
             } else {
                 .None
             }
-            joins.push(JoinClause { kind: jkind, schema: jsch, table: jtbl, alias: jalias, on_expr })
+            joins.push(JoinClause {
+                kind: jkind,
+                schema: jsch,
+                table: jtbl,
+                alias: jalias,
+                on_expr,
+                is_lateral,
+                func_expr: jfunc,
+                with_ordinality: jwith_ord,
+                col_aliases: jcols,
+                subq_id: jsubq,
+            })
         }
     }
     let where_expr: Option<ExprId> = if p_eat_kw(mut p, "where") {
@@ -1797,18 +2311,7 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
     let order_by: Vec<OrderItem> = []
     if p_is_kw(p, "order") && p_is_kw_at(p, 1u64, "by") {
         p.pos += 2u64
-        while true {
-            let oe: ExprId = p_parse_expr(mut p, mut arena)?
-            let desc: bool = if p_eat_kw(mut p, "desc") { true } else { let _ = p_eat_kw(mut p, "asc"); false }
-            let nulls_first: Option<bool> = if p_eat_kw(mut p, "nulls") {
-                if p_eat_kw(mut p, "first") { .Some(true) }
-                else { p_expect_kw(mut p, "last")?; .Some(false) }
-            } else {
-                .None
-            }
-            order_by.push(OrderItem { expr: oe, desc, nulls_first })
-            if !p_eat_kind(mut p, .Comma) { break }
-        }
+        order_by = p_parse_order_items(mut p, mut arena)?
     }
     let limit: Option<ExprId> = .None
     let offset: Option<ExprId> = .None
@@ -1833,6 +2336,12 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
         order_by,
         limit,
         offset,
+        distinct,
+        distinct_on,
+        from_subquery,
+        from_func,
+        from_with_ordinality,
+        from_col_aliases,
     }
 }
 

@@ -1,0 +1,729 @@
+namespace vein
+
+// ===========================================================================
+// Vein M4a Pure JSONB Engine, Bytea Codecs & Date/Interval SQL Functions
+// (jsonb_sql.blood)
+// - 100% pure (needs {}, zero Fs/Net/Clock, zero unsafe)
+// - Full recursive-descent JSONB parser/serializer:
+//     ->, ->>, -, ?, @>, jsonb_build_object, jsonb_strip_nulls, jsonb_agg,
+//     jsonb_array_elements[_text], jsonb_typeof, jsonb_array_length, to_jsonb
+// - decode/encode ('hex', 'base64'), split_part (PG 14+ negative index)
+// - INTERVAL arithmetic, date_trunc, extract, to_char
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Recursive JSONB Value Tree
+// ---------------------------------------------------------------------------
+
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(str, JsonVal)>),
+}
+
+struct JsonParser {
+    s: str
+    pos: u64
+}
+
+fn jp_skip_ws(mut p: JsonParser) {
+    let n: u64 = p.s.len()
+    while p.pos < n {
+        let b: u8 = p.s.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn jp_err(msg: str) -> SqlError {
+    SqlError { sqlstate: "22P02", message: "invalid input syntax for type jsonb: $msg", hint: "" }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+fn jp_parse_string(mut p: JsonParser) -> str fails { SqlError } {
+    let n: u64 = p.s.len()
+    if p.pos >= n || p.s.byte(p.pos) != '"' { fail jp_err("expected '\"'") }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while p.pos < n {
+        let b: u8 = p.s.byte(p.pos)
+        p.pos += 1u64
+        if b == '"' {
+            let r: Result<str, std.Malformed> = try out.to_str()
+            let .Ok(st) = r else { fail jp_err("invalid UTF-8 in JSON string") }
+            return st
+        }
+        if b == '\\' {
+            if p.pos >= n { fail jp_err("unterminated escape") }
+            let esc: u8 = p.s.byte(p.pos)
+            p.pos += 1u64
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(8u8) }
+            else if esc == 'f' { out.push_byte(12u8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                if p.pos + 4u64 > n { fail jp_err("truncated \\u escape") }
+                let cp: u32 = 0u32
+                for k in 0..4u64 {
+                    let .Some(nib) = hex_nibble(p.s.byte(p.pos + k)) else { fail jp_err("invalid hex in \\u") }
+                    cp = (cp << 4u32) | nib.to_u32()
+                }
+                p.pos += 4u64
+                if cp < 0x80u32 {
+                    out.push_byte(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else {
+                    out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                }
+            } else {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail jp_err("unterminated string")
+}
+
+fn jp_parse_val(mut p: JsonParser, depth: u64) -> JsonVal fails { SqlError } {
+    if depth > 64u64 { fail jp_err("JSON nesting too deep") }
+    jp_skip_ws(mut p)
+    let n: u64 = p.s.len()
+    if p.pos >= n { fail jp_err("unexpected end of JSON") }
+    let b: u8 = p.s.byte(p.pos)
+    if b == '"' {
+        return .Str(jp_parse_string(mut p)?)
+    }
+    if b == '{' {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        let pairs: Vec<(str, JsonVal)> = []
+        if p.pos < n && p.s.byte(p.pos) == '}' {
+            p.pos += 1u64
+            return .Obj(pairs)
+        }
+        while true {
+            jp_skip_ws(mut p)
+            let k: str = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= n || p.s.byte(p.pos) != ':' { fail jp_err("expected ':' in JSON object") }
+            p.pos += 1u64
+            let v: JsonVal = jp_parse_val(mut p, depth + 1u64)?
+            // PG jsonb deduplicates keys keeping the last occurrence
+            let hit_idx: Option<u64> = for i in 0..pairs.len() {
+                if pairs[i].0 == k { break .Some(i) }
+            } else { .None }
+            match hit_idx {
+                .Some(hi) => pairs[hi] = (k, move v),
+                .None => pairs.push((k, move v)),
+            }
+            jp_skip_ws(mut p)
+            if p.pos < n && p.s.byte(p.pos) == ',' {
+                p.pos += 1u64
+                continue
+            }
+            if p.pos < n && p.s.byte(p.pos) == '}' {
+                p.pos += 1u64
+                break
+            }
+            fail jp_err("expected ',' or '}' in JSON object")
+        }
+        return .Obj(pairs)
+    }
+    if b == '[' {
+        p.pos += 1u64
+        jp_skip_ws(mut p)
+        let elems: Vec<JsonVal> = []
+        if p.pos < n && p.s.byte(p.pos) == ']' {
+            p.pos += 1u64
+            return .Arr(elems)
+        }
+        while true {
+            elems.push(jp_parse_val(mut p, depth + 1u64)?)
+            jp_skip_ws(mut p)
+            if p.pos < n && p.s.byte(p.pos) == ',' {
+                p.pos += 1u64
+                continue
+            }
+            if p.pos < n && p.s.byte(p.pos) == ']' {
+                p.pos += 1u64
+                break
+            }
+            fail jp_err("expected ',' or ']' in JSON array")
+        }
+        return .Arr(elems)
+    }
+    if p.pos + 4u64 <= n && p.s[p.pos..(p.pos + 4u64)] == "true" {
+        p.pos += 4u64
+        return .Bool(true)
+    }
+    if p.pos + 5u64 <= n && p.s[p.pos..(p.pos + 5u64)] == "false" {
+        p.pos += 5u64
+        return .Bool(false)
+    }
+    if p.pos + 4u64 <= n && p.s[p.pos..(p.pos + 4u64)] == "null" {
+        p.pos += 4u64
+        return .Null
+    }
+    // Number
+    let start: u64 = p.pos
+    if p.s.byte(p.pos) == '-' { p.pos += 1u64 }
+    let saw_digit: bool = false
+    while p.pos < n && p.s.byte(p.pos) >= '0' && p.s.byte(p.pos) <= '9' {
+        saw_digit = true
+        p.pos += 1u64
+    }
+    if !saw_digit { fail jp_err("unexpected token") }
+    if p.pos < n && p.s.byte(p.pos) == '.' {
+        p.pos += 1u64
+        while p.pos < n && p.s.byte(p.pos) >= '0' && p.s.byte(p.pos) <= '9' { p.pos += 1u64 }
+    }
+    if p.pos < n && (p.s.byte(p.pos) == 'e' || p.s.byte(p.pos) == 'E') {
+        p.pos += 1u64
+        if p.pos < n && (p.s.byte(p.pos) == '+' || p.s.byte(p.pos) == '-') { p.pos += 1u64 }
+        while p.pos < n && p.s.byte(p.pos) >= '0' && p.s.byte(p.pos) <= '9' { p.pos += 1u64 }
+    }
+    .Num(p.s[start..p.pos].clone())
+}
+
+pub fn json_parse(s: str) -> JsonVal fails { SqlError } {
+    let p = JsonParser { s: s.clone(), pos: 0u64 }
+    let v: JsonVal = jp_parse_val(mut p, 0u64)?
+    jp_skip_ws(mut p)
+    if p.pos != p.s.len() { fail jp_err("trailing characters after JSON value") }
+    v
+}
+
+fn json_write_escaped_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 0xFu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+fn json_write_val(v: JsonVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(ns) => out.push_str(ns),
+        .Str(s) => json_write_escaped_str(s, mut out),
+        .Arr(xs) => {
+            out.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push_str(", ") }
+                json_write_val(xs[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(ps) => {
+            out.push_byte('{')
+            for i in 0..ps.len() {
+                if i > 0u64 { out.push_str(", ") }
+                json_write_escaped_str(ps[i].0, mut out)
+                out.push_str(": ")
+                json_write_val(ps[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn json_serialize(v: JsonVal) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    json_write_val(v, mut out)
+    (try out.to_str()).ok() ?? "null"
+}
+
+pub fn dyn_val_to_json(v: DynVal) -> JsonVal {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Num("$n"),
+        .FloatBits(bits) => .Num(dyn_val_to_cell(.FloatBits(bits)).text),
+        .TimestampUs(us) => .Str(dyn_val_to_cell(.TimestampUs(us)).text),
+        .Uuid(hi, lo) => .Str(dyn_val_to_cell(.Uuid(hi, lo)).text),
+        .Text(s) => .Str(s.clone()),
+        .Bytes(bs) => .Str("\\x${std.enc.hex_str(bs.view_of())}"),
+        .Jsonb(s) => (try json_parse(s)).ok() ?? .Str(s.clone()),
+        .Array(xs) => {
+            let out: Vec<JsonVal> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(dyn_val_to_json(xs[i])) }
+            .Arr(out)
+        }
+    }
+}
+
+fn json_val_to_dyn(v: JsonVal, as_text: bool) -> DynVal {
+    if as_text {
+        return match v {
+            .Null => .Null,
+            .Str(s) => .Text(s.clone()),
+            other => .Text(json_serialize(other)),
+        }
+    }
+    .Jsonb(json_serialize(v))
+}
+
+pub fn jsonb_get_field(json_str: str, key: DynVal, as_text: bool) -> DynVal fails { SqlError } {
+    let root: JsonVal = json_parse(json_str)?
+    match root {
+        .Obj(ps) => {
+            if key is .Null { return .Null }
+            let k: str = dyn_val_to_cell(key).text
+            for i in 0..ps.len() {
+                if ps[i].0 == k {
+                    return json_val_to_dyn(ps[i].1, as_text)
+                }
+            }
+            .Null
+        }
+        .Arr(xs) => {
+            let .Some(idx_i) = dyn_val_as_i64(key) else { return .Null }
+            let n: i64 = xs.len().to_i64()
+            let eff: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+            if eff < 0i64 || eff >= n { return .Null }
+            json_val_to_dyn(xs[eff.to_u64()], as_text)
+        }
+        _ => .Null,
+    }
+}
+
+pub fn jsonb_remove_key(json_str: str, key: DynVal) -> DynVal fails { SqlError } {
+    let root: JsonVal = json_parse(json_str)?
+    match root {
+        .Obj(ps) => {
+            if key is .Null { return .Null }
+            let drop_k: str = dyn_val_to_cell(key).text
+            let kept: Vec<(str, JsonVal)> = []
+            for p in move ps {
+                if p.0 != drop_k { kept.push(move p) }
+            }
+            .Jsonb(json_serialize(.Obj(kept)))
+        }
+        .Arr(xs) => {
+            let .Some(idx_i) = dyn_val_as_i64(key) else {
+                // Remove string elements matching text key (PG `jsonb - text` on array)
+                let drop_s: str = dyn_val_to_cell(key).text
+                let kept: Vec<JsonVal> = []
+                for elem in move xs {
+                    let is_match: bool = match elem { .Str(es) => es == drop_s, _ => false }
+                    if !is_match { kept.push(move elem) }
+                }
+                return .Jsonb(json_serialize(.Arr(kept)))
+            }
+            let n: i64 = xs.len().to_i64()
+            let eff: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+            let kept: Vec<JsonVal> = []
+            let i: i64 = 0i64
+            for elem in move xs {
+                if i != eff { kept.push(move elem) }
+                i += 1i64
+            }
+            .Jsonb(json_serialize(.Arr(kept)))
+        }
+        other => .Jsonb(json_serialize(other)),
+    }
+}
+
+pub fn jsonb_has_key(json_str: str, key: str) -> bool fails { SqlError } {
+    let root: JsonVal = json_parse(json_str)?
+    match root {
+        .Obj(ps) => {
+            for i in 0..ps.len() {
+                if ps[i].0 == key { return true }
+            }
+            false
+        }
+        .Arr(xs) => {
+            for i in 0..xs.len() {
+                if xs[i] is .Str(es) {
+                    if es == key { return true }
+                }
+            }
+            false
+        }
+        .Str(s) => s == key,
+        _ => false,
+    }
+}
+
+fn json_val_contains(lhs: JsonVal, rhs: JsonVal) -> bool {
+    match rhs {
+        .Null => lhs is .Null,
+        .Bool(rb) => match lhs { .Bool(lb) => lb == rb, _ => false },
+        .Num(rn) => match lhs { .Num(ln) => ln == rn, _ => false },
+        .Str(rs) => match lhs { .Str(ls) => ls == rs, _ => false },
+        .Obj(rps) => match lhs {
+            .Obj(lps) => {
+                for ri in 0..rps.len() {
+                    let found: bool = for li in 0..lps.len() {
+                        if lps[li].0 == rps[ri].0 {
+                            break json_val_contains(lps[li].1, rps[ri].1)
+                        }
+                    } else { false }
+                    if !found { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Arr(rxs) => match lhs {
+            .Arr(lxs) => {
+                for ri in 0..rxs.len() {
+                    let found: bool = for li in 0..lxs.len() {
+                        if json_val_contains(lxs[li], rxs[ri]) { break true }
+                    } else { false }
+                    if !found { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+pub fn jsonb_contains(lhs_str: str, rhs_str: str) -> bool fails { SqlError } {
+    let l: JsonVal = json_parse(lhs_str)?
+    let r: JsonVal = json_parse(rhs_str)?
+    json_val_contains(l, r)
+}
+
+fn json_strip_nulls_rec(move v: JsonVal) -> JsonVal {
+    match move v {
+        .Obj(ps) => {
+            let out: Vec<(str, JsonVal)> = []
+            for p in move ps {
+                if !(p.1 is .Null) {
+                    out.push((p.0, json_strip_nulls_rec(move p.1)))
+                }
+            }
+            .Obj(out)
+        }
+        .Arr(xs) => {
+            let out: Vec<JsonVal> = Vec.with_capacity(xs.len())
+            for x in move xs {
+                out.push(json_strip_nulls_rec(move x))
+            }
+            .Arr(out)
+        }
+        other => other,
+    }
+}
+
+pub fn jsonb_strip_nulls(json_str: str) -> str fails { SqlError } {
+    let v: JsonVal = json_parse(json_str)?
+    json_serialize(json_strip_nulls_rec(move v))
+}
+
+pub fn jsonb_build_object(args: [DynVal]) -> str fails { SqlError } {
+    if (args.len & 1u64) != 0u64 {
+        fail SqlError { sqlstate: "22023", message: "argument list must have even number of elements", hint: "" }
+    }
+    let pairs: Vec<(str, JsonVal)> = Vec.with_capacity(args.len / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < args.len {
+        if args[i] is .Null {
+            fail SqlError { sqlstate: "22004", message: "key name cannot be null", hint: "" }
+        }
+        let k: str = dyn_val_to_cell(args[i]).text
+        let v: JsonVal = dyn_val_to_json(args[i + 1u64])
+        let hit_p: Option<u64> = for p in 0..pairs.len() {
+            if pairs[p].0 == k { break .Some(p) }
+        } else { .None }
+        match hit_p {
+            .Some(hp) => pairs[hp] = (k, move v),
+            .None => pairs.push((k, move v)),
+        }
+        i += 2u64
+    }
+    json_serialize(.Obj(pairs))
+}
+
+pub fn jsonb_typeof(json_str: str) -> str fails { SqlError } {
+    let v: JsonVal = json_parse(json_str)?
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+    }
+}
+
+pub fn jsonb_array_length(json_str: str) -> i64 fails { SqlError } {
+    let v: JsonVal = json_parse(json_str)?
+    match v {
+        .Arr(xs) => xs.len().to_i64(),
+        _ => fail SqlError { sqlstate: "22023", message: "cannot get array length of a non-array", hint: "" },
+    }
+}
+
+pub fn jsonb_array_elements(json_str: str, as_text: bool) -> Vec<DynVal> fails { SqlError } {
+    let v: JsonVal = json_parse(json_str)?
+    match v {
+        .Arr(xs) => {
+            let out: Vec<DynVal> = Vec.with_capacity(xs.len())
+            for x in move xs {
+                out.push(json_val_to_dyn(x, as_text))
+            }
+            out
+        }
+        _ => fail SqlError { sqlstate: "22023", message: "cannot extract elements from a non-array", hint: "" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bytea Codecs (decode/encode) & String Helpers (split_part)
+// ---------------------------------------------------------------------------
+
+pub fn sql_decode_bytes(text: str, fmt: str) -> Vec<u8> fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(fmt.trim())
+    if lo == "hex" {
+        let s: str = text.trim()
+        if (s.len() & 1u64) != 0u64 {
+            fail SqlError { sqlstate: "22023", message: "invalid hexadecimal data: odd number of digits", hint: "" }
+        }
+        let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < s.len() {
+            let .Some(hi) = hex_nibble(s.byte(i)) else {
+                fail SqlError { sqlstate: "22023", message: "invalid hexadecimal digit", hint: "" }
+            }
+            let .Some(lo_n) = hex_nibble(s.byte(i + 1u64)) else {
+                fail SqlError { sqlstate: "22023", message: "invalid hexadecimal digit", hint: "" }
+            }
+            out.push((hi << 4u8) | lo_n)
+            i += 2u64
+        }
+        return out
+    }
+    if lo == "base64" {
+        let raw: Vec<u8> = std.bytes.of_str(text.trim())
+        let r: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(raw.view_of(), .Standard)
+        let .Ok(bs) = r else {
+            fail SqlError { sqlstate: "22023", message: "invalid base64 data", hint: "" }
+        }
+        return bs
+    }
+    if lo == "escape" {
+        return std.bytes.of_str(text)
+    }
+    fail SqlError { sqlstate: "22023", message: "unrecognized encoding: \"$fmt\"", hint: "" }
+}
+
+pub fn sql_encode_bytes(data: [u8], fmt: str) -> str fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(fmt.trim())
+    if lo == "hex" { return std.enc.hex_str(data) }
+    if lo == "base64" { return std.enc.base64_str(data, .Standard) }
+    if lo == "escape" {
+        return (try std.text.from_utf8_slice(data)).ok() ?? std.enc.hex_str(data)
+    }
+    fail SqlError { sqlstate: "22023", message: "unrecognized encoding: \"$fmt\"", hint: "" }
+}
+
+pub fn sql_split_part(s: str, delim: str, field: i64) -> str fails { SqlError } {
+    if field == 0i64 {
+        fail SqlError { sqlstate: "22023", message: "field position must not be zero", hint: "" }
+    }
+    if delim.len() == 0u64 {
+        return if field == 1i64 || field == -1i64 { s.clone() } else { "" }
+    }
+    let parts: Vec<str> = s.split(delim)
+    let n: i64 = parts.len().to_i64()
+    let idx: i64 = if field > 0i64 { field - 1i64 } else { n + field }
+    if idx < 0i64 || idx >= n { return "" }
+    parts[idx.to_u64()].clone()
+}
+
+// ---------------------------------------------------------------------------
+// 3. INTERVAL Arithmetic, date_trunc, extract & to_char
+// ---------------------------------------------------------------------------
+
+pub fn sql_parse_interval_us(spec: str) -> i64 fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(spec.trim())
+    if lo.len() == 0u64 {
+        fail SqlError { sqlstate: "22007", message: "invalid input syntax for type interval: \"$spec\"", hint: "" }
+    }
+    // Simple tokenizer splitting whitespace
+    let tokens: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = lo.len()
+    while i < n {
+        while i < n && (lo.byte(i) == ' ' || lo.byte(i) == '\t') { i += 1u64 }
+        if i >= n { break }
+        let st: u64 = i
+        while i < n && lo.byte(i) != ' ' && lo.byte(i) != '\t' { i += 1u64 }
+        tokens.push(lo[st..i].clone())
+    }
+
+    let total_us: i64 = 0i64
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        let tk: str = tokens[ti]
+        // Support HH:MM:SS format
+        if tk.contains(":") {
+            let ps: Vec<str> = tk.split(":")
+            if ps.len() >= 2u64 {
+                let h: i64 = (try std.num.parse_i64(ps[0u64])).ok() ?? 0i64
+                let m: i64 = (try std.num.parse_i64(ps[1u64])).ok() ?? 0i64
+                let sec: i64 = if ps.len() >= 3u64 { (try std.num.parse_i64(ps[2u64])).ok() ?? 0i64 } else { 0i64 }
+                let sign: i64 = if h < 0i64 { -1i64 } else { 1i64 }
+                let abs_h: i64 = if h < 0i64 { -h } else { h }
+                total_us += sign * ((abs_h * 3600i64 + m * 60i64 + sec) * 1_000_000i64)
+                ti += 1u64
+                continue
+            }
+        }
+        let num_opt: Option<i64> = try std.num.parse_i64(tk)
+        let .Some(val) = num_opt else {
+            fail SqlError { sqlstate: "22007", message: "invalid input syntax for type interval: \"$spec\"", hint: "" }
+        }
+        let unit: str = if ti + 1u64 < tokens.len() { tokens[ti + 1u64] } else { "seconds" }
+        let mult: i64 = if unit == "us" || unit == "microsecond" || unit == "microseconds" { 1i64 }
+            else if unit == "ms" || unit == "millisecond" || unit == "milliseconds" { 1_000i64 }
+            else if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" { 1_000_000i64 }
+            else if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" { 60_000_000i64 }
+            else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" { 3_600_000_000i64 }
+            else if unit == "d" || unit == "day" || unit == "days" { 86_400_000_000i64 }
+            else if unit == "w" || unit == "week" || unit == "weeks" { 604_800_000_000i64 }
+            else if unit == "mon" || unit == "mons" || unit == "month" || unit == "months" { 2_592_000_000_000i64 }
+            else if unit == "y" || unit == "yr" || unit == "yrs" || unit == "year" || unit == "years" { 31_536_000_000_000i64 }
+            else { fail SqlError { sqlstate: "22007", message: "invalid interval unit \"$unit\"", hint: "" } }
+        total_us += val * mult
+        ti += 2u64
+    }
+    total_us
+}
+
+/// Howard Hinnant's exact civil-from-days algorithm (returns `(year, month 1..12, day 1..31)`).
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (year, m, d)
+}
+
+fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let doy: i64 = (153i64 * (if m > 2i64 { m - 3i64 } else { m + 9i64 }) + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+pub fn sql_date_trunc_us(unit: str, unix_us: i64) -> i64 fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(unit.trim())
+    if lo == "microsecond" || lo == "microseconds" { return unix_us }
+    if lo == "millisecond" || lo == "milliseconds" { return floor_div_i64(unix_us, 1_000i64) * 1_000i64 }
+    if lo == "second" || lo == "seconds" { return floor_div_i64(unix_us, 1_000_000i64) * 1_000_000i64 }
+    if lo == "minute" || lo == "minutes" { return floor_div_i64(unix_us, 60_000_000i64) * 60_000_000i64 }
+    if lo == "hour" || lo == "hours" { return floor_div_i64(unix_us, 3_600_000_000i64) * 3_600_000_000i64 }
+    let day_us: i64 = 86_400_000_000i64
+    let days: i64 = floor_div_i64(unix_us, day_us)
+    if lo == "day" || lo == "days" { return days * day_us }
+    if lo == "week" || lo == "weeks" {
+        // 1970-01-01 was Thursday (ISO dow 3 where Mon=0)
+        let dow_mon0: i64 = ((days + 3i64) % 7i64 + 7i64) % 7i64
+        return (days - dow_mon0) * day_us
+    }
+    let (y, m, _) = civil_from_days(days)
+    if lo == "month" || lo == "months" { return days_from_civil(y, m, 1i64) * day_us }
+    if lo == "year" || lo == "years" { return days_from_civil(y, 1i64, 1i64) * day_us }
+    fail SqlError { sqlstate: "22023", message: "timestamp units \"$unit\" not recognized", hint: "" }
+}
+
+pub fn sql_extract_field(field: str, unix_us: i64) -> i64 fails { SqlError } {
+    let lo: str = std.text.ascii_lower_str(field.trim())
+    if lo == "epoch" { return floor_div_i64(unix_us, 1_000_000i64) }
+    let day_us: i64 = 86_400_000_000i64
+    let days: i64 = floor_div_i64(unix_us, day_us)
+    let rem_us: i64 = unix_us - days * day_us
+    let (y, m, d) = civil_from_days(days)
+    if lo == "year" { return y }
+    if lo == "month" { return m }
+    if lo == "day" { return d }
+    if lo == "hour" { return rem_us / 3_600_000_000i64 }
+    if lo == "minute" { return (rem_us % 3_600_000_000i64) / 60_000_000i64 }
+    if lo == "second" { return (rem_us % 60_000_000i64) / 1_000_000i64 }
+    if lo == "dow" { return ((days + 4i64) % 7i64 + 7i64) % 7i64 } // Sun=0..Sat=6
+    fail SqlError { sqlstate: "22023", message: "EXTRACT field \"$field\" not supported", hint: "" }
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10i64 && n >= 0i64 { "0$n" } else { "$n" }
+}
+
+fn pad4(n: i64) -> str {
+    if n < 10i64 { "000$n" }
+    else if n < 100i64 { "00$n" }
+    else if n < 1000i64 { "0$n" }
+    else { "$n" }
+}
+
+pub fn sql_to_char_ts(unix_us: i64, fmt: str) -> str {
+    let day_us: i64 = 86_400_000_000i64
+    let days: i64 = floor_div_i64(unix_us, day_us)
+    let rem_us: i64 = unix_us - days * day_us
+    let (y, m, d) = civil_from_days(days)
+    let hh: i64 = rem_us / 3_600_000_000i64
+    let mi: i64 = (rem_us % 3_600_000_000i64) / 60_000_000i64
+    let ss: i64 = (rem_us % 60_000_000i64) / 1_000_000i64
+    let s: str = fmt.replace("YYYY", pad4(y))
+    s = s.replace("MM", pad2(m))
+    s = s.replace("DD", pad2(d))
+    s = s.replace("HH24", pad2(hh))
+    s = s.replace("MI", pad2(mi))
+    s = s.replace("SS", pad2(ss))
+    s
+}
