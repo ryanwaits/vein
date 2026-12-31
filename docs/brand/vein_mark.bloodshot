@@ -1,0 +1,257 @@
+/// Vein mark. The V of the wordmark modelled as a vessel, lit as a still.
+/// --set variant=0 vessel, 1 graft, 2 inlay. f0 light page, f6 flat white coverage, f12 dark page.
+namespace bloodshot.vein_mark
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+@derive(Copy)
+priv struct Knot { p: bloodshot.V3, r: f32 }
+
+priv fn k(x: f32, y: f32, z: f32, r: f32) -> Knot { Knot { p: v(x, y, z), r } }
+
+/// Catmull-Rom through the knots, so a vessel bends without a visible joint.
+priv fn vessel(knots: [Knot], steps: u64) -> Vec<Knot> {
+    let out = Vec.with_capacity<Knot>(knots.len() * steps + 1)
+    let last = knots.len() - 1
+    for i in 0..last {
+        let b = knots[i]
+        let c = knots[i + 1]
+        let a = if i == 0 { Knot { p: b.p.mul(2.0).sub(c.p), r: b.r } } else { knots[i - 1] }
+        let d = if i + 2 > last { Knot { p: c.p.mul(2.0).sub(b.p), r: c.r } } else { knots[i + 2] }
+        for s in 0..steps {
+            let t = s.to_f32() / steps.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            let wa = -0.5*t3 + t2 - 0.5*t
+            let wb = 1.5*t3 - 2.5*t2 + 1.0
+            let wc = -1.5*t3 + 2.0*t2 + 0.5*t
+            let wd = 0.5*t3 - 0.5*t2
+            // Radius rides the same spline as position, so the outline never steps.
+            let p = a.p.mul(wa).add(b.p.mul(wb)).add(c.p.mul(wc)).add(d.p.mul(wd))
+            out.push(Knot { p, r: std.f32.max(a.r*wa + b.r*wb + c.r*wc + d.r*wd, 0.004) })
+        }
+    }
+    out.push(knots[last])
+    out
+}
+
+priv fn chain(path: [Knot], p: bloodshot.V3) -> f32 {
+    let best: f32 = 1000.0
+    for i in 0..(path.len() - 1) {
+        let a = path[i]
+        let ab = path[i + 1].p.sub(a.p)
+        let ap = p.sub(a.p)
+        let t = ui.clamp01(ap.dot(ab) / std.f32.max(ab.dot(ab), 0.000001))
+        let d = ap.sub(ab.mul(t)).length() - (a.r + (path[i + 1].r - a.r) * t)
+        best = std.f32.min(best, d)
+    }
+    best
+}
+
+priv fn smin(a: f32, b: f32, w: f32) -> f32 {
+    let h = std.f32.max(w - std.f32.abs(a - b), 0.0) / w
+    std.f32.min(a, b) - h * h * w * 0.25
+}
+
+priv struct Branch { path: Vec<Knot>, blend: f32, lo: bloodshot.V3, hi: bloodshot.V3 }
+
+/// Bounds let `Tree.dist` skip a branch too far away to change the blend.
+/// Start a side branch at least `blend` below its trunk's surface, or the join swells into a knuckle.
+priv fn branch(path: Vec<Knot>, blend: f32) -> Branch {
+    let lo = v(1000.0, 1000.0, 1000.0)
+    let hi = v(-1000.0, -1000.0, -1000.0)
+    for n in path {
+        let r = v(n.r, n.r, n.r)
+        lo = lo.min(n.p.sub(r))
+        hi = hi.max(n.p.add(r))
+    }
+    Branch { path: path.clone(), blend, lo, hi }
+}
+
+priv fn outside(b: Branch, p: bloodshot.V3) -> f32 {
+    let zero = v(0.0, 0.0, 0.0)
+    b.lo.sub(p).max(p.sub(b.hi)).max(zero).length()
+}
+
+priv struct Tree { branches: Vec<Branch>, grow: f32 }
+
+impl bloodshot.SdfField for Tree {
+    fn dist(f: Tree, p: bloodshot.V3) -> f32 {
+        let d: f32 = 1000.0
+        for b in f.branches {
+            if outside(b, p) < d + b.blend { d = smin(d, chain(b.path, p), b.blend) }
+        }
+        d - f.grow
+    }
+}
+
+/// Flat-faced V in Familjen Grotesk Bold proportions, one unit = half the cap height.
+priv fn letter(p: bloodshot.V3) -> f32 {
+    let off = std.f32.abs(p.x) * 0.9578 - (p.y + 1.0) * 0.2875 - 0.1178
+    let across = std.f32.abs(off) - 0.209
+    let level = std.f32.abs(p.y) - 1.0
+    let deep = std.f32.abs(p.z) - 0.10
+    let round: f32 = 0.012
+    let a = std.f32.max(across + round, 0.0)
+    let b = std.f32.max(level + round, 0.0)
+    let c = std.f32.max(deep + round, 0.0)
+    let inner = std.f32.min(std.f32.max(across, std.f32.max(level, deep)) + round, 0.0)
+    std.f32.sqrt(a*a + b*b + c*c) + inner - round
+}
+
+/// Channel cut in the letter to seat the vessel.
+priv struct Channel { tree: Tree }
+
+impl bloodshot.SdfField for Channel {
+    fn dist(f: Channel, p: bloodshot.V3) -> f32 { -smin(-letter(p), f.tree.dist(p) - 0.022, 0.03) }
+}
+
+/// The right arm of DM Serif Display's V, grown a little past its hairline, with capillaries as the serif.
+priv fn thin_arm(root: Knot) -> Vec<Branch> {
+    [
+        branch(vessel([root, k(0.120, -0.66, 0.03, 0.108), k(0.265, -0.30, 0.03, 0.092), k(0.405, 0.08, 0.02, 0.084)
+                k(0.555, 0.46, 0.03, 0.074), k(0.675, 0.83, 0.02, 0.052)], 20), 0.10)
+        branch(vessel([k(0.610, 0.62, 0.02, 0.026), k(0.705, 0.870, 0.02, 0.044), k(0.815, 0.962, 0.01, 0.025), k(0.97, 0.985, 0.0, 0.009)], 14), 0.035)
+        branch(vessel([k(0.610, 0.62, 0.02, 0.026), k(0.662, 0.880, 0.02, 0.038), k(0.60, 0.970, 0.01, 0.022), k(0.48, 0.985, 0.0, 0.008)], 14), 0.035)
+    ]
+}
+
+/// The whole V as one vessel: thick arm, thin arm, no hard corners.
+priv fn free_vessel() -> Tree {
+    let all = thin_arm(k(0.012, -0.87, 0.0, 0.055))
+    all.push(branch(vessel([k(-0.545, 0.78, 0.0, 0.160), k(-0.445, 0.46, 0.02, 0.198), k(-0.315, 0.04, 0.0, 0.200)
+                k(-0.155, -0.42, 0.02, 0.178), k(0.008, -0.875, 0.0, 0.128)], 20), 0.10))
+    all.push(branch(vessel([k(-0.470, 0.52, 0.0, 0.070), k(-0.625, 0.830, 0.0, 0.108), k(-0.800, 0.950, 0.0, 0.044), k(-1.01, 0.985, 0.0, 0.011)], 14), 0.10))
+    all.push(branch(vessel([k(-0.470, 0.52, 0.0, 0.070), k(-0.425, 0.845, 0.0, 0.092), k(-0.290, 0.957, 0.0, 0.036), k(-0.12, 0.985, 0.0, 0.010)], 14), 0.10))
+    Tree { grow: 0.0, branches: move all }
+}
+
+/// Only the thin arm. One tendril of its root climbs the flat left stroke drawn by the type.
+priv fn graft_vessel() -> Tree {
+    let all = thin_arm(k(0.020, -0.91, 0.0, 0.060))
+    all.push(branch(vessel([k(0.120, -0.66, 0.03, 0.045), k(0.00, -0.50, 0.05, 0.062), k(-0.09, -0.26, 0.05, 0.048)
+                k(-0.16, 0.00, 0.04, 0.036), k(-0.26, 0.24, 0.03, 0.022), k(-0.31, 0.46, 0.02, 0.007)], 18), 0.045))
+    Tree { grow: 0.0, branches: move all }
+}
+
+/// A finer tree that stays inside the strokes of `letter`.
+priv fn seated_vessel(z: f32, grow: f32) -> Tree {
+    Tree { grow, branches: [
+        branch(vessel([k(-0.67, 0.84, z, 0.040), k(-0.63, 0.60, z, 0.060), k(-0.49, 0.28, z, 0.066)
+                k(-0.41, -0.08, z, 0.078), k(-0.25, -0.46, z, 0.084), k(0.0, -0.83, z, 0.092)], 20), 0.045)
+        branch(vessel([k(0.0, -0.83, z, 0.092), k(0.24, -0.50, z, 0.074), k(0.36, -0.12, z, 0.068)
+                k(0.52, 0.22, z, 0.060), k(0.58, 0.56, z, 0.050), k(0.70, 0.84, z, 0.032)], 20), 0.045)
+        branch(vessel([k(-0.52, 0.34, z, 0.050), k(-0.50, 0.52, z, 0.034), k(-0.55, 0.70, z, 0.024), k(-0.54, 0.86, z, 0.014)], 14), 0.045)
+        branch(vessel([k(0.46, 0.10, z, 0.046), k(0.46, 0.30, z, 0.030), k(0.48, 0.42, z, 0.021), k(0.47, 0.56, z, 0.013)], 14), 0.045)
+    ] }
+}
+
+priv fn grid(reach: f32, cell: f32) -> bloodshot.SdfGrid {
+    bloodshot.SdfGrid {
+        min: v(-1.35, -1.2, -reach), max: v(1.35, 1.2, reach)
+        nx: (2.7 / cell).to_u32(), ny: (2.4 / cell).to_u32(), nz: (2.0 * reach / cell).to_u32()
+        mesher: bloodshot.SdfMesher.SurfaceNets
+    }
+}
+
+@derive(Copy)
+pub struct Mark {
+    priv variant: f32
+    priv matte: bool
+    priv dark: bool
+    priv spp: u32
+    priv body: bloodshot.MeshId
+    priv vein: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+}
+
+priv fn blood() -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: v(0.40, 0.010, 0.018), roughness: 0.42, base_ior: 1.42
+        subsurface_radius: v(0.060, 0.010, 0.008)
+        clearcoat: 0.8, coat_roughness: 0.24, coat_ior: 1.45
+    }
+}
+
+priv fn expose(m: Mark, mut s: bloodshot.Scene3D) {
+    let eye = v(0.0, 0.0, 16.0)
+    let lens = bloodshot.Camera3D { eye, target: v(0.0, 0.0, 0.0), fov_y_deg: 8.8, focus_distance: 16.0 }
+    s.begin(lens, bloodshot.Trace3D { spp: m.spp, bounces: 6u32, sample_key: .Some(7u64), exposure: 1.0 })
+    let flat = bloodshot.Material3D { print_color: v(1.0, 1.0, 1.0), print_mix: 1.0 }
+    let ink = if m.dark { v(0.96, 0.94, 0.90) } else { v(0.010, 0.011, 0.014) }
+    let page = bloodshot.Material3D { albedo: ink, roughness: 0.9, specular_weight: 0.15 }
+    let home = bloodshot.Transform3D {}
+    if m.variant > 1.5 { s.instance(m.body, home, if m.matte { flat } else { page }) }
+    s.instance(m.vein, home, if m.matte { flat } else { blood() })
+    let up = v(0.0, 1.0, 0.0)
+    let aim = v(0.0, 0.0, 0.0)
+    // Broad key high left for the long soft highlight, cool strip right for the far edge, faint front fill.
+    s.area_light(m.card, v(-6.4, 4.4, 3.6), aim, up, 3.4, 4.4, v(980.0, 930.0, 870.0))
+    s.area_light(m.card, v(5.2, 0.6, 0.4), aim, up, 1.6, 5.0, v(240.0, 235.0, 255.0))
+    s.area_light(m.card, v(0.0, 1.0, 9.0), aim, up, 6.0, 6.0, v(120.0, 112.0, 108.0))
+}
+
+impl bloodshot.Painter for Mark {
+    fn draw(m: Mark, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let look = sample.t_ns / bloodshot.ms(100)
+        v.stack("mark", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            expose(Mark { matte: look == 1, dark: look == 2, ..m }, mut stage.scene3d)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.05, bloom_intensity: 0.0, vignette: 0.0 })
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Settings { variant: f32, spp: u32, cell: f32 }
+
+priv fn controls(mut p: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let variant = p.float(bloodshot.FloatParam { name: "variant", domain: .Geo, initial: 0.0, min: 0.0, max: 2.0, help: "0 vessel, 1 graft, 2 inlay" })?
+    let final_q = p.float(bloodshot.FloatParam { name: "final", domain: .Look, initial: 0.0, min: 0.0, max: 1.0, help: "1 fine mesh and samples" })? > 0.5
+    Settings { spp: if final_q { 384u32 } else { 96u32 }, cell: 0.006, variant: variant.to_f32() }
+}
+
+priv fn sculpt<F: bloodshot.SdfField>(mut g: bloodshot.Geometry3D, field: F, cell: f32) -> bloodshot.MeshId fails { bloodshot.Error } {
+    let made = bloodshot.sdf_mesh_field(field, grid(0.30, cell))?
+    // Sampled wider than one spline step, so highlights run unbroken along the vessel.
+    let mesh = move made.mesh
+    bloodshot.sdf_recompute_normals(mut mesh, field, 0.022)
+    g.add(move mesh)
+}
+
+priv fn film(s: Settings) -> bloodshot.Scene<Mark> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let card = g.add(bloodshot.Mesh3D.panel())
+    let tree = if s.variant < 0.5 { free_vessel() } else if s.variant < 1.5 { graft_vessel() } else { seated_vessel(0.080, 0.0) }
+    let vein = sculpt(mut g, tree, s.cell)?
+    let body = if s.variant < 1.5 { card } else { sculpt(mut g, Channel { tree: seated_vessel(0.080, 0.0) }, s.cell)? }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Mark")
+    seq.seek(bloodshot.ms(300))
+    bloodshot.Scene<Mark> {
+        title: "Vein mark", duration_ns: bloodshot.ms(300), geometry: move g
+        rig: Mark { variant: s.variant, matte: false, dark: false, spp: s.spp, body, vein, card }
+        spec: bloodshot.CanvasSpec { trace_detail: 1u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+priv fn bind_controls(mut p: bloodshot.FilmParams) -> Result<Settings, bloodshot.Error> {
+    try { .Ok(controls(mut p)?) } catch { e => .Err(e) }
+}
+
+priv fn build_film(s: Settings) -> Result<bloodshot.Scene<Mark>, bloodshot.Error> {
+    try { .Ok(film(s)?) } catch { e => .Err(e) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    bloodshot.run_parametric_cli(args, bind_controls, build_film)
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

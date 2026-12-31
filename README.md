@@ -1,7 +1,14 @@
-# vein
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/vein-dark.png">
+    <img alt="Vein" src="docs/brand/vein-light.png" width="400">
+  </picture>
 
-> **Fast, zero-Docker PostgreSQL for local development, parallel CI, and AI agent sandboxes.**  
-> Single **1.9 MB** native binary · **0 `unsafe`** · Standard PostgreSQL Wire v3 · **v0.5.0-beta**
+**Fast, zero-Docker PostgreSQL for local development, parallel CI, and AI agent sandboxes.**
+
+[Install](#1-install-19-mb-native-binary) · [Test helpers](#2-drop-in-parallel-test-helpers-zero-docker) · [Benchmarks](#measured-benchmarks-vs-native-postgresql-18) · [Status](#honest-status-what-vein-is--and-isnt-yet)
+
+</div>
 
 > [!WARNING]
 > **Vein is early beta (`v0.5.0-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
