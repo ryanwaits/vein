@@ -3,6 +3,10 @@
 > **Fast, zero-Docker PostgreSQL for local development, parallel CI, and AI agent sandboxes.**  
 > Single **1.9 MB** native binary · **0 `unsafe`** · Standard PostgreSQL Wire v3 · **v0.5.0-beta**
 
+> [!WARNING]
+> **Vein is early beta (`v0.5.0-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
+> CLI flags and WAL format may change before `1.0`. Targets [Blood](https://blood-lang.org) `v0.0.28`.
+
 Stop waiting for Docker containers to boot, or running database tests one-by-one so they don't clobber each other.
 
 **`vein`** is a lightweight, standalone database engine written from scratch in [Blood](https://blood-lang.org) that speaks the real PostgreSQL network protocol. Point your existing Postgres client, ORM, or test suite at it — no code rewrites, no mocks, no containers — and fork isolated copies of your migrated database in milliseconds.
