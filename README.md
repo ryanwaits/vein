@@ -20,17 +20,49 @@ Stop waiting for Docker containers to boot, or running database tests one-by-one
 
 ## Quick Start
 
-### 1. Start Vein
+### 1. Install (1.9 MB Native Binary)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ryanwaits/vein/main/scripts/install.sh | sh
+```
+
+Or start Vein directly:
 
 ```sh
 # Ephemeral mode for local tests & CI (fast, auto-cleans temp WAL on exit)
-./vein serve --memory --port 5433
+vein serve --memory --port 5433
 
 # Durable mode (full fsync WAL persistence)
-./vein serve --port 5433 --wal ./vein.wal
+vein serve --port 5433 --wal ./vein.wal
 ```
 
-### 2. Connect With Any Standard Postgres Driver
+### 2. Drop-In Parallel Test Helpers (Zero Docker)
+
+Copy the single-file helper for your stack from [`helpers/`](helpers/):
+
+- **TypeScript / Bun / Vitest / Jest** ([`helpers/ts/vein.ts`](helpers/ts/vein.ts) — zero npm dependencies):
+  ```ts
+  import { startVein } from "./helpers/ts/vein";
+
+  const vein = await startVein();       // boots on OS-assigned port (--memory)
+  await runMigrations(vein.url);        // migrate once on `main`
+
+  // Run 16+ test files in parallel — ~1 ms per isolated branch:
+  await vein.withBranch(async (dbUrl) => {
+    // isolated writable CoW copy of `main`; auto-dropped when callback ends
+  });
+  await vein.stop();
+  ```
+- **Python / Pytest** ([`helpers/python/vein_pytest.py`](helpers/python/vein_pytest.py)): session-scoped `vein_server` + per-test `vein_branch` fixture.
+- **Go** ([`helpers/go/veintest.go`](helpers/go/veintest.go)): `baseURL := veintest.Start(t)` + `dbURL := veintest.Branch(t, baseURL)` with `t.Parallel()` & `t.Cleanup`.
+
+**GitHub Actions (Zero Docker Pull):**
+```yaml
+- run: curl -fsSL https://raw.githubusercontent.com/ryanwaits/vein/main/scripts/install.sh | sh
+- run: ~/.local/bin/vein serve --memory --port 5433 --quiet &
+```
+
+### 3. Connect With Any Standard Postgres Driver
 
 Vein speaks PostgreSQL Wire v3, so your existing tools work out of the box:
 
@@ -45,7 +77,7 @@ Verified with:
 - **Go:** `pgx/v5` (strict binary protocol & prepared statements)
 - **Python:** `psycopg` v3 (`Decimal` & streaming `cur.copy()`), **SQLAlchemy 2.0** (`create_all`, `inspect`, relationships, nested savepoints)
 
-### 3. Fork Isolated Test Databases in Milliseconds
+### 4. Fork Isolated Test Databases in Milliseconds
 
 Run migrations once on `main`, then branch per test file or agent:
 

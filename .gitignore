@@ -14,3 +14,4 @@
 film/*.mp4
 film/audio/
 film/artboards*/
+__pycache__/
