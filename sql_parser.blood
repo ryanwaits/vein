@@ -1103,8 +1103,15 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
             if p_eat_kind(mut p, .Star) {
                 return expr_arena_push(mut arena, .RowStar { table: name })
             }
-            let col: str = p_expect_ident(mut p)?
-            return expr_arena_push(mut arena, .Column { table: .Some(name), name: col })
+            let part2: str = p_expect_ident(mut p)?
+            if p_eat_kind(mut p, .Dot) {
+                if p_eat_kind(mut p, .Star) {
+                    return expr_arena_push(mut arena, .RowStar { table: part2 })
+                }
+                let col3: str = p_expect_ident(mut p)?
+                return expr_arena_push(mut arena, .Column { table: .Some(part2), name: col3 })
+            }
+            return expr_arena_push(mut arena, .Column { table: .Some(name), name: part2 })
         }
         return expr_arena_push(mut arena, .Column { table: .None, name })
     }
@@ -1609,10 +1616,18 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Checkpoint
     }
 
-    // SHOW BRANCHES | SHOW STATS | SHOW <guc>
+    // SHOW BRANCHES | SHOW STATS | SHOW TRANSACTION ISOLATION LEVEL | SHOW TIME ZONE | SHOW <guc>
     if p_eat_kw(mut p, "show") {
         if p_eat_kw(mut p, "branches") { return .ShowBranches }
         if p_eat_kw(mut p, "stats") { return .ShowStats }
+        if p_eat_kw(mut p, "transaction") {
+            p_expect_kw(mut p, "isolation")?
+            p_expect_kw(mut p, "level")?
+            return .ShowGuc { name: "transaction_isolation" }
+        }
+        if p_eat_kw(mut p, "time") && p_eat_kw(mut p, "zone") {
+            return .ShowGuc { name: "timezone" }
+        }
         let name: str = p_expect_ident(mut p)?
         return .ShowGuc { name }
     }

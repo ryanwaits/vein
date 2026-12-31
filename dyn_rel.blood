@@ -1312,6 +1312,29 @@ fn eval_expr_ctx_vt(
                 if a is .Null { return .Null }
                 return .Text(pg_quote_ident(dyn_val_to_cell(a).text))
             }
+            if name == "to_regtype" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let tn: str = std.text.ascii_lower_str(dyn_val_to_cell(a).text.trim())
+                if tn == "bool" || tn == "boolean" { return .Int(16i64) }
+                if tn == "bytea" { return .Int(17i64) }
+                if tn == "int8" || tn == "bigint" { return .Int(20i64) }
+                if tn == "int2" || tn == "smallint" { return .Int(21i64) }
+                if tn == "int4" || tn == "int" || tn == "integer" { return .Int(23i64) }
+                if tn == "text" { return .Int(25i64) }
+                if tn == "oid" { return .Int(26i64) }
+                if tn == "float4" || tn == "real" { return .Int(700i64) }
+                if tn == "float8" || tn == "double precision" { return .Int(701i64) }
+                if tn == "varchar" || tn == "character varying" { return .Int(1043i64) }
+                if tn == "date" { return .Int(1082i64) }
+                if tn == "timestamp" { return .Int(1114i64) }
+                if tn == "timestamptz" || tn == "timestamp with time zone" { return .Int(1184i64) }
+                if tn == "numeric" || tn == "decimal" { return .Int(1700i64) }
+                if tn == "uuid" { return .Int(2950i64) }
+                if tn == "json" { return .Int(114i64) }
+                if tn == "jsonb" { return .Int(3802i64) }
+                return .Null
+            }
             if name == "to_regclass" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
@@ -2444,7 +2467,7 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
                 return infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
             }
             if name == "pg_backend_pid" { return 23u32 }
-            if name == "to_regclass" { return 26u32 }
+            if name == "to_regclass" || name == "to_regtype" { return 26u32 }
             if name == "decode" { return 17u32 }
             if name == "jsonb_build_object" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
                 return 3802u32
