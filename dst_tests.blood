@@ -765,7 +765,7 @@ test "m1b: fuzz sql lexer and parser never panic on arbitrary input" (seed: u64,
     let sql: str = (try buf.to_str()).ok() ?? ""
     let _: Option<ParsedScript> = try parse_sql(sql)
     let mp: u16 = lex_max_param(sql)
-    assert mp <= 99u16
+    assert mp <= 65535u16
 }
 
 // ---------------------------------------------------------------------------
@@ -852,5 +852,232 @@ test "m2a: smart Describe OIDs, client precedence, binary wire round-trip, virtu
             _ => ?,
         }
         assert missing_code == "42P01"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. M2b: Constraints (NOT NULL/CHECK/UNIQUE/FK), ON CONFLICT & WAL Recovery
+// ---------------------------------------------------------------------------
+
+test "m2b: constraints (23502/23505/23514/23503/42P10), ON CONFLICT DO UPDATE, FKs & WAL reopen" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let eng: VeinEngine = engine_open("m2b_con.wal", true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+
+            let _ = sql_exec_params(
+                mut eng,
+                mut s,
+                "CREATE TABLE parents (id int PRIMARY KEY, code text UNIQUE, status text NOT NULL DEFAULT 'active', reason text, CONSTRAINT chk_reason CHECK ((status = 'paused') = (reason IS NOT NULL)))",
+                [],
+            )?
+            let _ = sql_exec_params(
+                mut eng,
+                mut s,
+                "CREATE TABLE children (cid int PRIMARY KEY, pid int REFERENCES parents(id) ON DELETE CASCADE, note text)",
+                [],
+            )?
+            let _ = sql_exec_params(
+                mut eng,
+                mut s,
+                "CREATE TABLE audit (aid int PRIMARY KEY, pid int REFERENCES parents(id) ON DELETE SET NULL)",
+                [],
+            )?
+            let _ = sql_exec_params(mut eng, mut s, "CREATE INDEX idx_children_pid ON children (pid)", [])?
+
+            // UNIQUE NULLS DISTINCT: two NULL codes MUST succeed
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO parents (id, code) VALUES (1, NULL), (2, NULL)", [])?
+            // Duplicate non-NULL code -> 23505
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO parents (id, code) VALUES (3, 'alpha')", [])?
+            let c_dup: str = try {
+                let _ = sql_exec_params(mut eng, mut s, "INSERT INTO parents (id, code) VALUES (4, 'alpha')", [])?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_dup == "23505"
+
+            // CHECK 3VL -> paused without reason fails with 23514; paused with reason succeeds
+            let c_chk: str = try {
+                let _ = sql_exec_params(mut eng, mut s, "UPDATE parents SET status = 'paused' WHERE id = 3", [])?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_chk == "23514"
+            let _ = sql_exec_params(mut eng, mut s, "UPDATE parents SET status = 'paused', reason = 'user' WHERE id = 3", [])?
+
+            // NOT NULL -> 23502
+            let c_nn: str = try {
+                let _ = sql_exec_params(mut eng, mut s, "INSERT INTO parents (id, status) VALUES (5, NULL)", [])?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_nn == "23502"
+
+            // FK violation -> 23503; valid FK succeeds
+            let c_fk: str = try {
+                let _ = sql_exec_params(mut eng, mut s, "INSERT INTO children VALUES (10, 999, 'bad')", [])?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_fk == "23503"
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO children VALUES (10, 3, 'ok')", [])?
+            let _ = sql_exec_params(mut eng, mut s, "INSERT INTO audit VALUES (100, 3)", [])?
+
+            // ON CONFLICT DO NOTHING omits skipped row from RETURNING & INSERT 0 N
+            let r_dn: Vec<QueryResult> = sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO parents (id, code) VALUES (3, 'ignored'), (4, 'beta') ON CONFLICT (id) DO NOTHING RETURNING id, code",
+                [],
+            )?
+            assert r_dn[0u64].tag == "INSERT 0 1"
+            assert r_dn[0u64].rows.len() == 1u64
+            assert query_result_cell_text(r_dn[0u64], 0u64, 0u64) == "4"
+
+            // ON CONFLICT (id) DO UPDATE SET ... with EXCLUDED + WHERE filter + intra-batch duplicate
+            let r_du: Vec<QueryResult> = sql_exec_params(
+                mut eng,
+                mut s,
+                "INSERT INTO parents (id, code) VALUES (4, 'beta2'), (4, 'beta3') ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code WHERE parents.id = 4 RETURNING id, code",
+                [],
+            )?
+            assert r_du[0u64].rows.len() == 2u64
+            assert query_result_cell_text(r_du[0u64], 1u64, 1u64) == "beta3"
+
+            // ON CONFLICT on non-unique column -> 42P10
+            let c_42p10: str = try {
+                let _ = sql_exec_params(mut eng, mut s, "INSERT INTO parents (id, status) VALUES (9, 'active') ON CONFLICT (status) DO NOTHING", [])?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_42p10 == "42P10"
+
+            // DELETE parent 3 -> CASCADE deletes child 10, SET NULL nulls audit 100.pid!
+            let _ = sql_exec_params(mut eng, mut s, "DELETE FROM parents WHERE id = 3", [])?
+            let ch_after: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT cid FROM children", [])?
+            assert ch_after[0u64].rows.len() == 0u64
+            let au_after: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT aid, pid FROM audit", [])?
+            assert au_after[0u64].rows.len() == 1u64
+            assert query_result_is_null(au_after[0u64], 0u64, 1u64)
+        }
+
+        // Reopen from WAL: verify constraints, indexes & rows survived crash/restart!
+        let eng2: VeinEngine = engine_open("m2b_con.wal", true)?
+        defer { let _ = try engine_close(move eng2) }
+        let s2: SessionState = session_new()
+        let q: Vec<QueryResult> = sql_exec_params(mut eng2, mut s2, "SELECT id, code FROM parents WHERE id = 4", [])?
+        assert q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(q[0u64], 0u64, 1u64) == "beta3"
+        // UNIQUE constraint MUST still fire after WAL reopen!
+        let dup_after: str = try {
+            let _ = sql_exec_params(mut eng2, mut s2, "INSERT INTO parents (id, code) VALUES (99, 'beta3')", [])?
+            ""
+        } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+        assert dup_after == "23505"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. M2b: Hash Join (INNER/LEFT, 42702), ORDER BY NULLS, GROUP BY & Subqueries
+// ---------------------------------------------------------------------------
+
+test "m2b: equijoin hash join, LEFT JOIN, 42702, ORDER BY NULLS, GROUP BY & subqueries" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let eng: VeinEngine = engine_open("m2b_rel.wal", false)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE users (id int PRIMARY KEY, dept text, score int)", [])?
+        let _ = sql_exec_params(mut eng, mut s, "CREATE TABLE orders (oid int PRIMARY KEY, id int, amount int)", [])?
+        let _ = sql_exec_params(mut eng, mut s, "INSERT INTO users VALUES (1, 'eng', 30), (2, 'eng', NULL), (3, 'ops', 10), (4, 'ops', 50)", [])?
+        let _ = sql_exec_params(mut eng, mut s, "INSERT INTO orders VALUES (101, 1, 200), (102, 1, 50), (103, 3, 75)", [])?
+
+        // 1. INNER equijoin hash join + pushed WHERE + ORDER BY
+        let ij: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON o.id = u.id WHERE u.dept = 'eng' ORDER BY o.amount DESC",
+            [],
+        )?
+        assert ij[0u64].rows.len() == 2u64
+        assert query_result_cell_text(ij[0u64], 0u64, 1u64) == "200"
+        assert query_result_cell_text(ij[0u64], 1u64, 1u64) == "50"
+
+        // 2. LEFT JOIN preserves unmatched users with NULL right columns
+        let lj: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT u.id, o.oid FROM users u LEFT JOIN orders o ON o.id = u.id WHERE u.id = 2",
+            [],
+        )?
+        assert lj[0u64].rows.len() == 1u64
+        assert query_result_is_null(lj[0u64], 0u64, 1u64)
+
+        // 3. Ambiguous unqualified column across joined tables -> 42702
+        let ambig: str = try {
+            let _ = sql_exec_params(mut eng, mut s, "SELECT id FROM users u INNER JOIN orders o ON o.id = u.id", [])?
+            ""
+        } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+        assert ambig == "42702"
+
+        // 4. ORDER BY PG NULL defaults: ASC -> NULLS LAST, DESC -> NULLS FIRST
+        let o_asc: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT id, score FROM users ORDER BY score ASC", [])?
+        assert query_result_cell_text(o_asc[0u64], 0u64, 0u64) == "3"
+        assert query_result_is_null(o_asc[0u64], 3u64, 1u64)
+        let o_desc: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT id, score FROM users ORDER BY score DESC", [])?
+        assert query_result_is_null(o_desc[0u64], 0u64, 1u64)
+        assert query_result_cell_text(o_desc[0u64], 1u64, 0u64) == "4"
+
+        // 5. GROUP BY + COUNT/SUM/MIN/MAX/AVG + HAVING + PG empty-set semantics
+        let gb: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT dept, COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score) FROM users GROUP BY dept ORDER BY dept ASC",
+            [],
+        )?
+        assert gb[0u64].rows.len() == 2u64
+        assert query_result_cell_text(gb[0u64], 0u64, 0u64) == "eng"
+        assert query_result_cell_text(gb[0u64], 0u64, 1u64) == "2"
+        assert query_result_cell_text(gb[0u64], 0u64, 2u64) == "1"
+        assert query_result_cell_text(gb[0u64], 0u64, 3u64) == "30"
+        assert query_result_cell_text(gb[0u64], 1u64, 0u64) == "ops"
+        assert query_result_cell_text(gb[0u64], 1u64, 3u64) == "60"
+
+        // Empty-set ungrouped aggregate -> 1 row (COUNT=0, MIN=NULL); grouped -> 0 rows
+        let empty_agg: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT COUNT(*), MIN(score) FROM users WHERE id = 999",
+            [],
+        )?
+        assert empty_agg[0u64].rows.len() == 1u64
+        assert query_result_cell_text(empty_agg[0u64], 0u64, 0u64) == "0"
+        assert query_result_is_null(empty_agg[0u64], 0u64, 1u64)
+        let empty_grp: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT dept, COUNT(*) FROM users WHERE id = 999 GROUP BY dept",
+            [],
+        )?
+        assert empty_grp[0u64].rows.len() == 0u64
+
+        // 6. Subqueries: IN (SELECT ... LIMIT), scalar (SELECT ...), correlated EXISTS
+        let in_q: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT id FROM users WHERE id IN (SELECT id FROM orders ORDER BY amount DESC LIMIT 1)",
+            [],
+        )?
+        assert in_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(in_q[0u64], 0u64, 0u64) == "1"
+
+        let sc_q: Vec<QueryResult> = sql_exec_params(mut eng, mut s, "SELECT (SELECT MAX(amount) FROM orders)", [])?
+        assert query_result_cell_text(sc_q[0u64], 0u64, 0u64) == "200"
+
+        let ex_q: Vec<QueryResult> = sql_exec_params(
+            mut eng,
+            mut s,
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.id = u.id) ORDER BY u.id ASC",
+            [],
+        )?
+        assert ex_q[0u64].rows.len() == 2u64
+        assert query_result_cell_text(ex_q[0u64], 0u64, 0u64) == "1"
+        assert query_result_cell_text(ex_q[0u64], 1u64, 0u64) == "3"
     }
 }

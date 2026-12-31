@@ -68,7 +68,7 @@ pub fn tribool_to_dyn_val(tb: TriBool) -> DynVal {
     }
 }
 
-fn dyn_val_as_i64(v: DynVal) -> Option<i64> {
+pub fn dyn_val_as_i64(v: DynVal) -> Option<i64> {
     match v {
         .Int(n) => .Some(n),
         .Text(s) => try std.num.parse_i64(s),
@@ -155,7 +155,7 @@ pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
     if ca.text < cb.text { .Some(-1i32) } else { .Some(1i32) }
 }
 
-fn sql_like_match(text: str, pat: str, case_insensitive: bool) -> bool {
+pub fn sql_like_match(text: str, pat: str, case_insensitive: bool) -> bool {
     let t: str = if case_insensitive { std.text.ascii_lower_str(text) } else { text.clone() }
     let p: str = if case_insensitive { std.text.ascii_lower_str(pat) } else { pat.clone() }
     let ti: u64 = 0u64
@@ -184,7 +184,7 @@ fn sql_like_match(text: str, pat: str, case_insensitive: bool) -> bool {
     pi == p.len()
 }
 
-fn parse_pg_array_text(raw: str) -> Vec<str> {
+pub fn parse_pg_array_text(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     let s: str = raw.trim()
     let start: u64 = 0u64
@@ -227,7 +227,7 @@ fn parse_pg_array_text(raw: str) -> Vec<str> {
     out
 }
 
-fn cast_dyn_val(v: DynVal, target_oid: u32) -> DynVal {
+pub fn cast_dyn_val(v: DynVal, target_oid: u32) -> DynVal {
     if v is .Null { return .Null }
     if target_oid == 25u32 || target_oid == 1043u32 {
         return .Text(dyn_val_to_cell(v).text)
@@ -261,7 +261,7 @@ fn cast_dyn_val(v: DynVal, target_oid: u32) -> DynVal {
     dyn_val_clone(v)
 }
 
-fn eval_cmp_op(op: BinOp, a: DynVal, b: DynVal) -> TriBool {
+pub fn eval_cmp_op(op: BinOp, a: DynVal, b: DynVal) -> TriBool {
     if op == .IsDistinctFrom {
         if (a is .Null) && (b is .Null) { return .False }
         if (a is .Null) || (b is .Null) { return .True }
@@ -291,7 +291,7 @@ fn eval_cmp_op(op: BinOp, a: DynVal, b: DynVal) -> TriBool {
     if ok { .True } else { .False }
 }
 
-fn schema_find_col(sch: TableSchema, name: str) -> Option<u64> {
+pub fn schema_find_col(sch: TableSchema, name: str) -> Option<u64> {
     let lo: str = std.text.ascii_lower_str(name)
     match sch.col_by_name.lookup(lo) {
         .Some(ci) => .Some(ci.to_u64()),
@@ -465,6 +465,13 @@ pub fn eval_expr_ast(
                 }
             }
         }
+        .ArrayLit { elems } => {
+            let out: Vec<DynVal> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push(eval_expr_ast(arena, elems[i], ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?)
+            }
+            .Array(out)
+        }
         .Between { expr, low, high, negated } => {
             let v: DynVal = eval_expr_ast(arena, expr, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
             let lo: DynVal = eval_expr_ast(arena, low, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?
@@ -559,6 +566,9 @@ pub fn eval_expr_ast(
                 .Some(ee) => eval_expr_ast(arena, ee, ds, schema_id, row_slot, has_row, now_us, mut uuid_nonce, params)?,
                 .None => .Null,
             }
+        }
+        .InSubquery { .. } | .ScalarSubquery { .. } | .ExistsSubquery { .. } => {
+            fail SqlError { sqlstate: "0A000", message: "subquery requires relational context", hint: "" }
         }
     }
 }
@@ -841,6 +851,80 @@ fn describe_select_items_for_schema(
     out
 }
 
+fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+fn clone_select_items(items: [SelectItem]) -> Vec<SelectItem> {
+    let out: Vec<SelectItem> = Vec.with_capacity(items.len)
+    for i in 0..items.len {
+        out.push(SelectItem {
+            is_star: items[i].is_star,
+            star_table: clone_opt_str(items[i].star_table),
+            expr: items[i].expr,
+            alias: clone_opt_str(items[i].alias),
+        })
+    }
+    out
+}
+
+fn clone_joins(joins: [JoinClause]) -> Vec<JoinClause> {
+    let out: Vec<JoinClause> = Vec.with_capacity(joins.len)
+    for i in 0..joins.len {
+        out.push(JoinClause {
+            kind: joins[i].kind,
+            schema: joins[i].schema.clone(),
+            table: joins[i].table.clone(),
+            alias: clone_opt_str(joins[i].alias),
+            on_expr: joins[i].on_expr,
+        })
+    }
+    out
+}
+
+fn make_subquery_plan(
+    items: [SelectItem],
+    from_schema: Option<str>,
+    from_table: Option<str>,
+    from_alias: Option<str>,
+    joins: [JoinClause],
+    where_expr: Option<ExprId>,
+    group_by: [ExprId],
+    having: Option<ExprId>,
+    order_by: [OrderItem],
+    limit: Option<ExprId>,
+    offset: Option<ExprId>,
+) -> SubqueryPlan {
+    SubqueryPlan {
+        items: clone_select_items(items),
+        from_schema: clone_opt_str(from_schema),
+        from_table: clone_opt_str(from_table),
+        from_alias: clone_opt_str(from_alias),
+        joins: clone_joins(joins),
+        where_expr,
+        group_by: group_by.to_vec(),
+        having,
+        order_by: order_by.to_vec(),
+        limit,
+        offset,
+    }
+}
+
+fn idx_key_hash_str(move key: IdxKey) -> str {
+    let vs: Vec<DynVal> = match move key {
+        .Composite(xs) => xs,
+        .Int(v) => [DynVal.Int(v)],
+        .Bool(v) => [DynVal.Bool(v)],
+        .TimestampUs(v) => [DynVal.TimestampUs(v)],
+        .Uuid(hi, lo) => [DynVal.Uuid(hi, lo)],
+        .Text(s) => [DynVal.Text(s)],
+    }
+    vals_hash_key(vs.view_of())
+}
+
 /// Infers parameter OIDs and result columns for PG Wire `Describe('S')` / `Describe('P')`.
 pub fn dyn_describe_stmt(
     eng: VeinEngine,
@@ -853,10 +937,17 @@ pub fn dyn_describe_stmt(
     let .Some(vis_ref) = vis_opt else { return .None }
 
     match stmt {
-        .Insert { schema, table, cols, rows, returning, .. } => {
+        .Insert { schema, table, cols, rows, on_conflict, returning, .. } => {
             let .Some(toid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else { return .None }
             let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, toid) else { return .None }
             let sid_u: u64 = ts.schema_id.to_u64()
+            let single_bind: Vec<JoinBinding> = [JoinBinding {
+                alias: std.text.ascii_lower_str(table),
+                table_name: std.text.ascii_lower_str(table),
+                schema_id: ts.schema_id,
+                table_oid: toid,
+                ts,
+            }]
             for r in 0..rows.len() {
                 for c in 0..rows[r].len() {
                     let target_oid: u32 = if cols.len() == 0u64 {
@@ -869,7 +960,19 @@ pub fn dyn_describe_stmt(
                     } else {
                         0u32
                     }
-                    infer_params_in_expr(arena, rows[r][c], eng.dyn_store, .Some(ts.schema_id), target_oid, mut param_oids)
+                    infer_params_in_expr_multi(arena, rows[r][c], eng.dyn_store, vis_ref, single_bind.view_of(), target_oid, mut param_oids)
+                }
+            }
+            if on_conflict is .DoUpdate { sets, where_expr } {
+                for s_i in 0..sets.len() {
+                    let col_oid: u32 = match schema_find_col(eng.dyn_store.schemas[sid_u], sets[s_i].col) {
+                        .Some(ci) => eng.dyn_store.schemas[sid_u].cols[ci].type_oid,
+                        .None => 0u32,
+                    }
+                    infer_params_in_expr_multi(arena, sets[s_i].expr, eng.dyn_store, vis_ref, single_bind.view_of(), col_oid, mut param_oids)
+                }
+                if where_expr is .Some(we) {
+                    infer_params_in_expr_multi(arena, we, eng.dyn_store, vis_ref, single_bind.view_of(), 16u32, mut param_oids)
                 }
             }
             if returning.len() > 0u64 {
@@ -877,58 +980,133 @@ pub fn dyn_describe_stmt(
             }
             return .Some([])
         }
-        .Update { schema, table, sets, where_expr, returning, .. } => {
+        .Update { schema, table, alias, sets, where_expr, returning } => {
             let .Some(toid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else { return .None }
             let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, toid) else { return .None }
             let sid_u: u64 = ts.schema_id.to_u64()
+            let al: str = match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) }
+            let single_bind: Vec<JoinBinding> = [JoinBinding {
+                alias: al,
+                table_name: std.text.ascii_lower_str(table),
+                schema_id: ts.schema_id,
+                table_oid: toid,
+                ts,
+            }]
             for s_i in 0..sets.len() {
                 let col_oid: u32 = match schema_find_col(eng.dyn_store.schemas[sid_u], sets[s_i].col) {
                     .Some(ci) => eng.dyn_store.schemas[sid_u].cols[ci].type_oid,
                     .None => 0u32,
                 }
-                infer_params_in_expr(arena, sets[s_i].expr, eng.dyn_store, .Some(ts.schema_id), col_oid, mut param_oids)
+                infer_params_in_expr_multi(arena, sets[s_i].expr, eng.dyn_store, vis_ref, single_bind.view_of(), col_oid, mut param_oids)
             }
             if where_expr is .Some(we) {
-                infer_params_in_expr(arena, we, eng.dyn_store, .Some(ts.schema_id), 16u32, mut param_oids)
+                infer_params_in_expr_multi(arena, we, eng.dyn_store, vis_ref, single_bind.view_of(), 16u32, mut param_oids)
             }
             if returning.len() > 0u64 {
                 return .Some(describe_select_items_for_schema(eng.dyn_store, ts.schema_id, arena, returning))
             }
             return .Some([])
         }
-        .Delete { schema, table, where_expr, returning, .. } => {
+        .Delete { schema, table, alias, where_expr, returning } => {
             let .Some(toid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else { return .None }
             let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, toid) else { return .None }
+            let al: str = match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) }
+            let single_bind: Vec<JoinBinding> = [JoinBinding {
+                alias: al,
+                table_name: std.text.ascii_lower_str(table),
+                schema_id: ts.schema_id,
+                table_oid: toid,
+                ts,
+            }]
             if where_expr is .Some(we) {
-                infer_params_in_expr(arena, we, eng.dyn_store, .Some(ts.schema_id), 16u32, mut param_oids)
+                infer_params_in_expr_multi(arena, we, eng.dyn_store, vis_ref, single_bind.view_of(), 16u32, mut param_oids)
             }
             if returning.len() > 0u64 {
                 return .Some(describe_select_items_for_schema(eng.dyn_store, ts.schema_id, arena, returning))
             }
             return .Some([])
         }
-        .Select { items, from_schema, from_table, where_expr, limit, offset, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, .. } => {
             let .Some(tbl) = from_table else { return .None }
             let sch_name: str = from_schema ?? "public"
             if sch_name == "vein" && (tbl == "events" || tbl == "balance_rollup") { return .None }
             let .Some(toid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch_name, tbl) else { return .None }
             let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, toid) else { return .None }
-            if where_expr is .Some(we) {
-                infer_params_in_expr(arena, we, eng.dyn_store, .Some(ts.schema_id), 16u32, mut param_oids)
+            let bindings: Vec<JoinBinding> = [JoinBinding {
+                alias: match from_alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(tbl) },
+                table_name: std.text.ascii_lower_str(tbl),
+                schema_id: ts.schema_id,
+                table_oid: toid,
+                ts,
+            }]
+            for j in 0..joins.len() {
+                let jc: JoinClause = joins[j]
+                if dyn_store_find_table(eng.dyn_store, vis_ref, jc.schema, jc.table) is .Some(joid) {
+                    if dyn_store_table_state(eng.dyn_store, vis_ref, joid) is .Some(jts) {
+                        bindings.push(JoinBinding {
+                            alias: match jc.alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(jc.table) },
+                            table_name: std.text.ascii_lower_str(jc.table),
+                            schema_id: jts.schema_id,
+                            table_oid: joid,
+                            ts: jts,
+                        })
+                    }
+                }
             }
-            if limit is .Some(le) { infer_params_in_expr(arena, le, eng.dyn_store, .Some(ts.schema_id), 20u32, mut param_oids) }
-            if offset is .Some(oe) { infer_params_in_expr(arena, oe, eng.dyn_store, .Some(ts.schema_id), 20u32, mut param_oids) }
-            return .Some(describe_select_items_for_schema(eng.dyn_store, ts.schema_id, arena, items))
+            let plan: SubqueryPlan = make_subquery_plan(
+                items.view_of(),
+                from_schema,
+                from_table,
+                from_alias,
+                joins.view_of(),
+                where_expr,
+                group_by.view_of(),
+                having,
+                order_by.view_of(),
+                limit,
+                offset,
+            )
+            describe_subquery_params(eng.dyn_store, vis_ref, plan, arena, mut param_oids)
+            return .Some(describe_select_items_multi(eng.dyn_store, bindings.view_of(), arena, items.view_of()))
         }
-        .CreateTable { .. } | .DropTable { .. } | .AlterTableAddCol { .. } | .CreateDatabase { .. } | .DropDatabase { .. } => {
+        .CreateTable { .. } | .DropTable { .. } | .AlterTableAddCol { .. }
+        | .AlterTableAddConstraint { .. } | .AlterTableDropConstraint { .. } | .AlterTableValidateConstraint { .. }
+        | .CreateIndex { .. } | .DropIndex { .. }
+        | .CreateDatabase { .. } | .DropDatabase { .. } => {
             return .Some([])
         }
         _ => .None,
     }
 }
 
+fn resolve_col_attnums_from_specs(cols: [WalColSpec], col_names: [str]) -> Vec<u16> fails { SqlError } {
+    let out: Vec<u16> = Vec.with_capacity(col_names.len)
+    for i in 0..col_names.len {
+        let want: str = std.text.ascii_lower_str(col_names[i])
+        let found: Option<u16> = for c in 0..cols.len {
+            if std.text.ascii_lower_str(cols[c].name) == want { break .Some(cols[c].attnum) }
+        } else { .None }
+        let .Some(att) = found else {
+            fail SqlError { sqlstate: "42703", message: "column '${col_names[i]}' does not exist", hint: "" }
+        }
+        out.push(att)
+    }
+    out
+}
+
+fn resolve_col_attnums_from_schema(sch: TableSchema, col_names: [str]) -> Vec<u16> fails { SqlError } {
+    let out: Vec<u16> = Vec.with_capacity(col_names.len)
+    for i in 0..col_names.len {
+        let .Some(ci) = schema_find_col(sch, col_names[i]) else {
+            fail SqlError { sqlstate: "42703", message: "column '${col_names[i]}' does not exist", hint: "" }
+        }
+        out.push(sch.cols[ci].attnum)
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
-// 4. Dynamic Table AST Executor (CREATE/DROP/ALTER TABLE, INSERT/UPDATE/DELETE/SELECT)
+// 4. Dynamic Table AST Executor (DDL, Constraints, Indexes, Upserts, Relational)
 // ---------------------------------------------------------------------------
 
 pub fn dyn_exec_stmt(
@@ -971,7 +1149,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag: "DROP DATABASE", columns: [], rows: [] })
         }
-        .CreateTable { if_not_exists, schema, name, cols } => {
+        .CreateTable { if_not_exists, schema, name, cols, constraints } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             if dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) is .Some(_) {
                 if if_not_exists {
@@ -980,21 +1158,106 @@ pub fn dyn_exec_stmt(
                 fail SqlError { sqlstate: "42P07", message: "relation '$name' already exists", hint: "" }
             }
             let wal_cols: Vec<WalColSpec> = Vec.with_capacity(cols.len())
+            let wal_idxs: Vec<WalIndexSpec> = []
+            let wal_chks: Vec<WalCheckSpec> = []
+            let wal_fks: Vec<WalFkSpec> = []
+
             for i in 0..cols.len() {
                 let c: AstColDef = cols[i]
+                let att: u16 = (i + 1u64).to_u16()
                 let toid: u32 = c.sql_type.oid
                 let (dkind, dlit, mval) = classify_ast_default(arena, c.default_expr, toid, eng.dyn_store, now_us, mut uuid_nonce)?
                 wal_cols.push(WalColSpec {
-                    attnum: (i + 1u64).to_u16(),
+                    attnum: att,
                     name: c.name.clone(),
                     type_oid: toid,
-                    not_null: c.not_null,
+                    not_null: c.not_null || c.is_pk,
                     is_pk: c.is_pk,
                     default_kind: dkind,
                     default_lit: dlit,
                     missing_val: mval,
                 })
+                if c.is_pk {
+                    wal_idxs.push(WalIndexSpec {
+                        name: "${name}_pkey",
+                        col_attnums: [att],
+                        is_unique: true,
+                        is_pk: true,
+                        pred_sql: "",
+                    })
+                } else if c.is_unique {
+                    wal_idxs.push(WalIndexSpec {
+                        name: "${name}_${c.name}_key",
+                        col_attnums: [att],
+                        is_unique: true,
+                        is_pk: false,
+                        pred_sql: "",
+                    })
+                }
+                for ck in 0..c.check_exprs.len() {
+                    let (cname, expr_sql) = c.check_exprs[ck]
+                    wal_chks.push(WalCheckSpec { name: cname.clone(), expr_sql: expr_sql.clone() })
+                }
+                if c.fk is .Some(AstTableConstraint.ForeignKey { name: fnm, ref_schema, ref_table, ref_cols, on_delete, .. }) {
+                    wal_fks.push(WalFkSpec {
+                        name: fnm.clone(),
+                        col_attnums: [att],
+                        ref_schema: ref_schema.clone(),
+                        ref_table: ref_table.clone(),
+                        ref_cols: ref_cols.slice(0u64, ref_cols.len()),
+                        on_delete,
+                    })
+                }
             }
+
+            // Table-level constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY)
+            for k in 0..constraints.len() {
+                match constraints[k] {
+                    .PrimaryKey { name: cname, cols: pk_cols } => {
+                        let atts: Vec<u16> = resolve_col_attnums_from_specs(wal_cols.view_of(), pk_cols.view_of())?
+                        for a in 0..atts.len() {
+                            for ci in 0..wal_cols.len() {
+                                if wal_cols[ci].attnum == atts[a] {
+                                    wal_cols[ci].not_null = true
+                                    wal_cols[ci].is_pk = true
+                                }
+                            }
+                        }
+                        wal_idxs.push(WalIndexSpec {
+                            name: cname.clone(),
+                            col_attnums: atts,
+                            is_unique: true,
+                            is_pk: true,
+                            pred_sql: "",
+                        })
+                    }
+                    .Unique { name: cname, cols: u_cols } => {
+                        let atts: Vec<u16> = resolve_col_attnums_from_specs(wal_cols.view_of(), u_cols.view_of())?
+                        wal_idxs.push(WalIndexSpec {
+                            name: cname.clone(),
+                            col_attnums: atts,
+                            is_unique: true,
+                            is_pk: false,
+                            pred_sql: "",
+                        })
+                    }
+                    .Check { name: cname, expr_sql } => {
+                        wal_chks.push(WalCheckSpec { name: cname.clone(), expr_sql: expr_sql.clone() })
+                    }
+                    .ForeignKey { name: cname, cols: fk_cols, ref_schema, ref_table, ref_cols, on_delete } => {
+                        let atts: Vec<u16> = resolve_col_attnums_from_specs(wal_cols.view_of(), fk_cols.view_of())?
+                        wal_fks.push(WalFkSpec {
+                            name: cname.clone(),
+                            col_attnums: atts,
+                            ref_schema: ref_schema.clone(),
+                            ref_table: ref_table.clone(),
+                            ref_cols: ref_cols.slice(0u64, ref_cols.len()),
+                            on_delete,
+                        })
+                    }
+                }
+            }
+
             let new_oid: u32 = eng.dyn_store.next_table_oid
             eng.dyn_store.next_table_oid += 1u32
             let ops: Vec<WalOp> = [.CreateTable {
@@ -1002,6 +1265,9 @@ pub fn dyn_exec_stmt(
                 schema_name: schema.clone(),
                 table_name: name.clone(),
                 cols: wal_cols,
+                indexes: wal_idxs,
+                checks: wal_chks,
+                fks: wal_fks,
             }]
             engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
             return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [] })
@@ -1019,6 +1285,222 @@ pub fn dyn_exec_stmt(
                 }
             }
             return .Some(QueryResult { tag: "DROP TABLE", columns: [], rows: [] })
+        }
+        .CreateIndex { unique, if_not_exists, name, schema, table, cols, where_sql } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let lo_nm: str = std.text.ascii_lower_str(name)
+            for k in 0..eng.dyn_store.schemas[sid].indexes.len() {
+                if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].indexes[k].name) == lo_nm {
+                    if if_not_exists {
+                        return .Some(QueryResult { tag: "CREATE INDEX", columns: [], rows: [] })
+                    }
+                    fail SqlError { sqlstate: "42P07", message: "relation '$name' already exists", hint: "" }
+                }
+            }
+            let atts: Vec<u16> = resolve_col_attnums_from_schema(eng.dyn_store.schemas[sid], cols.view_of())?
+            if unique {
+                let probe_def = DynIndexDef {
+                    name: name.clone(),
+                    col_attnums: atts.slice(0u64, atts.len()),
+                    is_unique: true,
+                    is_pk: false,
+                    pred_sql: where_sql.clone(),
+                }
+                let seen_keys: Set<str> = Set.new()
+                for rid in 0..ts.next_row_id {
+                    let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                    if rslot == DYN_NO_NODE { continue }
+                    if dyn_extract_index_key(eng.dyn_store.schemas[sid], eng.dyn_store.rows.rows[rslot.to_u64()].vals.view_of(), probe_def) is .Some(key) {
+                        let hk: str = idx_key_hash_str(move key)
+                        if !seen_keys.insert(hk) {
+                            fail SqlError {
+                                sqlstate: "23505",
+                                message: "could not create unique index \"$name\"",
+                                hint: "",
+                                table: table.clone(),
+                                constraint: name.clone(),
+                            }
+                        }
+                    }
+                }
+            }
+            let spec = WalIndexSpec {
+                name: name.clone(),
+                col_attnums: atts,
+                is_unique: unique,
+                is_pk: false,
+                pred_sql: where_sql.clone(),
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.CreateIndex { table_oid, idx: spec }])?
+            return .Some(QueryResult { tag: "CREATE INDEX", columns: [], rows: [] })
+        }
+        .DropIndex { if_exists, schema, name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let lo_sch: str = std.text.ascii_lower_str(schema)
+            let lo_nm: str = std.text.ascii_lower_str(name)
+            let cidx: u64 = vis_ref.catalog_id.to_u64()
+            let exists: bool = for ti in 0..eng.dyn_store.catalogs[cidx].tables.len() {
+                let sid: u64 = eng.dyn_store.catalogs[cidx].tables[ti].schema_id.to_u64()
+                if eng.dyn_store.schemas[sid].schema_name != lo_sch { continue }
+                let hit: bool = for k in 0..eng.dyn_store.schemas[sid].indexes.len() {
+                    if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].indexes[k].name) == lo_nm { break true }
+                } else { false }
+                if hit { break true }
+            } else { false }
+            if !exists {
+                if if_exists {
+                    return .Some(QueryResult { tag: "DROP INDEX", columns: [], rows: [] })
+                }
+                fail SqlError { sqlstate: "42704", message: "index '$name' does not exist", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropIndex { schema_name: schema.clone(), idx_name: name.clone() }])?
+            return .Some(QueryResult { tag: "DROP INDEX", columns: [], rows: [] })
+        }
+        .AlterTableAddConstraint { schema, name, constraint, not_valid } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let op: WalOp = match constraint {
+                .Check { name: cname, expr_sql } => {
+                    if !not_valid {
+                        for rid in 0..ts.next_row_id {
+                            let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                            if rslot == DYN_NO_NODE { continue }
+                            let tb: TriBool = dyn_eval_pred_sql_on_vals(eng.dyn_store.schemas[sid], eng.dyn_store.rows.rows[rslot.to_u64()].vals.view_of(), expr_sql)
+                            if !tri_passes_check(tb) {
+                                fail SqlError {
+                                    sqlstate: "23514",
+                                    message: "check constraint \"$cname\" of relation \"$name\" is violated by some row",
+                                    hint: "",
+                                    table: name.clone(),
+                                    constraint: cname.clone(),
+                                }
+                            }
+                        }
+                    }
+                    .AlterAddConstraint {
+                        table_oid,
+                        kind: CON_KIND_CHECK,
+                        check: .Some(WalCheckSpec { name: cname.clone(), expr_sql: expr_sql.clone() }),
+                        idx: .None,
+                        fk: .None,
+                    }
+                }
+                .Unique { name: cname, cols: u_cols } => {
+                    let atts: Vec<u16> = resolve_col_attnums_from_schema(eng.dyn_store.schemas[sid], u_cols.view_of())?
+                    .AlterAddConstraint {
+                        table_oid,
+                        kind: CON_KIND_UNIQUE,
+                        check: .None,
+                        idx: .Some(WalIndexSpec { name: cname.clone(), col_attnums: atts, is_unique: true, is_pk: false, pred_sql: "" }),
+                        fk: .None,
+                    }
+                }
+                .PrimaryKey { name: cname, cols: pk_cols } => {
+                    let atts: Vec<u16> = resolve_col_attnums_from_schema(eng.dyn_store.schemas[sid], pk_cols.view_of())?
+                    .AlterAddConstraint {
+                        table_oid,
+                        kind: CON_KIND_PK,
+                        check: .None,
+                        idx: .Some(WalIndexSpec { name: cname.clone(), col_attnums: atts, is_unique: true, is_pk: true, pred_sql: "" }),
+                        fk: .None,
+                    }
+                }
+                .ForeignKey { name: cname, cols: fk_cols, ref_schema, ref_table, ref_cols, on_delete } => {
+                    let atts: Vec<u16> = resolve_col_attnums_from_schema(eng.dyn_store.schemas[sid], fk_cols.view_of())?
+                    .AlterAddConstraint {
+                        table_oid,
+                        kind: CON_KIND_FK,
+                        check: .None,
+                        idx: .None,
+                        fk: .Some(WalFkSpec {
+                            name: cname.clone(),
+                            col_attnums: atts,
+                            ref_schema: ref_schema.clone(),
+                            ref_table: ref_table.clone(),
+                            ref_cols: ref_cols.slice(0u64, ref_cols.len()),
+                            on_delete,
+                        }),
+                    }
+                }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [op])?
+            return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] })
+        }
+        .AlterTableDropConstraint { schema, name, constraint_name, if_exists } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let lo: str = std.text.ascii_lower_str(constraint_name)
+            let found: bool = false
+            for k in 0..eng.dyn_store.schemas[sid].checks.len() {
+                if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].checks[k].name) == lo { found = true; break }
+            }
+            if !found {
+                for k in 0..eng.dyn_store.schemas[sid].fks.len() {
+                    if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].fks[k].name) == lo { found = true; break }
+                }
+            }
+            if !found {
+                for k in 0..eng.dyn_store.schemas[sid].indexes.len() {
+                    if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].indexes[k].name) == lo { found = true; break }
+                }
+            }
+            if !found {
+                if if_exists { return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] }) }
+                fail SqlError { sqlstate: "42704", message: "constraint '$constraint_name' of relation '$name' does not exist", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.AlterDropConstraint { table_oid, constraint_name: constraint_name.clone() }])?
+            return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] })
+        }
+        .AlterTableValidateConstraint { schema, name, constraint_name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+                fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            }
+            let sid: u64 = ts.schema_id.to_u64()
+            let lo: str = std.text.ascii_lower_str(constraint_name)
+            for k in 0..eng.dyn_store.schemas[sid].checks.len() {
+                if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].checks[k].name) == lo {
+                    let expr_sql: str = eng.dyn_store.schemas[sid].checks[k].expr_sql.clone()
+                    for rid in 0..ts.next_row_id {
+                        let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
+                        if rslot == DYN_NO_NODE { continue }
+                        let tb: TriBool = dyn_eval_pred_sql_on_vals(eng.dyn_store.schemas[sid], eng.dyn_store.rows.rows[rslot.to_u64()].vals.view_of(), expr_sql)
+                        if !tri_passes_check(tb) {
+                            fail SqlError {
+                                sqlstate: "23514",
+                                message: "check constraint \"$constraint_name\" of relation \"$name\" is violated by some row",
+                                hint: "",
+                                table: name.clone(),
+                                constraint: constraint_name.clone(),
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] })
         }
         .AlterTableAddCol { schema, name, if_not_exists, col } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
@@ -1073,7 +1555,7 @@ pub fn dyn_exec_stmt(
             engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
             return .Some(QueryResult { tag: "ALTER TABLE", columns: [], rows: [] })
         }
-        .Insert { schema, table, cols, rows, returning, .. } => {
+        .Insert { schema, table, cols, rows, on_conflict_cols, on_conflict, returning } => {
             if schema == "vein" && table == "events" { return .None }
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let found_oid: Option<u32> = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table)
@@ -1082,10 +1564,10 @@ pub fn dyn_exec_stmt(
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
             let .Some(table_oid) = found_oid else { return .None }
-            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
+            let .Some(ts0) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
-            let sid: u64 = ts.schema_id.to_u64()
+            let sid: u64 = ts0.schema_id.to_u64()
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
             let target_idx: Vec<u64> = Vec.with_capacity(cols.len())
             for v_i in 0..cols.len() {
@@ -1095,9 +1577,37 @@ pub fn dyn_exec_stmt(
                 target_idx.push(ci)
             }
 
+            // Validate ON CONFLICT target columns (PG 42P10 when no matching unique/PK index!)
+            let conflict_idx_opt: Option<u64> = if on_conflict_cols.len() > 0u64 {
+                let found_ci: Option<u64> = find_matching_unique_index(eng.dyn_store.schemas[sid], on_conflict_cols.view_of())
+                if found_ci.is_none() {
+                    fail SqlError {
+                        sqlstate: "42P10",
+                        message: "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+                        hint: "",
+                        table: table.clone(),
+                    }
+                }
+                found_ci
+            } else {
+                if on_conflict is .DoUpdate { .. } {
+                    fail SqlError {
+                        sqlstate: "42601",
+                        message: "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                        hint: "",
+                    }
+                }
+                .None
+            }
+
+            // O(1) CoW scratch catalog fork for atomic constraint/index/intra-batch validation!
+            let scratch_parent: CatalogRef = vis_ref
+            let scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut scratch_parent)
+            defer { dyn_catalog_release(mut eng.dyn_store, scratch_ref) }
+
             let ops: Vec<WalOp> = Vec.with_capacity(rows.len())
-            let inserted: Vec<Vec<DynVal>> = Vec.with_capacity(rows.len())
-            let next_rid: u64 = ts.next_row_id
+            let emitted: Vec<Vec<DynVal>> = Vec.with_capacity(rows.len())
+            let next_rid: u64 = ts0.next_row_id
 
             for r in 0..rows.len() {
                 if next_rid >= DYN_MAX_ROWS {
@@ -1108,10 +1618,12 @@ pub fn dyn_exec_stmt(
                     row_vals.push(eval_col_default_val(eng.dyn_store.schemas[sid].cols[c], now_us, mut uuid_nonce))
                 }
                 let exprs: Vec<ExprId> = rows[r]
+                let empty_ctx: EvalRowCtx = eval_ctx_empty()
+                let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
                 if target_idx.len() == 0u64 {
                     for v_i in 0..exprs.len() {
                         if v_i < ncols {
-                            let ev: DynVal = eval_expr_ast(arena, exprs[v_i], eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                            let ev: DynVal = eval_expr_ctx(arena, exprs[v_i], eng.dyn_store, scratch_ref, empty_ctx, empty_cache, now_us, mut uuid_nonce, params)?
                             row_vals[v_i] = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[v_i].type_oid)
                         }
                     }
@@ -1119,29 +1631,102 @@ pub fn dyn_exec_stmt(
                     for v_i in 0..target_idx.len() {
                         if v_i < exprs.len() {
                             let ci: u64 = target_idx[v_i]
-                            let ev: DynVal = eval_expr_ast(arena, exprs[v_i], eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
+                            let ev: DynVal = eval_expr_ctx(arena, exprs[v_i], eng.dyn_store, scratch_ref, empty_ctx, empty_cache, now_us, mut uuid_nonce, params)?
                             row_vals[ci] = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[ci].type_oid)
                         }
                     }
                 }
+
+                let .Some(ts_cur) = dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) else { break }
+
+                let conflict_hit: Option<(u64, u64)> = match on_conflict {
+                    .None => .None,
+                    .DoNothing => find_unique_conflict(eng.dyn_store, ts_cur, row_vals.view_of(), .None, conflict_idx_opt),
+                    .DoUpdate { .. } => find_unique_conflict(eng.dyn_store, ts_cur, row_vals.view_of(), .None, conflict_idx_opt),
+                }
+
+                if conflict_hit is .Some((_, existing_rid)) {
+                    match on_conflict {
+                        .DoNothing => {
+                            continue
+                        }
+                        .DoUpdate { sets, where_expr } => {
+                            let ex_slot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts_cur.data_root, ts_cur.data_height, existing_rid)
+                            if ex_slot == DYN_NO_NODE { continue }
+                            let ex_bind = JoinBinding {
+                                alias: std.text.ascii_lower_str(table),
+                                table_name: std.text.ascii_lower_str(table),
+                                schema_id: ts_cur.schema_id,
+                                table_oid,
+                                ts: ts_cur,
+                            }
+                            let excl_copy: Vec<DynVal> = Vec.with_capacity(ncols)
+                            for c in 0..ncols { excl_copy.push(dyn_val_clone(row_vals[c])) }
+                            let uctx = EvalRowCtx {
+                                bindings: [ex_bind],
+                                slots: [ex_slot],
+                                has_outer: false,
+                                outer_bindings: [],
+                                outer_slots: [],
+                                has_excluded: true,
+                                excluded_vals: move excl_copy,
+                            }
+                            if where_expr is .Some(we) {
+                                let wv: DynVal = eval_expr_ctx(arena, we, eng.dyn_store, scratch_ref, uctx, empty_cache, now_us, mut uuid_nonce, params)?
+                                if !tri_is_true(dyn_val_to_tribool(wv)) {
+                                    continue
+                                }
+                            }
+                            let post_row: Vec<DynVal> = Vec.with_capacity(ncols)
+                            for c in 0..ncols {
+                                post_row.push(dyn_row_cell_val(eng.dyn_store, ts_cur.schema_id, ex_slot, c))
+                            }
+                            let diffs: Vec<WalColDiff> = Vec.with_capacity(sets.len())
+                            for s_i in 0..sets.len() {
+                                let .Some(ci) = schema_find_col(eng.dyn_store.schemas[sid], sets[s_i].col) else {
+                                    fail SqlError { sqlstate: "42703", message: "column '${sets[s_i].col}' does not exist", hint: "" }
+                                }
+                                let ev: DynVal = eval_expr_ctx(arena, sets[s_i].expr, eng.dyn_store, scratch_ref, uctx, empty_cache, now_us, mut uuid_nonce, params)?
+                                let dv: DynVal = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[ci].type_oid)
+                                post_row[ci] = dyn_val_clone(dv)
+                                diffs.push(WalColDiff { attnum: eng.dyn_store.schemas[sid].cols[ci].attnum, val: dv })
+                            }
+                            validate_row_all(eng.dyn_store, scratch_ref, ts_cur, post_row.view_of(), .Some(existing_rid))?
+                            let ret_vals: Vec<DynVal> = Vec.with_capacity(ncols)
+                            for c in 0..ncols { ret_vals.push(dyn_val_clone(post_row[c])) }
+                            let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, existing_rid, move post_row)
+                            ops.push(.DynUpdate { table_oid, row_id: existing_rid, diffs })
+                            emitted.push(ret_vals)
+                            continue
+                        }
+                        .None => (),
+                    }
+                }
+
+                validate_row_all(eng.dyn_store, scratch_ref, ts_cur, row_vals.view_of(), .None)?
+                let scratch_vals: Vec<DynVal> = Vec.with_capacity(ncols)
                 let ret_vals: Vec<DynVal> = Vec.with_capacity(ncols)
                 for c in 0..ncols {
+                    scratch_vals.push(dyn_val_clone(row_vals[c]))
                     ret_vals.push(dyn_val_clone(row_vals[c]))
                 }
+                let _ = dyn_store_insert_row_at(mut eng.dyn_store, mut scratch_ref, table_oid, next_rid, move scratch_vals)
                 ops.push(.DynInsert { table_oid, row_id: next_rid, vals: row_vals })
-                inserted.push(ret_vals)
+                emitted.push(ret_vals)
                 next_rid += 1u64
             }
 
-            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
-            let tag: str = "INSERT 0 ${inserted.len()}"
+            if ops.len() > 0u64 {
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
+            let tag: str = "INSERT 0 ${emitted.len()}"
             if returning.len() > 0u64 {
                 return .Some(project_select_items(
                     eng.dyn_store.schemas[sid],
                     arena,
                     eng.dyn_store,
-                    ts.schema_id,
-                    inserted,
+                    ts0.schema_id,
+                    emitted,
                     returning,
                     tag,
                     now_us,
@@ -1151,7 +1736,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Update { schema, table, sets, where_expr, returning, .. } => {
+        .Update { schema, table, alias, sets, where_expr, returning } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -1168,15 +1753,41 @@ pub fn dyn_exec_stmt(
                 set_col_idx.push(ci)
             }
 
+            let in_cache: Map<u32, Vec<DynVal>> = Map.new()
+            let conj: Vec<ExprId> = []
+            if where_expr is .Some(we) {
+                pre_materialize_in_subqueries(arena, we, eng.dyn_store, vis_ref, now_us, mut uuid_nonce, params, mut in_cache)?
+                split_and_conjuncts(arena, we, mut conj)
+            }
+            let al: str = match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) }
+            let bind = JoinBinding { alias: al, table_name: std.text.ascii_lower_str(table), schema_id: ts.schema_id, table_oid, ts }
+
+            let cand_rids: Vec<u64> = match try_index_scan_rids(eng.dyn_store, vis_ref, bind, conj.view_of(), arena, now_us, mut uuid_nonce, params)? {
+                .Some(rids) => rids,
+                .None => {
+                    let tmp: Vec<u64> = Vec.with_capacity(ts.live_rows)
+                    for rid in 0..ts.next_row_id {
+                        if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE { tmp.push(rid) }
+                    }
+                    tmp
+                }
+            }
+
+            let scratch_parent: CatalogRef = vis_ref
+            let scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut scratch_parent)
+            defer { dyn_catalog_release(mut eng.dyn_store, scratch_ref) }
+
             let ops: Vec<WalOp> = []
             let updated_rows: Vec<Vec<DynVal>> = []
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-            for rid in 0..ts.next_row_id {
+            for i in 0..cand_rids.len() {
+                let rid: u64 = cand_rids[i]
                 let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
                 if rslot == DYN_NO_NODE { continue }
+                let ctx = eval_ctx_single(move JoinBinding { alias: bind.alias.clone(), table_name: bind.table_name.clone(), schema_id: ts.schema_id, table_oid, ts }, rslot)
                 let matches: bool = match where_expr {
                     .Some(we) => {
-                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        let wv: DynVal = eval_expr_ctx(arena, we, eng.dyn_store, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
                         tri_is_true(dyn_val_to_tribool(wv))
                     }
                     .None => true,
@@ -1189,17 +1800,24 @@ pub fn dyn_exec_stmt(
                     }
                     for s_i in 0..sets.len() {
                         let ci: u64 = set_col_idx[s_i]
-                        let ev: DynVal = eval_expr_ast(arena, sets[s_i].expr, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        let ev: DynVal = eval_expr_ctx(arena, sets[s_i].expr, eng.dyn_store, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
                         let dv: DynVal = cast_dyn_val(ev, eng.dyn_store.schemas[sid].cols[ci].type_oid)
                         let att: u16 = eng.dyn_store.schemas[sid].cols[ci].attnum
                         post_row[ci] = dyn_val_clone(dv)
                         diffs.push(WalColDiff { attnum: att, val: dv })
                     }
+                    let .Some(ts_cur) = dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) else { break }
+                    validate_row_all(eng.dyn_store, scratch_ref, ts_cur, post_row.view_of(), .Some(rid))?
+                    let ret_row: Vec<DynVal> = Vec.with_capacity(ncols)
+                    for c in 0..ncols { ret_row.push(dyn_val_clone(post_row[c])) }
+                    let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, rid, move post_row)
                     ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
-                    updated_rows.push(post_row)
+                    updated_rows.push(ret_row)
                 }
             }
-            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            if ops.len() > 0u64 {
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
             let tag: str = "UPDATE ${updated_rows.len()}"
             if returning.len() > 0u64 {
                 return .Some(project_select_items(
@@ -1217,7 +1835,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Delete { schema, table, where_expr, returning, .. } => {
+        .Delete { schema, table, alias, where_expr, returning } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -1226,15 +1844,37 @@ pub fn dyn_exec_stmt(
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
             }
             let sid: u64 = ts.schema_id.to_u64()
-            let ops: Vec<WalOp> = []
+            let in_cache: Map<u32, Vec<DynVal>> = Map.new()
+            let conj: Vec<ExprId> = []
+            if where_expr is .Some(we) {
+                pre_materialize_in_subqueries(arena, we, eng.dyn_store, vis_ref, now_us, mut uuid_nonce, params, mut in_cache)?
+                split_and_conjuncts(arena, we, mut conj)
+            }
+            let al: str = match alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(table) }
+            let bind = JoinBinding { alias: al, table_name: std.text.ascii_lower_str(table), schema_id: ts.schema_id, table_oid, ts }
+
+            let cand_rids: Vec<u64> = match try_index_scan_rids(eng.dyn_store, vis_ref, bind, conj.view_of(), arena, now_us, mut uuid_nonce, params)? {
+                .Some(rids) => rids,
+                .None => {
+                    let tmp: Vec<u64> = Vec.with_capacity(ts.live_rows)
+                    for rid in 0..ts.next_row_id {
+                        if dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid) != DYN_NO_NODE { tmp.push(rid) }
+                    }
+                    tmp
+                }
+            }
+
+            let matched_rids: Vec<u64> = []
             let deleted_rows: Vec<Vec<DynVal>> = []
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-            for rid in 0..ts.next_row_id {
+            for i in 0..cand_rids.len() {
+                let rid: u64 = cand_rids[i]
                 let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
                 if rslot == DYN_NO_NODE { continue }
+                let ctx = eval_ctx_single(move JoinBinding { alias: bind.alias.clone(), table_name: bind.table_name.clone(), schema_id: ts.schema_id, table_oid, ts }, rslot)
                 let matches: bool = match where_expr {
                     .Some(we) => {
-                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
+                        let wv: DynVal = eval_expr_ctx(arena, we, eng.dyn_store, vis_ref, ctx, in_cache, now_us, mut uuid_nonce, params)?
                         tri_is_true(dyn_val_to_tribool(wv))
                     }
                     .None => true,
@@ -1244,11 +1884,22 @@ pub fn dyn_exec_stmt(
                     for c in 0..ncols {
                         pre_row.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
                     }
-                    ops.push(.DynDelete { table_oid, row_id: rid })
+                    matched_rids.push(rid)
                     deleted_rows.push(pre_row)
                 }
             }
-            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+
+            // Stage deletes + ON DELETE CASCADE / SET NULL / RESTRICT atomically in O(1) CoW scratch!
+            let scratch_parent: CatalogRef = vis_ref
+            let scratch_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut scratch_parent)
+            defer { dyn_catalog_release(mut eng.dyn_store, scratch_ref) }
+            let ops: Vec<WalOp> = []
+            for m in 0..matched_rids.len() {
+                stage_delete_with_fks(mut eng.dyn_store, mut scratch_ref, table_oid, matched_rids[m], mut ops, 0u64)?
+            }
+            if ops.len() > 0u64 {
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
+            }
             let tag: str = "DELETE ${deleted_rows.len()}"
             if returning.len() > 0u64 {
                 return .Some(project_select_items(
@@ -1266,78 +1917,40 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Select { items, from_schema, from_table, where_expr, limit, offset, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, .. } => {
             let .Some(tbl) = from_table else { return .None }
             let sch: str = from_schema ?? "public"
             if sch == "vein" && (tbl == "events" || tbl == "balance_rollup") { return .None }
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
-            let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, sch, tbl) else {
+            if dyn_store_find_table(eng.dyn_store, vis_ref, sch, tbl).is_none() {
                 return .None
             }
-            let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else {
-                return .None
-            }
-            let sid: u64 = ts.schema_id.to_u64()
-            let limit_n: u64 = match limit {
-                .Some(le) => {
-                    let lv: DynVal = eval_expr_ast(arena, le, eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
-                    match dyn_val_as_i64(lv) {
-                        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
-                        .None => 0xFFFF_FFFFu64,
-                    }
-                }
-                .None => 0xFFFF_FFFFu64,
-            }
-            let offset_n: u64 = match offset {
-                .Some(oe) => {
-                    let ov: DynVal = eval_expr_ast(arena, oe, eng.dyn_store, ts.schema_id, 0u32, false, now_us, mut uuid_nonce, params)?
-                    match dyn_val_as_i64(ov) {
-                        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
-                        .None => 0u64,
-                    }
-                }
-                .None => 0u64,
-            }
-
-            let matched: Vec<Vec<DynVal>> = []
-            let skipped: u64 = 0u64
-            let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
-            for rid in 0..ts.next_row_id {
-                if matched.len() >= limit_n { break }
-                let rslot: u32 = dyn_tree_get_slot(eng.dyn_store.pages, ts.data_root, ts.data_height, rid)
-                if rslot == DYN_NO_NODE { continue }
-                let ok: bool = match where_expr {
-                    .Some(we) => {
-                        let wv: DynVal = eval_expr_ast(arena, we, eng.dyn_store, ts.schema_id, rslot, true, now_us, mut uuid_nonce, params)?
-                        tri_is_true(dyn_val_to_tribool(wv))
-                    }
-                    .None => true,
-                }
-                if ok {
-                    if skipped < offset_n {
-                        skipped += 1u64
-                        continue
-                    }
-                    let row_out: Vec<DynVal> = Vec.with_capacity(ncols)
-                    for c in 0..ncols {
-                        row_out.push(dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, c))
-                    }
-                    matched.push(row_out)
-                }
-            }
-            let tag: str = "SELECT ${matched.len()}"
-            return .Some(project_select_items(
-                eng.dyn_store.schemas[sid],
-                arena,
+            let plan: SubqueryPlan = make_subquery_plan(
+                items.view_of(),
+                from_schema,
+                from_table,
+                from_alias,
+                joins.view_of(),
+                where_expr,
+                group_by.view_of(),
+                having,
+                order_by.view_of(),
+                limit,
+                offset,
+            )
+            let res: QueryResult = exec_subquery_plan(
                 eng.dyn_store,
-                ts.schema_id,
-                matched,
-                items,
-                tag,
+                vis_ref,
+                plan,
+                arena,
+                false,
+                [],
+                [],
                 now_us,
                 mut uuid_nonce,
                 params,
-            )?)
+            )?
+            return .Some(res)
         }
         _ => .None,
     }

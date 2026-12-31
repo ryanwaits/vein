@@ -36,6 +36,15 @@ pub const OP_DYN_UPDATE: u8 = 8u8
 pub const OP_DYN_DELETE: u8 = 9u8
 pub const OP_TX_BEGIN: u8 = 10u8
 pub const OP_TX_COMMIT: u8 = 11u8
+pub const OP_CREATE_INDEX: u8 = 12u8
+pub const OP_DROP_INDEX: u8 = 13u8
+pub const OP_ALTER_ADD_CONSTRAINT: u8 = 14u8
+pub const OP_ALTER_DROP_CONSTRAINT: u8 = 15u8
+
+pub const CON_KIND_CHECK: u8 = 1u8
+pub const CON_KIND_UNIQUE: u8 = 2u8
+pub const CON_KIND_PK: u8 = 3u8
+pub const CON_KIND_FK: u8 = 4u8
 
 const VAL_TAG_NULL: u8 = 0u8
 const VAL_TAG_BOOL: u8 = 1u8
@@ -85,12 +94,42 @@ pub struct WalColDiff {
     pub val: DynVal
 }
 
+pub struct WalIndexSpec {
+    pub name: str
+    pub col_attnums: Vec<u16>
+    pub is_unique: bool
+    pub is_pk: bool
+    pub pred_sql: str
+}
+
+pub struct WalCheckSpec {
+    pub name: str
+    pub expr_sql: str
+}
+
+pub struct WalFkSpec {
+    pub name: str
+    pub col_attnums: Vec<u16>
+    pub ref_schema: str
+    pub ref_table: str
+    pub ref_cols: Vec<str>
+    pub on_delete: u8
+}
+
 // No @derive(std.Show) on WalOp to keep binary size lean.
 pub enum WalOp {
     InsertEvent { row: EventRow },
     CreateBranch { parent_id: u32, fork_lsn: u64, name: str },
     DropBranch,
-    CreateTable { table_oid: u32, schema_name: str, table_name: str, cols: Vec<WalColSpec> },
+    CreateTable {
+        table_oid: u32,
+        schema_name: str,
+        table_name: str,
+        cols: Vec<WalColSpec>,
+        indexes: Vec<WalIndexSpec>,
+        checks: Vec<WalCheckSpec>,
+        fks: Vec<WalFkSpec>,
+    },
     DropTable { table_oid: u32 },
     AlterAddCol { table_oid: u32, col: WalColSpec },
     DynInsert { table_oid: u32, row_id: u64, vals: Vec<DynVal> },
@@ -98,6 +137,16 @@ pub enum WalOp {
     DynDelete { table_oid: u32, row_id: u64 },
     TxBegin { tx_id: u64 },
     TxCommit { tx_id: u64 },
+    CreateIndex { table_oid: u32, idx: WalIndexSpec },
+    DropIndex { schema_name: str, idx_name: str },
+    AlterAddConstraint {
+        table_oid: u32,
+        kind: u8,
+        check: Option<WalCheckSpec>,
+        idx: Option<WalIndexSpec>,
+        fk: Option<WalFkSpec>,
+    },
+    AlterDropConstraint { table_oid: u32, constraint_name: str },
 }
 
 pub struct WalRecord {
@@ -193,6 +242,37 @@ fn encode_col_spec(col: WalColSpec, mut out: std.bytes.Bytes) fails { WalError }
     encode_dyn_val(col.missing_val, mut out, 0u64)?
 }
 
+fn encode_index_spec(idx: WalIndexSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, idx.name)
+    let flags: u8 = (if idx.is_unique { 1u8 } else { 0u8 }) | (if idx.is_pk { 2u8 } else { 0u8 })
+    out.push_byte(flags)
+    out.push_u16_le(idx.col_attnums.len().to_u16())
+    for i in 0..idx.col_attnums.len() {
+        out.push_u16_le(idx.col_attnums[i])
+    }
+    push_len_str(mut out, idx.pred_sql)
+}
+
+fn encode_check_spec(chk: WalCheckSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, chk.name)
+    push_len_str(mut out, chk.expr_sql)
+}
+
+fn encode_fk_spec(fk: WalFkSpec, mut out: std.bytes.Bytes) {
+    push_len_str(mut out, fk.name)
+    out.push_u16_le(fk.col_attnums.len().to_u16())
+    for i in 0..fk.col_attnums.len() {
+        out.push_u16_le(fk.col_attnums[i])
+    }
+    push_len_str(mut out, fk.ref_schema)
+    push_len_str(mut out, fk.ref_table)
+    out.push_u16_le(fk.ref_cols.len().to_u16())
+    for i in 0..fk.ref_cols.len() {
+        push_len_str(mut out, fk.ref_cols[i])
+    }
+    out.push_byte(fk.on_delete)
+}
+
 /// Encodes one WAL v2 record in a single pass with in-header `prev_crc`,
 /// checking `WAL_MAX_PAYLOAD` BEFORE returning its chained CRC32C.
 pub fn encode_op_v2(
@@ -227,7 +307,7 @@ pub fn encode_op_v2(
         .DropBranch => {
             out.push_byte(OP_DROP_BRANCH)
         }
-        .CreateTable { table_oid, schema_name, table_name, cols } => {
+        .CreateTable { table_oid, schema_name, table_name, cols, indexes, checks, fks } => {
             out.push_byte(OP_CREATE_TABLE)
             out.push_u32_le(table_oid)
             push_len_str(mut out, schema_name)
@@ -235,6 +315,18 @@ pub fn encode_op_v2(
             out.push_u16_le(cols.len().to_u16())
             for i in 0..cols.len() {
                 encode_col_spec(cols[i], mut out)?
+            }
+            out.push_u16_le(indexes.len().to_u16())
+            for i in 0..indexes.len() {
+                encode_index_spec(indexes[i], mut out)
+            }
+            out.push_u16_le(checks.len().to_u16())
+            for i in 0..checks.len() {
+                encode_check_spec(checks[i], mut out)
+            }
+            out.push_u16_le(fks.len().to_u16())
+            for i in 0..fks.len() {
+                encode_fk_spec(fks[i], mut out)
             }
         }
         .DropTable { table_oid } => {
@@ -277,6 +369,35 @@ pub fn encode_op_v2(
         .TxCommit { tx_id } => {
             out.push_byte(OP_TX_COMMIT)
             out.push_u64_le(tx_id)
+        }
+        .CreateIndex { table_oid, idx } => {
+            out.push_byte(OP_CREATE_INDEX)
+            out.push_u32_le(table_oid)
+            encode_index_spec(idx, mut out)
+        }
+        .DropIndex { schema_name, idx_name } => {
+            out.push_byte(OP_DROP_INDEX)
+            push_len_str(mut out, schema_name)
+            push_len_str(mut out, idx_name)
+        }
+        .AlterAddConstraint { table_oid, kind, check, idx, fk } => {
+            out.push_byte(OP_ALTER_ADD_CONSTRAINT)
+            out.push_u32_le(table_oid)
+            out.push_byte(kind)
+            if kind == CON_KIND_CHECK {
+                if check is .Some(c) { encode_check_spec(c, mut out) } else { fail .CorruptRecord }
+            } else if kind == CON_KIND_UNIQUE || kind == CON_KIND_PK {
+                if idx is .Some(ix) { encode_index_spec(ix, mut out) } else { fail .CorruptRecord }
+            } else if kind == CON_KIND_FK {
+                if fk is .Some(f) { encode_fk_spec(f, mut out) } else { fail .CorruptRecord }
+            } else {
+                fail .CorruptRecord
+            }
+        }
+        .AlterDropConstraint { table_oid, constraint_name } => {
+            out.push_byte(OP_ALTER_DROP_CONSTRAINT)
+            out.push_u32_le(table_oid)
+            push_len_str(mut out, constraint_name)
         }
     }
 
@@ -412,6 +533,68 @@ fn decode_col_spec(data: [u8], pos: u64, end: u64) -> (WalColSpec, u64) fails { 
     )
 }
 
+fn decode_index_spec(data: [u8], pos: u64, end: u64) -> (WalIndexSpec, u64) fails { WalError } {
+    let (name, p1) = read_len_str(data, pos, end)?
+    if p1 >= end { fail .CorruptRecord }
+    let flags: u8 = data[p1]
+    let (nc_u, p2) = read_u16_le(data, p1 + 1u64, end)?
+    let nc: u64 = nc_u.to_u64()
+    let col_attnums: Vec<u16> = Vec.with_capacity(nc)
+    let cur: u64 = p2
+    for _ in 0..nc {
+        let (att, np) = read_u16_le(data, cur, end)?
+        col_attnums.push(att)
+        cur = np
+    }
+    let (pred_sql, p3) = read_len_str(data, cur, end)?
+    (
+        WalIndexSpec {
+            name,
+            col_attnums,
+            is_unique: (flags & 1u8) != 0u8,
+            is_pk: (flags & 2u8) != 0u8,
+            pred_sql,
+        },
+        p3,
+    )
+}
+
+fn decode_check_spec(data: [u8], pos: u64, end: u64) -> (WalCheckSpec, u64) fails { WalError } {
+    let (name, p1) = read_len_str(data, pos, end)?
+    let (expr_sql, p2) = read_len_str(data, p1, end)?
+    (WalCheckSpec { name, expr_sql }, p2)
+}
+
+fn decode_fk_spec(data: [u8], pos: u64, end: u64) -> (WalFkSpec, u64) fails { WalError } {
+    let (name, p1) = read_len_str(data, pos, end)?
+    let (nc_u, p2) = read_u16_le(data, p1, end)?
+    let nc: u64 = nc_u.to_u64()
+    let col_attnums: Vec<u16> = Vec.with_capacity(nc)
+    let cur: u64 = p2
+    for _ in 0..nc {
+        let (att, np) = read_u16_le(data, cur, end)?
+        col_attnums.push(att)
+        cur = np
+    }
+    let (ref_schema, p3) = read_len_str(data, cur, end)?
+    let (ref_table, p4) = read_len_str(data, p3, end)?
+    let (nrc_u, p5) = read_u16_le(data, p4, end)?
+    let nrc: u64 = nrc_u.to_u64()
+    let ref_cols: Vec<str> = Vec.with_capacity(nrc)
+    let cur2: u64 = p5
+    for _ in 0..nrc {
+        let (rc, np) = read_len_str(data, cur2, end)?
+        ref_cols.push(rc)
+        cur2 = np
+    }
+    if cur2 >= end { fail .CorruptRecord }
+    let on_delete: u8 = data[cur2]
+    (
+        WalFkSpec { name, col_attnums, ref_schema, ref_table, ref_cols, on_delete },
+        cur2 + 1u64,
+    )
+}
+
 /// Decodes a CRC-validated record body. Any unknown op_tag or malformed body
 /// is a HARD WalError (never silently truncated).
 fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fails { WalError } {
@@ -451,8 +634,34 @@ fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fai
             cols.push(move cs)
             cur = np
         }
+        let indexes: Vec<WalIndexSpec> = []
+        let checks: Vec<WalCheckSpec> = []
+        let fks: Vec<WalFkSpec> = []
+        if cur < body_end {
+            let (nidx_u, np1) = read_u16_le(data, cur, body_end)?
+            cur = np1
+            for _ in 0..nidx_u.to_u64() {
+                let (ix, np) = decode_index_spec(data, cur, body_end)?
+                indexes.push(move ix)
+                cur = np
+            }
+            let (nchk_u, np2) = read_u16_le(data, cur, body_end)?
+            cur = np2
+            for _ in 0..nchk_u.to_u64() {
+                let (ch, np) = decode_check_spec(data, cur, body_end)?
+                checks.push(move ch)
+                cur = np
+            }
+            let (nfk_u, np3) = read_u16_le(data, cur, body_end)?
+            cur = np3
+            for _ in 0..nfk_u.to_u64() {
+                let (fk, np) = decode_fk_spec(data, cur, body_end)?
+                fks.push(move fk)
+                cur = np
+            }
+        }
         if cur != body_end { fail .CorruptRecord }
-        return .CreateTable { table_oid, schema_name, table_name, cols }
+        return .CreateTable { table_oid, schema_name, table_name, cols, indexes, checks, fks }
     }
     if op_tag == OP_DROP_TABLE {
         if payload_len != 4u64 { fail .CorruptRecord }
@@ -511,6 +720,46 @@ fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fai
         if payload_len != 8u64 { fail .CorruptRecord }
         let (tx_id, _) = read_u64_le(data, p, body_end)?
         return .TxCommit { tx_id }
+    }
+    if op_tag == OP_CREATE_INDEX {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (idx, p2) = decode_index_spec(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .CreateIndex { table_oid, idx }
+    }
+    if op_tag == OP_DROP_INDEX {
+        let (schema_name, p1) = read_len_str(data, p, body_end)?
+        let (idx_name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .DropIndex { schema_name, idx_name }
+    }
+    if op_tag == OP_ALTER_ADD_CONSTRAINT {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        if p1 >= body_end { fail .CorruptRecord }
+        let kind: u8 = data[p1]
+        let cur: u64 = p1 + 1u64
+        if kind == CON_KIND_CHECK {
+            let (chk, np) = decode_check_spec(data, cur, body_end)?
+            if np != body_end { fail .CorruptRecord }
+            return .AlterAddConstraint { table_oid, kind, check: .Some(chk), idx: .None, fk: .None }
+        }
+        if kind == CON_KIND_UNIQUE || kind == CON_KIND_PK {
+            let (ix, np) = decode_index_spec(data, cur, body_end)?
+            if np != body_end { fail .CorruptRecord }
+            return .AlterAddConstraint { table_oid, kind, check: .None, idx: .Some(ix), fk: .None }
+        }
+        if kind == CON_KIND_FK {
+            let (fk, np) = decode_fk_spec(data, cur, body_end)?
+            if np != body_end { fail .CorruptRecord }
+            return .AlterAddConstraint { table_oid, kind, check: .None, idx: .None, fk: .Some(fk) }
+        }
+        fail .CorruptRecord
+    }
+    if op_tag == OP_ALTER_DROP_CONSTRAINT {
+        let (table_oid, p1) = read_u32_le(data, p, body_end)?
+        let (constraint_name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .AlterDropConstraint { table_oid, constraint_name }
     }
     fail .CorruptRecord
 }

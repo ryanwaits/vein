@@ -1,0 +1,1173 @@
+namespace vein
+
+// ===========================================================================
+// Vein M2b Pure Arena-Indexed CoW B+Tree (dyn_index.blood)
+// - 100% pure (needs {}, zero Fs/Net/Clock, zero unsafe)
+// - Fanout B = 32 (height 2 for 1K, 3 for 32K, 4 for 1M rows)
+// - No leaf sibling pointers (pure CoW!) + 4-level stack cursor for ordered scans
+// - Inline IdxKey (Int/Bool/TimestampUs/Uuid/Text/Composite) + (key, row_id)
+//   leaf tie-breaker for O(log N) exact deletes on non-unique indexes
+// - Exact-refcount + owner_token in-place mutation & lazy GC reclamation
+// ===========================================================================
+
+pub const IDX_NO_NODE: u32 = 0xFFFF_FFFFu32
+const IDX_MAX_KEYS: u64 = 32u64
+const IDX_SPLIT_MID: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// 1. Inline IdxKey & Total Deterministic Ordering
+// ---------------------------------------------------------------------------
+
+pub enum IdxKey {
+    Int(i64),
+    Bool(bool),
+    TimestampUs(i64),
+    Uuid(u64, u64),
+    Text(str),
+    Composite(Vec<DynVal>),
+}
+
+pub fn idx_key_clone(k: IdxKey) -> IdxKey {
+    match k {
+        .Int(v) => .Int(v),
+        .Bool(v) => .Bool(v),
+        .TimestampUs(v) => .TimestampUs(v),
+        .Uuid(hi, lo) => .Uuid(hi, lo),
+        .Text(s) => .Text(s.clone()),
+        .Composite(vs) => {
+            let out: Vec<DynVal> = Vec.with_capacity(vs.len())
+            for i in 0..vs.len() {
+                out.push(dyn_val_clone(vs[i]))
+            }
+            .Composite(out)
+        }
+    }
+}
+
+pub fn idx_key_from_single_val(v: DynVal) -> Option<IdxKey> {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(.Int(n)),
+        .Bool(b) => .Some(.Bool(b)),
+        .TimestampUs(us) => .Some(.TimestampUs(us)),
+        .Uuid(hi, lo) => .Some(.Uuid(hi, lo)),
+        .Text(s) => .Some(.Text(s.clone())),
+        _ => .Some(.Text(dyn_val_to_cell(v).text)),
+    }
+}
+
+/// Builds an IdxKey for a 1-or-more column key tuple.
+/// For `nulls_distinct = true` (PG default UNIQUE), returns `.None` if ANY column is NULL
+/// (since NULLs never conflict in a UNIQUE NULLS DISTINCT index).
+pub fn idx_key_from_vals(vals: [DynVal], skip_if_any_null: bool) -> Option<IdxKey> {
+    if vals.len == 0u64 { return .None }
+    if skip_if_any_null {
+        for i in 0..vals.len {
+            if vals[i] is .Null { return .None }
+        }
+    }
+    if vals.len == 1u64 {
+        if vals[0u64] is .Null {
+            return .Some(.Composite([.Null]))
+        }
+        return idx_key_from_single_val(vals[0u64])
+    }
+    let out: Vec<DynVal> = Vec.with_capacity(vals.len)
+    for i in 0..vals.len {
+        out.push(dyn_val_clone(vals[i]))
+    }
+    .Some(.Composite(out))
+}
+
+fn dyn_val_rank(v: DynVal) -> u8 {
+    match v {
+        .Bool(_) => 1u8,
+        .Int(_) => 2u8,
+        .FloatBits(_) => 3u8,
+        .TimestampUs(_) => 4u8,
+        .Uuid(_, _) => 5u8,
+        .Text(_) => 6u8,
+        .Bytes(_) => 7u8,
+        .Jsonb(_) => 8u8,
+        .Array(_) => 9u8,
+        .Null => 255u8,
+    }
+}
+
+/// Strict total ordering on DynVal (NULL sorts LAST, consistent with PG ASC default).
+pub fn dyn_val_cmp_total(a: DynVal, b: DynVal) -> i32 {
+    let a_null: bool = a is .Null
+    let b_null: bool = b is .Null
+    if a_null && b_null { return 0i32 }
+    if a_null { return 1i32 }
+    if b_null { return -1i32 }
+    if dyn_val_cmp(a, b) is .Some(c) {
+        return c
+    }
+    let ra: u8 = dyn_val_rank(a)
+    let rb: u8 = dyn_val_rank(b)
+    if ra < rb { return -1i32 }
+    if ra > rb { return 1i32 }
+    0i32
+}
+
+fn idx_key_rank(k: IdxKey) -> u8 {
+    match k {
+        .Bool(_) => 1u8,
+        .Int(_) => 2u8,
+        .TimestampUs(_) => 3u8,
+        .Uuid(_, _) => 4u8,
+        .Text(_) => 5u8,
+        .Composite(_) => 6u8,
+    }
+}
+
+/// Strict total ordering on IdxKey.
+pub fn idx_key_cmp(a: IdxKey, b: IdxKey) -> i32 {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 },
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+        .Bool(x) => match b {
+            .Bool(y) => if x == y { 0i32 } else if !x { -1i32 } else { 1i32 },
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+        .TimestampUs(x) => match b {
+            .TimestampUs(y) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 },
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+        .Uuid(hi1, lo1) => match b {
+            .Uuid(hi2, lo2) => {
+                if hi1 < hi2 { return -1i32 }
+                if hi1 > hi2 { return 1i32 }
+                if lo1 < lo2 { return -1i32 }
+                if lo1 > lo2 { return 1i32 }
+                0i32
+            }
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+        .Text(x) => match b {
+            .Text(y) => if x == y { 0i32 } else if x < y { -1i32 } else { 1i32 },
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+        .Composite(xs) => match b {
+            .Composite(ys) => {
+                let n: u64 = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+                for i in 0..n {
+                    let c: i32 = dyn_val_cmp_total(xs[i], ys[i])
+                    if c != 0i32 { return c }
+                }
+                if xs.len() < ys.len() { -1i32 } else if xs.len() > ys.len() { 1i32 } else { 0i32 }
+            }
+            _ => if idx_key_rank(a) < idx_key_rank(b) { -1i32 } else { 1i32 },
+        },
+    }
+}
+
+fn entry_cmp(ka: IdxKey, ra: u64, kb: IdxKey, rb: u64) -> i32 {
+    let kc: i32 = idx_key_cmp(ka, kb)
+    if kc != 0i32 { return kc }
+    if ra < rb { -1i32 } else if ra > rb { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Arena-Indexed CoW B+Tree Nodes, Bundles & Store
+// ---------------------------------------------------------------------------
+
+pub struct IdxLeaf {
+    pub owner_token: u64
+    pub refs: u32
+    pub keys: Vec<IdxKey>
+    pub row_ids: Vec<u64>
+}
+
+pub struct IdxInt {
+    pub owner_token: u64
+    pub refs: u32
+    pub sep_keys: Vec<IdxKey>
+    pub sep_row_ids: Vec<u64>
+    pub children: Vec<u32>
+}
+
+@derive(Copy, std.Eq)
+pub struct IdxTreeRoot {
+    pub root: u32
+    pub height: u8 // 0 = leaf root, 1+ = internal root
+}
+
+pub fn idx_tree_root_empty() -> IdxTreeRoot {
+    IdxTreeRoot { root: IDX_NO_NODE, height: 0u8 }
+}
+
+pub struct IndexBundle {
+    pub owner_token: u64
+    pub refs: u32
+    pub roots: Vec<IdxTreeRoot>
+}
+
+pub struct DynIndexStore {
+    pub leaves: Vec<IdxLeaf>
+    pub free_leaves: Vec<u32>
+    pub ints: Vec<IdxInt>
+    pub free_ints: Vec<u32>
+    pub bundles: Vec<IndexBundle>
+    pub free_bundles: Vec<u32>
+    pub cow_leaf_copies: u64
+    pub cow_int_copies: u64
+}
+
+pub fn dyn_index_store_new() -> DynIndexStore {
+    DynIndexStore {
+        leaves: [],
+        free_leaves: [],
+        ints: [],
+        free_ints: [],
+        bundles: [],
+        free_bundles: [],
+        cow_leaf_copies: 0u64,
+        cow_int_copies: 0u64,
+    }
+}
+
+fn alloc_idx_leaf(mut st: DynIndexStore, owner: u64, move keys: Vec<IdxKey>, move row_ids: Vec<u64>) -> u32 {
+    let node = IdxLeaf { owner_token: owner, refs: 1u32, keys: move keys, row_ids: move row_ids }
+    if st.free_leaves.len() > 0u64 {
+        let lid: u32 = st.free_leaves.pop() catch { NotFound => 0u32 }
+        st.leaves[lid.to_u64()] = move node
+        return lid
+    }
+    let lid: u32 = st.leaves.len().to_u32()
+    st.leaves.push(move node)
+    lid
+}
+
+fn alloc_idx_int(
+    mut st: DynIndexStore,
+    owner: u64,
+    move sep_keys: Vec<IdxKey>,
+    move sep_row_ids: Vec<u64>,
+    move children: Vec<u32>,
+) -> u32 {
+    let node = IdxInt {
+        owner_token: owner,
+        refs: 1u32,
+        sep_keys: move sep_keys,
+        sep_row_ids: move sep_row_ids,
+        children: move children,
+    }
+    if st.free_ints.len() > 0u64 {
+        let nid: u32 = st.free_ints.pop() catch { NotFound => 0u32 }
+        st.ints[nid.to_u64()] = move node
+        return nid
+    }
+    let nid: u32 = st.ints.len().to_u32()
+    st.ints.push(move node)
+    nid
+}
+
+pub fn idx_node_retain(mut st: DynIndexStore, node_id: u32, height: u8) {
+    if node_id == IDX_NO_NODE { return }
+    let idx: u64 = node_id.to_u64()
+    if height == 0u8 {
+        st.leaves[idx].refs += 1u32
+    } else {
+        st.ints[idx].refs += 1u32
+    }
+}
+
+pub fn idx_tree_release(mut st: DynIndexStore, node_id: u32, height: u8) {
+    if node_id == IDX_NO_NODE { return }
+    let idx: u64 = node_id.to_u64()
+    if height == 0u8 {
+        if st.leaves[idx].refs > 1u32 {
+            st.leaves[idx].refs -= 1u32
+            return
+        }
+        if st.leaves[idx].refs == 1u32 {
+            st.leaves[idx].refs = 0u32
+            st.leaves[idx].keys.clear()
+            st.leaves[idx].row_ids.clear()
+            st.free_leaves.push(node_id)
+        }
+        return
+    }
+    if st.ints[idx].refs > 1u32 {
+        st.ints[idx].refs -= 1u32
+        return
+    }
+    if st.ints[idx].refs == 1u32 {
+        st.ints[idx].refs = 0u32
+        let child_h: u8 = height - 1u8
+        let ccount: u64 = st.ints[idx].children.len()
+        for i in 0..ccount {
+            let cid: u32 = st.ints[idx].children[i]
+            idx_tree_release(mut st, cid, child_h)
+        }
+        st.ints[idx].sep_keys.clear()
+        st.ints[idx].sep_row_ids.clear()
+        st.ints[idx].children.clear()
+        st.free_ints.push(node_id)
+    }
+}
+
+pub fn idx_bundle_alloc(mut st: DynIndexStore, owner: u64, count: u64) -> u32 {
+    let roots: Vec<IdxTreeRoot> = Vec.filled(count, idx_tree_root_empty())
+    let b = IndexBundle { owner_token: owner, refs: 1u32, roots }
+    if st.free_bundles.len() > 0u64 {
+        let bid: u32 = st.free_bundles.pop() catch { NotFound => 0u32 }
+        st.bundles[bid.to_u64()] = move b
+        return bid
+    }
+    let bid: u32 = st.bundles.len().to_u32()
+    st.bundles.push(move b)
+    bid
+}
+
+pub fn idx_bundle_retain(mut st: DynIndexStore, bundle_id: u32) {
+    if bundle_id == IDX_NO_NODE { return }
+    st.bundles[bundle_id.to_u64()].refs += 1u32
+}
+
+pub fn idx_bundle_release(mut st: DynIndexStore, bundle_id: u32) {
+    if bundle_id == IDX_NO_NODE { return }
+    let idx: u64 = bundle_id.to_u64()
+    if idx >= st.bundles.len() { return }
+    if st.bundles[idx].refs > 1u32 {
+        st.bundles[idx].refs -= 1u32
+        return
+    }
+    if st.bundles[idx].refs == 1u32 {
+        st.bundles[idx].refs = 0u32
+        let rcount: u64 = st.bundles[idx].roots.len()
+        for i in 0..rcount {
+            let tr: IdxTreeRoot = st.bundles[idx].roots[i]
+            if tr.root != IDX_NO_NODE {
+                idx_tree_release(mut st, tr.root, tr.height)
+            }
+        }
+        st.bundles[idx].roots.clear()
+        st.free_bundles.push(bundle_id)
+    }
+}
+
+pub fn idx_bundle_ensure_writable(mut st: DynIndexStore, bundle_id: u32, owner: u64) -> u32 {
+    if bundle_id == IDX_NO_NODE {
+        return idx_bundle_alloc(mut st, owner, 0u64)
+    }
+    let idx: u64 = bundle_id.to_u64()
+    if st.bundles[idx].refs == 1u32 {
+        st.bundles[idx].owner_token = owner
+        return bundle_id
+    }
+    let rcount: u64 = st.bundles[idx].roots.len()
+    let copied: Vec<IdxTreeRoot> = st.bundles[idx].roots.slice(0u64, rcount)
+    for i in 0..rcount {
+        let tr: IdxTreeRoot = copied[i]
+        idx_node_retain(mut st, tr.root, tr.height)
+    }
+    st.bundles[idx].refs -= 1u32
+    let b = IndexBundle { owner_token: owner, refs: 1u32, roots: copied }
+    if st.free_bundles.len() > 0u64 {
+        let bid: u32 = st.free_bundles.pop() catch { NotFound => 0u32 }
+        st.bundles[bid.to_u64()] = move b
+        return bid
+    }
+    let bid: u32 = st.bundles.len().to_u32()
+    st.bundles.push(move b)
+    bid
+}
+
+fn cow_clone_idx_leaf(mut st: DynIndexStore, src_lid: u32, owner: u64) -> u32 {
+    let sidx: u64 = src_lid.to_u64()
+    let n: u64 = st.leaves[sidx].keys.len()
+    let keys: Vec<IdxKey> = Vec.with_capacity(n + 1u64)
+    let rids: Vec<u64> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        keys.push(idx_key_clone(st.leaves[sidx].keys[i]))
+        rids.push(st.leaves[sidx].row_ids[i])
+    }
+    st.cow_leaf_copies += 1u64
+    alloc_idx_leaf(mut st, owner, move keys, move rids)
+}
+
+fn cow_clone_idx_int(mut st: DynIndexStore, src_nid: u32, child_h: u8, owner: u64) -> u32 {
+    let sidx: u64 = src_nid.to_u64()
+    let n: u64 = st.ints[sidx].sep_keys.len()
+    let skeys: Vec<IdxKey> = Vec.with_capacity(n + 1u64)
+    let srids: Vec<u64> = Vec.with_capacity(n + 1u64)
+    for i in 0..n {
+        skeys.push(idx_key_clone(st.ints[sidx].sep_keys[i]))
+        srids.push(st.ints[sidx].sep_row_ids[i])
+    }
+    let ccount: u64 = st.ints[sidx].children.len()
+    let chs: Vec<u32> = Vec.with_capacity(ccount + 1u64)
+    for i in 0..ccount {
+        let cid: u32 = st.ints[sidx].children[i]
+        chs.push(cid)
+        idx_node_retain(mut st, cid, child_h)
+    }
+    st.cow_int_copies += 1u64
+    alloc_idx_int(mut st, owner, move skeys, move srids, move chs)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Binary Search Helpers Inside Leaf / Internal Nodes
+// ---------------------------------------------------------------------------
+
+fn leaf_lower_bound_entry(leaf: IdxLeaf, key: IdxKey, row_id: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = leaf.keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if entry_cmp(leaf.keys[mid], leaf.row_ids[mid], key, row_id) < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn leaf_lower_bound_key(leaf: IdxLeaf, key: IdxKey) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = leaf.keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx_key_cmp(leaf.keys[mid], key) < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn int_child_index_entry(node: IdxInt, key: IdxKey, row_id: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = node.sep_keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if entry_cmp(key, row_id, node.sep_keys[mid], node.sep_row_ids[mid]) >= 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn int_child_index_key(node: IdxInt, key: IdxKey) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = node.sep_keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx_key_cmp(key, node.sep_keys[mid]) > 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// ---------------------------------------------------------------------------
+// 4. CoW Insert (With Bottom-Up Split Propagation)
+// ---------------------------------------------------------------------------
+
+struct InsertSplit {
+    left_id: u32
+    has_split: bool
+    promo_key: IdxKey
+    promo_row_id: u64
+    right_id: u32
+}
+
+fn leaf_insert_vec(mut keys: Vec<IdxKey>, mut rids: Vec<u64>, pos: u64, move key: IdxKey, row_id: u64) {
+    let n: u64 = keys.len()
+    keys.push(move key)
+    rids.push(row_id)
+    let i: u64 = n
+    while i > pos {
+        let prev_k: IdxKey = idx_key_clone(keys[i - 1u64])
+        let cur_k: IdxKey = idx_key_clone(keys[i])
+        keys[i] = move prev_k
+        keys[i - 1u64] = move cur_k
+        let tmp_r: u64 = rids[i]
+        rids[i] = rids[i - 1u64]
+        rids[i - 1u64] = tmp_r
+        i -= 1u64
+    }
+}
+
+fn int_insert_vec(
+    mut skeys: Vec<IdxKey>,
+    mut srids: Vec<u64>,
+    mut chs: Vec<u32>,
+    pos: u64,
+    move key: IdxKey,
+    row_id: u64,
+    right_child: u32,
+) {
+    let n: u64 = skeys.len()
+    skeys.push(move key)
+    srids.push(row_id)
+    chs.push(right_child)
+    let i: u64 = n
+    while i > pos {
+        let prev_k: IdxKey = idx_key_clone(skeys[i - 1u64])
+        let cur_k: IdxKey = idx_key_clone(skeys[i])
+        skeys[i] = move prev_k
+        skeys[i - 1u64] = move cur_k
+        let tmp_r: u64 = srids[i]
+        srids[i] = srids[i - 1u64]
+        srids[i - 1u64] = tmp_r
+        let tmp_c: u32 = chs[i + 1u64]
+        chs[i + 1u64] = chs[i]
+        chs[i] = tmp_c
+        i -= 1u64
+    }
+}
+
+fn idx_insert_rec(
+    mut st: DynIndexStore,
+    node_id: u32,
+    height: u8,
+    owner: u64,
+    path_excl: bool,
+    key: IdxKey,
+    row_id: u64,
+) -> InsertSplit {
+    if height == 0u8 {
+        let target: u32 = {
+            let idx: u64 = node_id.to_u64()
+            if (path_excl && st.leaves[idx].refs == 1u32) || (st.leaves[idx].owner_token == owner && st.leaves[idx].refs == 1u32) {
+                st.leaves[idx].owner_token = owner
+                node_id
+            } else {
+                let cloned: u32 = cow_clone_idx_leaf(mut st, node_id, owner)
+                idx_tree_release(mut st, node_id, 0u8)
+                cloned
+            }
+        }
+        let tidx: u64 = target.to_u64()
+        let pos: u64 = leaf_lower_bound_entry(st.leaves[tidx], key, row_id)
+        if pos < st.leaves[tidx].keys.len()
+            && entry_cmp(st.leaves[tidx].keys[pos], st.leaves[tidx].row_ids[pos], key, row_id) == 0i32
+        {
+            return InsertSplit {
+                left_id: target,
+                has_split: false,
+                promo_key: .Int(0i64),
+                promo_row_id: 0u64,
+                right_id: IDX_NO_NODE,
+            }
+        }
+        leaf_insert_vec(mut st.leaves[tidx].keys, mut st.leaves[tidx].row_ids, pos, idx_key_clone(key), row_id)
+        if st.leaves[tidx].keys.len() <= IDX_MAX_KEYS {
+            return InsertSplit {
+                left_id: target,
+                has_split: false,
+                promo_key: .Int(0i64),
+                promo_row_id: 0u64,
+                right_id: IDX_NO_NODE,
+            }
+        }
+        // Split leaf at IDX_SPLIT_MID
+        let total: u64 = st.leaves[tidx].keys.len()
+        let rkeys: Vec<IdxKey> = Vec.with_capacity(total - IDX_SPLIT_MID)
+        let rrids: Vec<u64> = Vec.with_capacity(total - IDX_SPLIT_MID)
+        for i in IDX_SPLIT_MID..total {
+            rkeys.push(idx_key_clone(st.leaves[tidx].keys[i]))
+            rrids.push(st.leaves[tidx].row_ids[i])
+        }
+        let lkeys: Vec<IdxKey> = Vec.with_capacity(IDX_SPLIT_MID)
+        let lrids: Vec<u64> = Vec.with_capacity(IDX_SPLIT_MID)
+        for i in 0..IDX_SPLIT_MID {
+            lkeys.push(idx_key_clone(st.leaves[tidx].keys[i]))
+            lrids.push(st.leaves[tidx].row_ids[i])
+        }
+        let promo_k: IdxKey = idx_key_clone(rkeys[0u64])
+        let promo_r: u64 = rrids[0u64]
+        st.leaves[tidx].keys = move lkeys
+        st.leaves[tidx].row_ids = move lrids
+        let right_id: u32 = alloc_idx_leaf(mut st, owner, move rkeys, move rrids)
+        return InsertSplit {
+            left_id: target,
+            has_split: true,
+            promo_key: move promo_k,
+            promo_row_id: promo_r,
+            right_id,
+        }
+    }
+
+    let child_h: u8 = height - 1u8
+    let target: u32 = {
+        let idx: u64 = node_id.to_u64()
+        if (path_excl && st.ints[idx].refs == 1u32) || (st.ints[idx].owner_token == owner && st.ints[idx].refs == 1u32) {
+            st.ints[idx].owner_token = owner
+            node_id
+        } else {
+            let cloned: u32 = cow_clone_idx_int(mut st, node_id, child_h, owner)
+            idx_tree_release(mut st, node_id, height)
+            cloned
+        }
+    }
+    let tidx: u64 = target.to_u64()
+    let cpos: u64 = int_child_index_entry(st.ints[tidx], key, row_id)
+    let child_id: u32 = st.ints[tidx].children[cpos]
+    let next_excl: bool = path_excl && st.ints[tidx].refs == 1u32
+    let res: InsertSplit = idx_insert_rec(mut st, child_id, child_h, owner, next_excl, key, row_id)
+    st.ints[tidx].children[cpos] = res.left_id
+    if !res.has_split {
+        return InsertSplit {
+            left_id: target,
+            has_split: false,
+            promo_key: .Int(0i64),
+            promo_row_id: 0u64,
+            right_id: IDX_NO_NODE,
+        }
+    }
+
+    int_insert_vec(
+        mut st.ints[tidx].sep_keys,
+        mut st.ints[tidx].sep_row_ids,
+        mut st.ints[tidx].children,
+        cpos,
+        move res.promo_key,
+        res.promo_row_id,
+        res.right_id,
+    )
+    if st.ints[tidx].sep_keys.len() <= IDX_MAX_KEYS {
+        return InsertSplit {
+            left_id: target,
+            has_split: false,
+            promo_key: .Int(0i64),
+            promo_row_id: 0u64,
+            right_id: IDX_NO_NODE,
+        }
+    }
+
+    // Split internal node around IDX_SPLIT_MID
+    let total_k: u64 = st.ints[tidx].sep_keys.len()
+    let promo_k: IdxKey = idx_key_clone(st.ints[tidx].sep_keys[IDX_SPLIT_MID])
+    let promo_r: u64 = st.ints[tidx].sep_row_ids[IDX_SPLIT_MID]
+
+    let l_skeys: Vec<IdxKey> = Vec.with_capacity(IDX_SPLIT_MID)
+    let l_srids: Vec<u64> = Vec.with_capacity(IDX_SPLIT_MID)
+    let l_chs: Vec<u32> = Vec.with_capacity(IDX_SPLIT_MID + 1u64)
+    for i in 0..IDX_SPLIT_MID {
+        l_skeys.push(idx_key_clone(st.ints[tidx].sep_keys[i]))
+        l_srids.push(st.ints[tidx].sep_row_ids[i])
+    }
+    for i in 0..(IDX_SPLIT_MID + 1u64) {
+        l_chs.push(st.ints[tidx].children[i])
+    }
+
+    let r_skeys: Vec<IdxKey> = Vec.with_capacity(total_k - IDX_SPLIT_MID - 1u64)
+    let r_srids: Vec<u64> = Vec.with_capacity(total_k - IDX_SPLIT_MID - 1u64)
+    let r_chs: Vec<u32> = Vec.with_capacity(total_k - IDX_SPLIT_MID)
+    for i in (IDX_SPLIT_MID + 1u64)..total_k {
+        r_skeys.push(idx_key_clone(st.ints[tidx].sep_keys[i]))
+        r_srids.push(st.ints[tidx].sep_row_ids[i])
+    }
+    for i in (IDX_SPLIT_MID + 1u64)..(total_k + 1u64) {
+        r_chs.push(st.ints[tidx].children[i])
+    }
+
+    st.ints[tidx].sep_keys = move l_skeys
+    st.ints[tidx].sep_row_ids = move l_srids
+    st.ints[tidx].children = move l_chs
+    let right_id: u32 = alloc_idx_int(mut st, owner, move r_skeys, move r_srids, move r_chs)
+    InsertSplit {
+        left_id: target,
+        has_split: true,
+        promo_key: move promo_k,
+        promo_row_id: promo_r,
+        right_id,
+    }
+}
+
+pub fn dyn_idx_insert(
+    mut st: DynIndexStore,
+    tree: IdxTreeRoot,
+    owner: u64,
+    key: IdxKey,
+    row_id: u64,
+) -> IdxTreeRoot {
+    if tree.root == IDX_NO_NODE {
+        let lid: u32 = alloc_idx_leaf(mut st, owner, [idx_key_clone(key)], [row_id])
+        return IdxTreeRoot { root: lid, height: 0u8 }
+    }
+    let res: InsertSplit = idx_insert_rec(mut st, tree.root, tree.height, owner, true, key, row_id)
+    if !res.has_split {
+        return IdxTreeRoot { root: res.left_id, height: tree.height }
+    }
+    let new_root: u32 = alloc_idx_int(
+        mut st,
+        owner,
+        [move res.promo_key],
+        [res.promo_row_id],
+        [res.left_id, res.right_id],
+    )
+    IdxTreeRoot { root: new_root, height: tree.height + 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CoW Exact Delete `(key, row_id)` (With Empty-Node Collapse)
+// ---------------------------------------------------------------------------
+
+fn remove_at_leaf(mut leaf: IdxLeaf, pos: u64) {
+    let n: u64 = leaf.keys.len()
+    let i: u64 = pos
+    while i + 1u64 < n {
+        leaf.keys[i] = idx_key_clone(leaf.keys[i + 1u64])
+        leaf.row_ids[i] = leaf.row_ids[i + 1u64]
+        i += 1u64
+    }
+    let _ = try leaf.keys.pop()
+    let _ = try leaf.row_ids.pop()
+}
+
+fn remove_empty_child_at_int(mut node: IdxInt, cpos: u64) {
+    let ccount: u64 = node.children.len()
+    let i: u64 = cpos
+    while i + 1u64 < ccount {
+        node.children[i] = node.children[i + 1u64]
+        i += 1u64
+    }
+    let _ = try node.children.pop()
+
+    if node.sep_keys.len() > 0u64 {
+        let sep_pos: u64 = if cpos == 0u64 { 0u64 } else { cpos - 1u64 }
+        let scount: u64 = node.sep_keys.len()
+        let j: u64 = sep_pos
+        while j + 1u64 < scount {
+            node.sep_keys[j] = idx_key_clone(node.sep_keys[j + 1u64])
+            node.sep_row_ids[j] = node.sep_row_ids[j + 1u64]
+            j += 1u64
+        }
+        let _ = try node.sep_keys.pop()
+        let _ = try node.sep_row_ids.pop()
+    }
+}
+
+fn idx_contains_entry(st: DynIndexStore, node_id: u32, height: u8, key: IdxKey, row_id: u64) -> bool {
+    if node_id == IDX_NO_NODE { return false }
+    let cur: u32 = node_id
+    let h: u8 = height
+    while h > 0u8 {
+        let cpos: u64 = int_child_index_entry(st.ints[cur.to_u64()], key, row_id)
+        cur = st.ints[cur.to_u64()].children[cpos]
+        if cur == IDX_NO_NODE { return false }
+        h -= 1u8
+    }
+    let lidx: u64 = cur.to_u64()
+    let pos: u64 = leaf_lower_bound_entry(st.leaves[lidx], key, row_id)
+    pos < st.leaves[lidx].keys.len()
+        && entry_cmp(st.leaves[lidx].keys[pos], st.leaves[lidx].row_ids[pos], key, row_id) == 0i32
+}
+
+fn idx_delete_rec(
+    mut st: DynIndexStore,
+    node_id: u32,
+    height: u8,
+    owner: u64,
+    path_excl: bool,
+    key: IdxKey,
+    row_id: u64,
+) -> u32 {
+    if node_id == IDX_NO_NODE { return IDX_NO_NODE }
+    if height == 0u8 {
+        let target: u32 = {
+            let idx: u64 = node_id.to_u64()
+            if (path_excl && st.leaves[idx].refs == 1u32) || (st.leaves[idx].owner_token == owner && st.leaves[idx].refs == 1u32) {
+                st.leaves[idx].owner_token = owner
+                node_id
+            } else {
+                let cloned: u32 = cow_clone_idx_leaf(mut st, node_id, owner)
+                idx_tree_release(mut st, node_id, 0u8)
+                cloned
+            }
+        }
+        let pos: u64 = leaf_lower_bound_entry(st.leaves[target.to_u64()], key, row_id)
+        if pos < st.leaves[target.to_u64()].keys.len()
+            && entry_cmp(st.leaves[target.to_u64()].keys[pos], st.leaves[target.to_u64()].row_ids[pos], key, row_id) == 0i32
+        {
+            remove_at_leaf(mut st.leaves[target.to_u64()], pos)
+        }
+        if st.leaves[target.to_u64()].keys.len() == 0u64 {
+            idx_tree_release(mut st, target, 0u8)
+            return IDX_NO_NODE
+        }
+        return target
+    }
+
+    let child_h: u8 = height - 1u8
+    let target: u32 = {
+        let idx: u64 = node_id.to_u64()
+        if (path_excl && st.ints[idx].refs == 1u32) || (st.ints[idx].owner_token == owner && st.ints[idx].refs == 1u32) {
+            st.ints[idx].owner_token = owner
+            node_id
+        } else {
+            let cloned: u32 = cow_clone_idx_int(mut st, node_id, child_h, owner)
+            idx_tree_release(mut st, node_id, height)
+            cloned
+        }
+    }
+    let tidx: u64 = target.to_u64()
+    let cpos: u64 = int_child_index_entry(st.ints[tidx], key, row_id)
+    let child_id: u32 = st.ints[tidx].children[cpos]
+    let next_excl: bool = path_excl && st.ints[tidx].refs == 1u32
+    let new_child: u32 = idx_delete_rec(mut st, child_id, child_h, owner, next_excl, key, row_id)
+    if new_child == IDX_NO_NODE {
+        remove_empty_child_at_int(mut st.ints[tidx], cpos)
+        if st.ints[tidx].children.len() == 0u64 {
+            idx_tree_release(mut st, target, height)
+            return IDX_NO_NODE
+        }
+    } else {
+        st.ints[tidx].children[cpos] = new_child
+    }
+    target
+}
+
+pub fn dyn_idx_delete(
+    mut st: DynIndexStore,
+    tree: IdxTreeRoot,
+    owner: u64,
+    key: IdxKey,
+    row_id: u64,
+) -> IdxTreeRoot {
+    if tree.root == IDX_NO_NODE { return tree }
+    if !idx_contains_entry(st, tree.root, tree.height, key, row_id) {
+        return tree
+    }
+    let new_root: u32 = idx_delete_rec(mut st, tree.root, tree.height, owner, true, key, row_id)
+    if new_root == IDX_NO_NODE {
+        return idx_tree_root_empty()
+    }
+    // Collapse single-child root to keep height minimal
+    let cur_root: u32 = new_root
+    let cur_h: u8 = tree.height
+    while cur_h > 0u8 && st.ints[cur_root.to_u64()].children.len() == 1u64 {
+        let only_child: u32 = st.ints[cur_root.to_u64()].children[0u64]
+        idx_node_retain(mut st, only_child, cur_h - 1u8)
+        idx_tree_release(mut st, cur_root, cur_h)
+        cur_root = only_child
+        cur_h -= 1u8
+    }
+    IdxTreeRoot { root: cur_root, height: cur_h }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Alloc Point Lookups & 4-Level Stack Cursor Range/Ordered Scans
+// ---------------------------------------------------------------------------
+
+fn find_int_rec(st: DynIndexStore, node_id: u32, height: u8, target: i64) -> Option<u64> {
+    if node_id == IDX_NO_NODE { return .None }
+    if height == 0u8 {
+        let lidx: u64 = node_id.to_u64()
+        let lo: u64 = 0u64
+        let hi: u64 = st.leaves[lidx].keys.len()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            let less: bool = match st.leaves[lidx].keys[mid] {
+                .Int(k) => k < target,
+                _ => false,
+            }
+            if less { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < st.leaves[lidx].keys.len() {
+            if st.leaves[lidx].keys[lo] is .Int(k) {
+                if k == target { return .Some(st.leaves[lidx].row_ids[lo]) }
+            }
+        }
+        return .None
+    }
+    let nidx: u64 = node_id.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = st.ints[nidx].sep_keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let gt: bool = match st.ints[nidx].sep_keys[mid] {
+            .Int(sk) => target > sk,
+            _ => false,
+        }
+        if gt { lo = mid + 1u64 } else { hi = mid }
+    }
+    let child_h: u8 = height - 1u8
+    let ccount: u64 = st.ints[nidx].children.len()
+    let c: u64 = lo
+    while c < ccount {
+        if find_int_rec(st, st.ints[nidx].children[c], child_h, target) is .Some(rid) {
+            return .Some(rid)
+        }
+        if c < st.ints[nidx].sep_keys.len() {
+            if st.ints[nidx].sep_keys[c] is .Int(sk) {
+                if sk == target {
+                    c += 1u64
+                    continue
+                }
+            }
+        }
+        break
+    }
+    .None
+}
+
+/// Zero-allocation point lookup for `IdxKey.Int(k)` returning the first matching `row_id`.
+pub fn dyn_idx_find_int(st: DynIndexStore, tree: IdxTreeRoot, target: i64) -> Option<u64> {
+    find_int_rec(st, tree.root, tree.height, target)
+}
+
+fn find_uuid_rec(st: DynIndexStore, node_id: u32, height: u8, t_hi: u64, t_lo: u64) -> Option<u64> {
+    if node_id == IDX_NO_NODE { return .None }
+    if height == 0u8 {
+        let lidx: u64 = node_id.to_u64()
+        let lo: u64 = 0u64
+        let hi: u64 = st.leaves[lidx].keys.len()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            let lt: bool = match st.leaves[lidx].keys[mid] {
+                .Uuid(khi, klo) => khi < t_hi || (khi == t_hi && klo < t_lo),
+                _ => false,
+            }
+            if lt { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < st.leaves[lidx].keys.len() {
+            if st.leaves[lidx].keys[lo] is .Uuid(khi, klo) {
+                if khi == t_hi && klo == t_lo { return .Some(st.leaves[lidx].row_ids[lo]) }
+            }
+        }
+        return .None
+    }
+    let nidx: u64 = node_id.to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = st.ints[nidx].sep_keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let gt: bool = match st.ints[nidx].sep_keys[mid] {
+            .Uuid(shi, slo) => t_hi > shi || (t_hi == shi && t_lo > slo),
+            _ => false,
+        }
+        if gt { lo = mid + 1u64 } else { hi = mid }
+    }
+    let child_h: u8 = height - 1u8
+    let ccount: u64 = st.ints[nidx].children.len()
+    let c: u64 = lo
+    while c < ccount {
+        if find_uuid_rec(st, st.ints[nidx].children[c], child_h, t_hi, t_lo) is .Some(rid) {
+            return .Some(rid)
+        }
+        if c < st.ints[nidx].sep_keys.len() {
+            if st.ints[nidx].sep_keys[c] is .Uuid(shi, slo) {
+                if shi == t_hi && slo == t_lo {
+                    c += 1u64
+                    continue
+                }
+            }
+        }
+        break
+    }
+    .None
+}
+
+/// Zero-allocation point lookup for `IdxKey.Uuid(hi, lo)` returning the first matching `row_id`.
+pub fn dyn_idx_find_uuid(st: DynIndexStore, tree: IdxTreeRoot, t_hi: u64, t_lo: u64) -> Option<u64> {
+    find_uuid_rec(st, tree.root, tree.height, t_hi, t_lo)
+}
+
+/// Generic point lookup returning the first matching `row_id` for `key`.
+/// Handles duplicate keys straddling leaf boundaries (descends to leftmost possible leaf).
+pub fn dyn_idx_find_first(st: DynIndexStore, tree: IdxTreeRoot, key: IdxKey) -> Option<u64> {
+    if tree.root == IDX_NO_NODE { return .None }
+    let out: Vec<u64> = []
+    dyn_idx_collect_eq_limit(st, tree, key, 1u64, mut out)
+    if out.len() > 0u64 { .Some(out[0u64]) } else { .None }
+}
+
+fn collect_eq_rec(
+    st: DynIndexStore,
+    node_id: u32,
+    height: u8,
+    key: IdxKey,
+    limit: u64,
+    mut out: Vec<u64>,
+) {
+    if node_id == IDX_NO_NODE || out.len() >= limit { return }
+    if height == 0u8 {
+        let lidx: u64 = node_id.to_u64()
+        let pos: u64 = leaf_lower_bound_key(st.leaves[lidx], key)
+        let n: u64 = st.leaves[lidx].keys.len()
+        while pos < n && out.len() < limit {
+            if idx_key_cmp(st.leaves[lidx].keys[pos], key) != 0i32 { break }
+            out.push(st.leaves[lidx].row_ids[pos])
+            pos += 1u64
+        }
+        return
+    }
+    let nidx: u64 = node_id.to_u64()
+    let start_c: u64 = int_child_index_key(st.ints[nidx], key)
+    let ccount: u64 = st.ints[nidx].children.len()
+    let child_h: u8 = height - 1u8
+    let c: u64 = start_c
+    while c < ccount && out.len() < limit {
+        collect_eq_rec(st, st.ints[nidx].children[c], child_h, key, limit, mut out)
+        // Only visit next sibling if separator key == key (duplicates straddling boundary)
+        if c < st.ints[nidx].sep_keys.len() && idx_key_cmp(st.ints[nidx].sep_keys[c], key) == 0i32 {
+            c += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+/// Collects up to `limit` `row_id`s whose index key equals `key` (works for both unique & non-unique indexes).
+pub fn dyn_idx_collect_eq_limit(
+    st: DynIndexStore,
+    tree: IdxTreeRoot,
+    key: IdxKey,
+    limit: u64,
+    mut out: Vec<u64>,
+) {
+    if tree.root == IDX_NO_NODE || limit == 0u64 { return }
+    collect_eq_rec(st, tree.root, tree.height, key, limit, mut out)
+}
+
+/// Collects ALL `row_id`s whose index key equals `key`.
+pub fn dyn_idx_collect_eq(st: DynIndexStore, tree: IdxTreeRoot, key: IdxKey, mut out: Vec<u64>) {
+    dyn_idx_collect_eq_limit(st, tree, key, 0xFFFF_FFFFu64, mut out)
+}
+
+fn scan_ordered_rec(
+    st: DynIndexStore,
+    node_id: u32,
+    height: u8,
+    desc: bool,
+    limit: u64,
+    mut out: Vec<u64>,
+) {
+    if node_id == IDX_NO_NODE || out.len() >= limit { return }
+    if height == 0u8 {
+        let lidx: u64 = node_id.to_u64()
+        let n: u64 = st.leaves[lidx].row_ids.len()
+        if !desc {
+            for i in 0..n {
+                if out.len() >= limit { break }
+                out.push(st.leaves[lidx].row_ids[i])
+            }
+        } else {
+            let i: u64 = n
+            while i > 0u64 && out.len() < limit {
+                i -= 1u64
+                out.push(st.leaves[lidx].row_ids[i])
+            }
+        }
+        return
+    }
+    let nidx: u64 = node_id.to_u64()
+    let ccount: u64 = st.ints[nidx].children.len()
+    let child_h: u8 = height - 1u8
+    if !desc {
+        for i in 0..ccount {
+            if out.len() >= limit { break }
+            scan_ordered_rec(st, st.ints[nidx].children[i], child_h, false, limit, mut out)
+        }
+    } else {
+        let i: u64 = ccount
+        while i > 0u64 && out.len() < limit {
+            i -= 1u64
+            scan_ordered_rec(st, st.ints[nidx].children[i], child_h, true, limit, mut out)
+        }
+    }
+}
+
+/// Streams `row_id`s in ascending or descending index order (no leaf sibling pointers needed).
+pub fn dyn_idx_scan_ordered(
+    st: DynIndexStore,
+    tree: IdxTreeRoot,
+    desc: bool,
+    limit: u64,
+    mut out: Vec<u64>,
+) {
+    if tree.root == IDX_NO_NODE || limit == 0u64 { return }
+    scan_ordered_rec(st, tree.root, tree.height, desc, limit, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-Alloc @budget Proof & Stress Unit Tests
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn hot_dyn_index_lookup_zero_alloc(st: DynIndexStore, tree: IdxTreeRoot, k: i64) -> i64 {
+    match dyn_idx_find_int(st, tree, k) {
+        .Some(rid) => rid.to_i64(),
+        .None => -1i64,
+    }
+}
+
+test "dyn_index: B+tree 5k inserts, duplicates, exact delete, CoW fork, GC & @budget lookup" {
+    let st: DynIndexStore = dyn_index_store_new()
+    let tree: IdxTreeRoot = idx_tree_root_empty()
+    let owner_main: u64 = 1u64
+
+    // Insert 5,000 rows (heights 0 -> 1 -> 2 -> 3) in non-sorted order
+    for i in 0..5000u64 {
+        let key_v: i64 = ((i * 7919u64) % 5000u64).to_i64()
+        tree = dyn_idx_insert(mut st, tree, owner_main, .Int(key_v), i)
+    }
+    assert st.cow_leaf_copies == 0u64
+    assert st.cow_int_copies == 0u64
+    assert tree.height >= 2u8
+
+    // Zero-alloc point lookup via @budget(max_heap_allocs: 0)
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, 0i64) == 0i64
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, ((42u64 * 7919u64) % 5000u64).to_i64()) == 42i64
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, 999999i64) == -1i64
+
+    // Ordered ASC and DESC scans return strictly monotonic keys
+    let asc: Vec<u64> = []
+    dyn_idx_scan_ordered(st, tree, false, 10u64, mut asc)
+    assert asc.len() == 10u64
+    assert asc[0u64] == 0u64
+    let desc: Vec<u64> = []
+    dyn_idx_scan_ordered(st, tree, true, 10u64, mut desc)
+    assert desc.len() == 10u64
+
+    // Fork CoW tree: retain root, mutate on branch with new owner token
+    idx_node_retain(mut st, tree.root, tree.height)
+    let branch_tree: IdxTreeRoot = tree
+    let owner_branch: u64 = 2u64
+    branch_tree = dyn_idx_insert(mut st, branch_tree, owner_branch, .Int(777777i64), 9001u64)
+    branch_tree = dyn_idx_delete(mut st, branch_tree, owner_branch, .Int(0i64), 0u64)
+
+    // Strict isolation: main still has 0, doesn't see 777777; branch has 777777, not 0
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, 0i64) == 0i64
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, 777777i64) == -1i64
+    assert hot_dyn_index_lookup_zero_alloc(st, branch_tree, 0i64) == -1i64
+    assert hot_dyn_index_lookup_zero_alloc(st, branch_tree, 777777i64) == 9001i64
+    assert st.cow_leaf_copies > 0u64
+
+    // Release branch tree -> frees only dirty nodes; main intact
+    idx_tree_release(mut st, branch_tree.root, branch_tree.height)
+    assert st.free_leaves.len() > 0u64
+    assert hot_dyn_index_lookup_zero_alloc(st, tree, 0i64) == 0i64
+
+    // Non-unique duplicate keys across multiple leaves + exact delete of specific row_id
+    let dup_tree: IdxTreeRoot = idx_tree_root_empty()
+    for j in 0..100u64 {
+        dup_tree = dyn_idx_insert(mut st, dup_tree, 3u64, .Text("same_key"), j)
+    }
+    let hits: Vec<u64> = []
+    dyn_idx_collect_eq(st, dup_tree, .Text("same_key"), mut hits)
+    assert hits.len() == 100u64
+    // Delete row_id 50 exactly
+    dup_tree = dyn_idx_delete(mut st, dup_tree, 3u64, .Text("same_key"), 50u64)
+    let hits2: Vec<u64> = []
+    dyn_idx_collect_eq(st, dup_tree, .Text("same_key"), mut hits2)
+    assert hits2.len() == 99u64
+    for k in 0..hits2.len() {
+        assert hits2[k] != 50u64
+    }
+}

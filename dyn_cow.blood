@@ -531,6 +531,28 @@ pub struct DynColDef {
     pub missing_val: DynVal
 }
 
+pub struct DynIndexDef {
+    pub name: str
+    pub col_attnums: Vec<u16>
+    pub is_unique: bool
+    pub is_pk: bool
+    pub pred_sql: str
+}
+
+pub struct DynCheckDef {
+    pub name: str
+    pub expr_sql: str
+}
+
+pub struct DynFkDef {
+    pub name: str
+    pub col_attnums: Vec<u16>
+    pub ref_schema: str
+    pub ref_table: str
+    pub ref_cols: Vec<str>
+    pub on_delete: u8
+}
+
 pub struct TableSchema {
     pub table_oid: u32
     pub schema_name: str
@@ -538,6 +560,9 @@ pub struct TableSchema {
     pub cols: Vec<DynColDef>
     pub col_by_name: Map<str, u16>
     pub next_attnum: u16
+    pub indexes: Vec<DynIndexDef>
+    pub checks: Vec<DynCheckDef>
+    pub fks: Vec<DynFkDef>
 }
 
 @derive(Copy, std.Eq)
@@ -568,6 +593,7 @@ pub struct CatalogRef {
 pub struct DynStore {
     pub pages: DynPageStore
     pub rows: RowStore
+    pub indexes: DynIndexStore
     pub schemas: Vec<TableSchema>
     pub catalogs: Vec<CatalogNode>
     pub free_catalogs: Vec<u32>
@@ -587,6 +613,7 @@ pub fn dyn_store_new() -> DynStore {
     DynStore {
         pages: dyn_page_store_new(),
         rows: row_store_new(),
+        indexes: dyn_index_store_new(),
         schemas: [],
         catalogs: [empty_cat],
         free_catalogs: [],
@@ -637,6 +664,9 @@ pub fn dyn_catalog_release(mut ds: DynStore, cref: CatalogRef) {
             if ts.data_root != DYN_NO_NODE {
                 dyn_tree_release(mut ds.pages, mut ds.rows, ts.data_root, ts.data_height)
             }
+            if ts.index_bundle_id != IDX_NO_NODE {
+                idx_bundle_release(mut ds.indexes, ts.index_bundle_id)
+            }
         }
         ds.catalogs[idx].tables.clear()
         ds.catalogs[idx].name_to_slot = Map.new()
@@ -683,6 +713,7 @@ pub fn dyn_ensure_writable_catalog(mut ds: DynStore, mut cref: CatalogRef) -> u3
     for i in 0..tcount {
         let ts: TableState = copied_tables[i]
         retain_node(mut ds.pages, ts.data_root, ts.data_height)
+        idx_bundle_retain(mut ds.indexes, ts.index_bundle_id)
     }
     let new_node = CatalogNode {
         owner_token: cref.owner_token,
@@ -713,6 +744,293 @@ pub fn dyn_qual_key(schema_name: str, table_name: str) -> str {
     "$s.$t"
 }
 
+fn clone_idx_def(d: DynIndexDef) -> DynIndexDef {
+    DynIndexDef {
+        name: d.name.clone(),
+        col_attnums: d.col_attnums.slice(0u64, d.col_attnums.len()),
+        is_unique: d.is_unique,
+        is_pk: d.is_pk,
+        pred_sql: d.pred_sql.clone(),
+    }
+}
+
+fn clone_check_def(c: DynCheckDef) -> DynCheckDef {
+    DynCheckDef { name: c.name.clone(), expr_sql: c.expr_sql.clone() }
+}
+
+fn clone_fk_def(f: DynFkDef) -> DynFkDef {
+    let rc: Vec<str> = Vec.with_capacity(f.ref_cols.len())
+    for i in 0..f.ref_cols.len() { rc.push(f.ref_cols[i].clone()) }
+    DynFkDef {
+        name: f.name.clone(),
+        col_attnums: f.col_attnums.slice(0u64, f.col_attnums.len()),
+        ref_schema: f.ref_schema.clone(),
+        ref_table: f.ref_table.clone(),
+        ref_cols: rc,
+        on_delete: f.on_delete,
+    }
+}
+
+pub fn dyn_col_idx_by_attnum(sch: TableSchema, attnum: u16) -> Option<u64> {
+    for i in 0..sch.cols.len() {
+        if sch.cols[i].attnum == attnum { return .Some(i) }
+    }
+    .None
+}
+
+/// Pure expression evaluator on a single materialized row `vals` (used for CHECK constraints
+/// and partial index WHERE predicates without needing `std.sys.Random`).
+pub fn eval_pure_expr_on_vals(arena: ExprArena, eid: ExprId, sch: TableSchema, vals: [DynVal]) -> DynVal {
+    match arena.nodes[eid.idx.to_u64()] {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(s) => .Text(s.clone()),
+        .Str(s) => .Text(s.clone()),
+        .Column { name, .. } => {
+            let lo: str = std.text.ascii_lower_str(name)
+            match sch.col_by_name.lookup(lo) {
+                .Some(ci_u) => {
+                    let ci: u64 = ci_u.to_u64()
+                    if ci < vals.len { dyn_val_clone(vals[ci]) } else { dyn_val_clone(sch.cols[ci].missing_val) }
+                }
+                .None => .Null,
+            }
+        }
+        .Unary { op, expr } => {
+            let v: DynVal = eval_pure_expr_on_vals(arena, expr, sch, vals)
+            match op {
+                .Not => tribool_to_dyn_val(tri_not(dyn_val_to_tribool(v))),
+                .Pos => v,
+                .Neg => match v {
+                    .Int(n) => .Int(-n),
+                    _ => .Null,
+                },
+            }
+        }
+        .IsNull { expr, negated } => {
+            let v: DynVal = eval_pure_expr_on_vals(arena, expr, sch, vals)
+            let is_n: bool = v is .Null
+            .Bool(if negated { !is_n } else { is_n })
+        }
+        .Cast { expr, target } => {
+            let v: DynVal = eval_pure_expr_on_vals(arena, expr, sch, vals)
+            if v is .Null { return .Null }
+            if target.oid == 16u32 { return tribool_to_dyn_val(dyn_val_to_tribool(v)) }
+            if target.oid == 25u32 || target.oid == 1043u32 { return .Text(dyn_val_to_cell(v).text) }
+            if target.oid == 20u32 || target.oid == 23u32 || target.oid == 21u32 || target.oid == 26u32 {
+                if v is .Int(_) { return v }
+                let parsed_opt: Option<i64> = try std.num.parse_i64(dyn_val_to_cell(v).text)
+                if parsed_opt is .Some(n) { return .Int(n) }
+            }
+            v
+        }
+        .Binary { op, left, right } => {
+            if op == .And {
+                let lt: TriBool = dyn_val_to_tribool(eval_pure_expr_on_vals(arena, left, sch, vals))
+                if lt == .False { return .Bool(false) }
+                let rt: TriBool = dyn_val_to_tribool(eval_pure_expr_on_vals(arena, right, sch, vals))
+                return tribool_to_dyn_val(tri_and(lt, rt))
+            }
+            if op == .Or {
+                let lt: TriBool = dyn_val_to_tribool(eval_pure_expr_on_vals(arena, left, sch, vals))
+                if lt == .True { return .Bool(true) }
+                let rt: TriBool = dyn_val_to_tribool(eval_pure_expr_on_vals(arena, right, sch, vals))
+                return tribool_to_dyn_val(tri_or(lt, rt))
+            }
+            let lv: DynVal = eval_pure_expr_on_vals(arena, left, sch, vals)
+            let rv: DynVal = eval_pure_expr_on_vals(arena, right, sch, vals)
+            match op {
+                .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .IsDistinctFrom | .IsNotDistinctFrom => {
+                    tribool_to_dyn_val(eval_cmp_op(op, lv, rv))
+                }
+                .Like | .ILike | .NotLike | .NotILike => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let ci: bool = op == .ILike || op == .NotILike
+                    let m: bool = sql_like_match(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text, ci)
+                    let neg: bool = op == .NotLike || op == .NotILike
+                    .Bool(if neg { !m } else { m })
+                }
+                .Concat => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let ls: str = dyn_val_to_cell(lv).text
+                    let rs: str = dyn_val_to_cell(rv).text
+                    .Text("$ls$rs")
+                }
+                .Add | .Sub | .Mul | .Div | .Mod => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let .Some(a) = dyn_val_as_i64(lv) else { return .Null }
+                    let .Some(b) = dyn_val_as_i64(rv) else { return .Null }
+                    match op {
+                        .Add => .Int(a + b),
+                        .Sub => .Int(a - b),
+                        .Mul => .Int(a * b),
+                        .Div => if b != 0i64 { .Int(a / b) } else { .Null },
+                        .Mod => if b != 0i64 { .Int(a % b) } else { .Null },
+                        _ => .Null,
+                    }
+                }
+                _ => .Null,
+            }
+        }
+        .InList { expr, list, negated } => {
+            let lv: DynVal = eval_pure_expr_on_vals(arena, expr, sch, vals)
+            if lv is .Null { return .Null }
+            let saw_null: bool = false
+            for i in 0..list.len() {
+                let rv: DynVal = eval_pure_expr_on_vals(arena, list[i], sch, vals)
+                if rv is .Null {
+                    saw_null = true
+                } else if eval_cmp_op(.Eq, lv, rv) == .True {
+                    return .Bool(!negated)
+                }
+            }
+            if saw_null { return .Null }
+            .Bool(negated)
+        }
+        .ArrayLit { elems } => {
+            let out: Vec<DynVal> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push(eval_pure_expr_on_vals(arena, elems[i], sch, vals))
+            }
+            .Array(out)
+        }
+        .AnyOp { op, left, array_expr } => {
+            let lv: DynVal = eval_pure_expr_on_vals(arena, left, sch, vals)
+            let av: DynVal = eval_pure_expr_on_vals(arena, array_expr, sch, vals)
+            if (lv is .Null) || (av is .Null) { return .Null }
+            match av {
+                .Array(elems) => {
+                    let matched: bool = for k in 0..elems.len() {
+                        if eval_cmp_op(op, lv, elems[k]) == .True { break true }
+                    } else { false }
+                    .Bool(matched)
+                }
+                _ => .Bool(false),
+            }
+        }
+        .Between { expr, low, high, negated } => {
+            let v: DynVal = eval_pure_expr_on_vals(arena, expr, sch, vals)
+            let lo: DynVal = eval_pure_expr_on_vals(arena, low, sch, vals)
+            let hi: DynVal = eval_pure_expr_on_vals(arena, high, sch, vals)
+            let tb: TriBool = tri_and(eval_cmp_op(.Gte, v, lo), eval_cmp_op(.Lte, v, hi))
+            tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
+        }
+        .Case { operand, whens, else_expr } => {
+            let op_v: Option<DynVal> = match operand {
+                .Some(oe) => .Some(eval_pure_expr_on_vals(arena, oe, sch, vals)),
+                .None => .None,
+            }
+            for i in 0..whens.len() {
+                let cv: DynVal = eval_pure_expr_on_vals(arena, whens[i].cond, sch, vals)
+                let hit: bool = match op_v {
+                    .Some(ov) => eval_cmp_op(.Eq, ov, cv) == .True,
+                    .None => dyn_val_to_tribool(cv) == .True,
+                }
+                if hit { return eval_pure_expr_on_vals(arena, whens[i].result, sch, vals) }
+            }
+            match else_expr {
+                .Some(ee) => eval_pure_expr_on_vals(arena, ee, sch, vals),
+                .None => .Null,
+            }
+        }
+        .FuncCall { name, args, .. } => {
+            if name == "coalesce" {
+                for i in 0..args.len() {
+                    let av: DynVal = eval_pure_expr_on_vals(arena, args[i], sch, vals)
+                    if !(av is .Null) { return av }
+                }
+                return .Null
+            }
+            if name == "length" || name == "char_length" {
+                if args.len() == 1u64 {
+                    let av: DynVal = eval_pure_expr_on_vals(arena, args[0u64], sch, vals)
+                    if av is .Null { return .Null }
+                    return .Int(dyn_val_to_cell(av).text.len().to_i64())
+                }
+            }
+            .Null
+        }
+        _ => .Null,
+    }
+}
+
+pub fn dyn_eval_pred_sql_on_vals(sch: TableSchema, vals: [DynVal], pred_sql: str) -> TriBool {
+    if pred_sql.len() == 0u64 { return .True }
+    let parsed_opt: Option<(ExprId, ExprArena)> = try parse_sql_expr(pred_sql)
+    let .Some((eid, arena)) = parsed_opt else { return .True }
+    let v: DynVal = eval_pure_expr_on_vals(arena, eid, sch, vals)
+    dyn_val_to_tribool(v)
+}
+
+pub fn dyn_extract_index_key(sch: TableSchema, vals: [DynVal], idx_def: DynIndexDef) -> Option<IdxKey> {
+    if idx_def.pred_sql.len() > 0u64 {
+        if !tri_is_true(dyn_eval_pred_sql_on_vals(sch, vals, idx_def.pred_sql)) {
+            return .None
+        }
+    }
+    let kvals: Vec<DynVal> = Vec.with_capacity(idx_def.col_attnums.len())
+    for i in 0..idx_def.col_attnums.len() {
+        let .Some(ci) = dyn_col_idx_by_attnum(sch, idx_def.col_attnums[i]) else { return .None }
+        if ci < vals.len {
+            kvals.push(dyn_val_clone(vals[ci]))
+        } else {
+            kvals.push(dyn_val_clone(sch.cols[ci].missing_val))
+        }
+    }
+    // PG default UNIQUE is NULLS DISTINCT: skip unique index insertion when any key col is NULL
+    idx_key_from_vals(kvals.view_of(), idx_def.is_unique && !idx_def.is_pk)
+}
+
+fn dyn_indexes_insert_row(
+    mut ds: DynStore,
+    sch_id: u32,
+    bundle_id: u32,
+    owner: u64,
+    row_id: u64,
+    vals: [DynVal],
+) -> u32 {
+    let sid: u64 = sch_id.to_u64()
+    let nidx: u64 = ds.schemas[sid].indexes.len()
+    if nidx == 0u64 { return bundle_id }
+    let bid: u32 = idx_bundle_ensure_writable(mut ds.indexes, bundle_id, owner)
+    while ds.indexes.bundles[bid.to_u64()].roots.len() < nidx {
+        ds.indexes.bundles[bid.to_u64()].roots.push(idx_tree_root_empty())
+    }
+    for i in 0..nidx {
+        if dyn_extract_index_key(ds.schemas[sid], vals, ds.schemas[sid].indexes[i]) is .Some(key) {
+            let cur: IdxTreeRoot = ds.indexes.bundles[bid.to_u64()].roots[i]
+            let next: IdxTreeRoot = dyn_idx_insert(mut ds.indexes, cur, owner, key, row_id)
+            ds.indexes.bundles[bid.to_u64()].roots[i] = next
+        }
+    }
+    bid
+}
+
+fn dyn_indexes_delete_row(
+    mut ds: DynStore,
+    sch_id: u32,
+    bundle_id: u32,
+    owner: u64,
+    row_id: u64,
+    vals: [DynVal],
+) -> u32 {
+    let sid: u64 = sch_id.to_u64()
+    let nidx: u64 = ds.schemas[sid].indexes.len()
+    if nidx == 0u64 || bundle_id == IDX_NO_NODE { return bundle_id }
+    let bid: u32 = idx_bundle_ensure_writable(mut ds.indexes, bundle_id, owner)
+    for i in 0..nidx {
+        if i < ds.indexes.bundles[bid.to_u64()].roots.len() {
+            if dyn_extract_index_key(ds.schemas[sid], vals, ds.schemas[sid].indexes[i]) is .Some(key) {
+                let cur: IdxTreeRoot = ds.indexes.bundles[bid.to_u64()].roots[i]
+                let next: IdxTreeRoot = dyn_idx_delete(mut ds.indexes, cur, owner, key, row_id)
+                ds.indexes.bundles[bid.to_u64()].roots[i] = next
+            }
+        }
+    }
+    bid
+}
+
 /// Registers an immutable TableSchema with an explicit `table_oid` (used by both live DDL and WAL replay).
 pub fn dyn_store_create_table_with_oid(
     mut ds: DynStore,
@@ -721,6 +1039,9 @@ pub fn dyn_store_create_table_with_oid(
     schema_name: str,
     table_name: str,
     move cols: Vec<DynColDef>,
+    move indexes: Vec<DynIndexDef>,
+    move checks: Vec<DynCheckDef>,
+    move fks: Vec<DynFkDef>,
 ) -> u32 {
     let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
     if table_oid >= ds.next_table_oid {
@@ -737,6 +1058,13 @@ pub fn dyn_store_create_table_with_oid(
         }
     }
 
+    let nidx: u64 = indexes.len()
+    let bundle_id: u32 = if nidx > 0u64 {
+        idx_bundle_alloc(mut ds.indexes, cref.owner_token, nidx)
+    } else {
+        IDX_NO_NODE
+    }
+
     let schema_id: u32 = ds.schemas.len().to_u32()
     let qkey: str = dyn_qual_key(schema_name, table_name)
     ds.schemas.push(TableSchema {
@@ -746,6 +1074,9 @@ pub fn dyn_store_create_table_with_oid(
         cols: move cols,
         col_by_name,
         next_attnum: max_att + 1u16,
+        indexes: move indexes,
+        checks: move checks,
+        fks: move fks,
     })
 
     let cidx: u64 = cid.to_u64()
@@ -755,7 +1086,7 @@ pub fn dyn_store_create_table_with_oid(
         schema_id,
         data_root: DYN_NO_NODE,
         data_height: 0u8,
-        index_bundle_id: DYN_NO_NODE,
+        index_bundle_id: bundle_id,
         next_row_id: 0u64,
         live_rows: 0u64,
     })
@@ -774,7 +1105,7 @@ priv fn dyn_store_create_table(
 ) -> u32 {
     let oid: u32 = ds.next_table_oid
     ds.next_table_oid += 1u32
-    dyn_store_create_table_with_oid(mut ds, mut cref, oid, schema_name, table_name, move cols)
+    dyn_store_create_table_with_oid(mut ds, mut cref, oid, schema_name, table_name, move cols, [], [], [])
 }
 
 pub fn dyn_store_find_table(ds: DynStore, cref: CatalogRef, schema_name: str, table_name: str) -> Option<u32> {
@@ -809,6 +1140,9 @@ pub fn dyn_store_drop_table(mut ds: DynStore, mut cref: CatalogRef, table_oid: u
 
     if ts.data_root != DYN_NO_NODE {
         dyn_tree_release(mut ds.pages, mut ds.rows, ts.data_root, ts.data_height)
+    }
+    if ts.index_bundle_id != IDX_NO_NODE {
+        idx_bundle_release(mut ds.indexes, ts.index_bundle_id)
     }
 
     let last_idx: u64 = ds.catalogs[cidx].tables.len() - 1u64
@@ -886,6 +1220,12 @@ pub fn dyn_store_alter_add_col(
     let new_sid: u32 = ds.schemas.len().to_u32()
     let sch_name: str = ds.schemas[old_sid].schema_name.clone()
     let tbl_name: str = ds.schemas[old_sid].table_name.clone()
+    let idxs: Vec<DynIndexDef> = []
+    for i in 0..ds.schemas[old_sid].indexes.len() { idxs.push(clone_idx_def(ds.schemas[old_sid].indexes[i])) }
+    let chks: Vec<DynCheckDef> = []
+    for i in 0..ds.schemas[old_sid].checks.len() { chks.push(clone_check_def(ds.schemas[old_sid].checks[i])) }
+    let fks: Vec<DynFkDef> = []
+    for i in 0..ds.schemas[old_sid].fks.len() { fks.push(clone_fk_def(ds.schemas[old_sid].fks[i])) }
     ds.schemas.push(TableSchema {
         table_oid,
         schema_name: sch_name,
@@ -893,6 +1233,9 @@ pub fn dyn_store_alter_add_col(
         cols: move new_cols,
         col_by_name,
         next_attnum: max_att + 1u16,
+        indexes: move idxs,
+        checks: move chks,
+        fks: move fks,
     })
     ds.catalogs[cidx].tables[ti] = TableState {
         table_oid: ts.table_oid,
@@ -906,7 +1249,247 @@ pub fn dyn_store_alter_add_col(
     true
 }
 
-/// Inserts a row at an explicit `row_id` (used by WAL replay and staged autocommit).
+fn clone_schema_base(ds: DynStore, old_sid: u64) -> TableSchema {
+    let old_len: u64 = ds.schemas[old_sid].cols.len()
+    let cols: Vec<DynColDef> = Vec.with_capacity(old_len)
+    let col_by_name: Map<str, u16> = Map.new()
+    for i in 0..old_len {
+        let c: DynColDef = clone_col_def(ds.schemas[old_sid].cols[i])
+        col_by_name.insert(std.text.ascii_lower_str(c.name), i.to_u16())
+        cols.push(move c)
+    }
+    let idxs: Vec<DynIndexDef> = []
+    for i in 0..ds.schemas[old_sid].indexes.len() { idxs.push(clone_idx_def(ds.schemas[old_sid].indexes[i])) }
+    let chks: Vec<DynCheckDef> = []
+    for i in 0..ds.schemas[old_sid].checks.len() { chks.push(clone_check_def(ds.schemas[old_sid].checks[i])) }
+    let fks: Vec<DynFkDef> = []
+    for i in 0..ds.schemas[old_sid].fks.len() { fks.push(clone_fk_def(ds.schemas[old_sid].fks[i])) }
+    TableSchema {
+        table_oid: ds.schemas[old_sid].table_oid,
+        schema_name: ds.schemas[old_sid].schema_name.clone(),
+        table_name: ds.schemas[old_sid].table_name.clone(),
+        cols: move cols,
+        col_by_name,
+        next_attnum: ds.schemas[old_sid].next_attnum,
+        indexes: move idxs,
+        checks: move chks,
+        fks: move fks,
+    }
+}
+
+/// Adds an index (or PK/UNIQUE constraint index) to `table_oid` and backfills all existing rows.
+pub fn dyn_store_add_index(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    move idx_def: DynIndexDef,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    let new_idx_pos: u64 = next_sch.indexes.len()
+    next_sch.indexes.push(move idx_def)
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+
+    let bid: u32 = idx_bundle_ensure_writable(mut ds.indexes, ts.index_bundle_id, cref.owner_token)
+    let tree: IdxTreeRoot = idx_tree_root_empty()
+    for rid in 0..ts.next_row_id {
+        let rslot: u32 = dyn_tree_get_slot(ds.pages, ts.data_root, ts.data_height, rid)
+        if rslot == DYN_NO_NODE { continue }
+        if dyn_extract_index_key(ds.schemas[new_sid.to_u64()], ds.rows.rows[rslot.to_u64()].vals.view_of(), ds.schemas[new_sid.to_u64()].indexes[new_idx_pos]) is .Some(key) {
+            tree = dyn_idx_insert(mut ds.indexes, tree, cref.owner_token, key, rid)
+        }
+    }
+    ds.indexes.bundles[bid.to_u64()].roots.push(tree)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: bid,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+pub fn dyn_store_drop_index_by_name(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    schema_name: str,
+    idx_name: str,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let lo_sch: str = std.text.ascii_lower_str(schema_name)
+    let lo_idx: str = std.text.ascii_lower_str(idx_name)
+    let tcount: u64 = ds.catalogs[cidx].tables.len()
+    for ti in 0..tcount {
+        let ts: TableState = ds.catalogs[cidx].tables[ti]
+        let sid: u64 = ts.schema_id.to_u64()
+        if ds.schemas[sid].schema_name != lo_sch { continue }
+        let found: Option<u64> = for k in 0..ds.schemas[sid].indexes.len() {
+            if std.text.ascii_lower_str(ds.schemas[sid].indexes[k].name) == lo_idx {
+                break .Some(k)
+            }
+        } else { .None }
+        let .Some(pos) = found else { continue }
+        let next_sch: TableSchema = clone_schema_base(ds, sid)
+        let kept_idxs: Vec<DynIndexDef> = []
+        for k in 0..next_sch.indexes.len() {
+            if k != pos { kept_idxs.push(clone_idx_def(next_sch.indexes[k])) }
+        }
+        next_sch.indexes = move kept_idxs
+        let new_sid: u32 = ds.schemas.len().to_u32()
+        ds.schemas.push(move next_sch)
+
+        let bid: u32 = ts.index_bundle_id
+        if bid != IDX_NO_NODE {
+            bid = idx_bundle_ensure_writable(mut ds.indexes, bid, cref.owner_token)
+            let old_roots: Vec<IdxTreeRoot> = ds.indexes.bundles[bid.to_u64()].roots.slice(0u64, ds.indexes.bundles[bid.to_u64()].roots.len())
+            let new_roots: Vec<IdxTreeRoot> = []
+            for k in 0..old_roots.len() {
+                if k == pos {
+                    idx_tree_release(mut ds.indexes, old_roots[k].root, old_roots[k].height)
+                } else {
+                    new_roots.push(old_roots[k])
+                }
+            }
+            ds.indexes.bundles[bid.to_u64()].roots = move new_roots
+        }
+        ds.catalogs[cidx].tables[ti] = TableState {
+            table_oid: ts.table_oid,
+            schema_id: new_sid,
+            data_root: ts.data_root,
+            data_height: ts.data_height,
+            index_bundle_id: bid,
+            next_row_id: ts.next_row_id,
+            live_rows: ts.live_rows,
+        }
+        return true
+    }
+    false
+}
+
+pub fn dyn_store_add_check(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, move chk: DynCheckDef) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    next_sch.checks.push(move chk)
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+pub fn dyn_store_add_fk(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, move fk: DynFkDef) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let next_sch: TableSchema = clone_schema_base(ds, ts.schema_id.to_u64())
+    next_sch.fks.push(move fk)
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: ts.index_bundle_id,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+pub fn dyn_store_drop_constraint(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    table_oid: u32,
+    cname: str,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else { return false }
+    let ti: u64 = tslot.to_u64()
+    let ts: TableState = ds.catalogs[cidx].tables[ti]
+    let sid: u64 = ts.schema_id.to_u64()
+    let lo: str = std.text.ascii_lower_str(cname)
+    let next_sch: TableSchema = clone_schema_base(ds, sid)
+    let removed: bool = false
+
+    let kept_chks: Vec<DynCheckDef> = []
+    for i in 0..next_sch.checks.len() {
+        if std.text.ascii_lower_str(next_sch.checks[i].name) == lo { removed = true }
+        else { kept_chks.push(clone_check_def(next_sch.checks[i])) }
+    }
+    next_sch.checks = move kept_chks
+
+    let kept_fks: Vec<DynFkDef> = []
+    for i in 0..next_sch.fks.len() {
+        if std.text.ascii_lower_str(next_sch.fks[i].name) == lo { removed = true }
+        else { kept_fks.push(clone_fk_def(next_sch.fks[i])) }
+    }
+    next_sch.fks = move kept_fks
+
+    let bid: u32 = ts.index_bundle_id
+    let drop_idx_pos: Option<u64> = for i in 0..next_sch.indexes.len() {
+        if std.text.ascii_lower_str(next_sch.indexes[i].name) == lo { break .Some(i) }
+    } else { .None }
+    if drop_idx_pos is .Some(pos) {
+        removed = true
+        let kept_idxs: Vec<DynIndexDef> = []
+        for i in 0..next_sch.indexes.len() {
+            if i != pos { kept_idxs.push(clone_idx_def(next_sch.indexes[i])) }
+        }
+        next_sch.indexes = move kept_idxs
+        if bid != IDX_NO_NODE {
+            bid = idx_bundle_ensure_writable(mut ds.indexes, bid, cref.owner_token)
+            let old_roots: Vec<IdxTreeRoot> = ds.indexes.bundles[bid.to_u64()].roots.slice(0u64, ds.indexes.bundles[bid.to_u64()].roots.len())
+            let new_roots: Vec<IdxTreeRoot> = []
+            for k in 0..old_roots.len() {
+                if k == pos { idx_tree_release(mut ds.indexes, old_roots[k].root, old_roots[k].height) }
+                else { new_roots.push(old_roots[k]) }
+            }
+            ds.indexes.bundles[bid.to_u64()].roots = move new_roots
+        }
+    }
+
+    if !removed { return false }
+    let new_sid: u32 = ds.schemas.len().to_u32()
+    ds.schemas.push(move next_sch)
+    ds.catalogs[cidx].tables[ti] = TableState {
+        table_oid: ts.table_oid,
+        schema_id: new_sid,
+        data_root: ts.data_root,
+        data_height: ts.data_height,
+        index_bundle_id: bid,
+        next_row_id: ts.next_row_id,
+        live_rows: ts.live_rows,
+    }
+    true
+}
+
+/// Inserts a row at an explicit `row_id` (used by WAL replay and staged autocommit),
+/// maintaining all CoW B+tree indexes atomically.
 pub fn dyn_store_insert_row_at(
     mut ds: DynStore,
     mut cref: CatalogRef,
@@ -932,10 +1515,25 @@ pub fn dyn_store_insert_row_at(
         row_id,
         rslot,
     )
+    let bid: u32 = ts.index_bundle_id
     let was_occupied: bool = old_slot != DYN_NO_NODE
     if was_occupied {
+        let old_vals: Vec<DynVal> = {
+            let src_len: u64 = ds.rows.rows[old_slot.to_u64()].vals.len()
+            let tmp: Vec<DynVal> = Vec.with_capacity(src_len)
+            for k in 0..src_len { tmp.push(dyn_val_clone(ds.rows.rows[old_slot.to_u64()].vals[k])) }
+            tmp
+        }
+        bid = dyn_indexes_delete_row(mut ds, ts.schema_id, bid, cref.owner_token, row_id, old_vals.view_of())
         row_store_release(mut ds.rows, old_slot)
     }
+    let new_vals_copy: Vec<DynVal> = {
+        let src_len: u64 = ds.rows.rows[rslot.to_u64()].vals.len()
+        let tmp: Vec<DynVal> = Vec.with_capacity(src_len)
+        for k in 0..src_len { tmp.push(dyn_val_clone(ds.rows.rows[rslot.to_u64()].vals[k])) }
+        tmp
+    }
+    bid = dyn_indexes_insert_row(mut ds, ts.schema_id, bid, cref.owner_token, row_id, new_vals_copy.view_of())
     let next_rid: u64 = if row_id + 1u64 > ts.next_row_id { row_id + 1u64 } else { ts.next_row_id }
     let next_live: u64 = if was_occupied { ts.live_rows } else { ts.live_rows + 1u64 }
     ds.catalogs[cidx].tables[ti] = TableState {
@@ -943,7 +1541,7 @@ pub fn dyn_store_insert_row_at(
         schema_id: ts.schema_id,
         data_root: new_root,
         data_height: new_h,
-        index_bundle_id: ts.index_bundle_id,
+        index_bundle_id: bid,
         next_row_id: next_rid,
         live_rows: next_live,
     }
@@ -1284,7 +1882,8 @@ priv fn dyn_store_insert_row(
     .Some(row_id)
 }
 
-/// Replaces an existing row's immutable DynStoredRow via CoW (zero in-place mutation of shared rows).
+/// Replaces an existing row's immutable DynStoredRow via CoW (zero in-place mutation of shared rows)
+/// and updates all B+tree indexes.
 pub fn dyn_store_update_row(
     mut ds: DynStore,
     mut cref: CatalogRef,
@@ -1313,22 +1912,37 @@ pub fn dyn_store_update_row(
         row_id,
         rslot,
     )
+    let bid: u32 = ts.index_bundle_id
     if old_slot != DYN_NO_NODE {
+        let old_vals: Vec<DynVal> = {
+            let src_len: u64 = ds.rows.rows[old_slot.to_u64()].vals.len()
+            let tmp: Vec<DynVal> = Vec.with_capacity(src_len)
+            for k in 0..src_len { tmp.push(dyn_val_clone(ds.rows.rows[old_slot.to_u64()].vals[k])) }
+            tmp
+        }
+        bid = dyn_indexes_delete_row(mut ds, ts.schema_id, bid, cref.owner_token, row_id, old_vals.view_of())
         row_store_release(mut ds.rows, old_slot)
     }
+    let next_vals: Vec<DynVal> = {
+        let src_len: u64 = ds.rows.rows[rslot.to_u64()].vals.len()
+        let tmp: Vec<DynVal> = Vec.with_capacity(src_len)
+        for k in 0..src_len { tmp.push(dyn_val_clone(ds.rows.rows[rslot.to_u64()].vals[k])) }
+        tmp
+    }
+    bid = dyn_indexes_insert_row(mut ds, ts.schema_id, bid, cref.owner_token, row_id, next_vals.view_of())
     ds.catalogs[cidx].tables[ti] = TableState {
         table_oid: ts.table_oid,
         schema_id: ts.schema_id,
         data_root: new_root,
         data_height: new_h,
-        index_bundle_id: ts.index_bundle_id,
+        index_bundle_id: bid,
         next_row_id: ts.next_row_id,
         live_rows: ts.live_rows,
     }
     true
 }
 
-/// Deletes `row_id` (sets leaf slot to DYN_NO_NODE and releases RowStore slot if unshared).
+/// Deletes `row_id` (sets leaf slot to DYN_NO_NODE, updates B+tree indexes, and releases RowStore slot if unshared).
 pub fn dyn_store_delete_row(
     mut ds: DynStore,
     mut cref: CatalogRef,
@@ -1355,7 +1969,15 @@ pub fn dyn_store_delete_row(
         row_id,
         DYN_NO_NODE,
     )
+    let bid: u32 = ts.index_bundle_id
     if old_slot != DYN_NO_NODE {
+        let old_vals: Vec<DynVal> = {
+            let src_len: u64 = ds.rows.rows[old_slot.to_u64()].vals.len()
+            let tmp: Vec<DynVal> = Vec.with_capacity(src_len)
+            for k in 0..src_len { tmp.push(dyn_val_clone(ds.rows.rows[old_slot.to_u64()].vals[k])) }
+            tmp
+        }
+        bid = dyn_indexes_delete_row(mut ds, ts.schema_id, bid, cref.owner_token, row_id, old_vals.view_of())
         row_store_release(mut ds.rows, old_slot)
     }
     let next_live: u64 = if ts.live_rows > 0u64 { ts.live_rows - 1u64 } else { 0u64 }
@@ -1364,7 +1986,7 @@ pub fn dyn_store_delete_row(
         schema_id: ts.schema_id,
         data_root: new_root,
         data_height: new_h,
-        index_bundle_id: ts.index_bundle_id,
+        index_bundle_id: bid,
         next_row_id: ts.next_row_id,
         live_rows: next_live,
     }

@@ -172,6 +172,33 @@ fn track_val_timestamp(v: DynVal, mut max_us: i64) {
     }
 }
 
+fn idx_from_wal(s: WalIndexSpec) -> DynIndexDef {
+    DynIndexDef {
+        name: s.name.clone(),
+        col_attnums: s.col_attnums.slice(0u64, s.col_attnums.len()),
+        is_unique: s.is_unique,
+        is_pk: s.is_pk,
+        pred_sql: s.pred_sql.clone(),
+    }
+}
+
+fn chk_from_wal(s: WalCheckSpec) -> DynCheckDef {
+    DynCheckDef { name: s.name.clone(), expr_sql: s.expr_sql.clone() }
+}
+
+fn fk_from_wal(s: WalFkSpec) -> DynFkDef {
+    let rcs: Vec<str> = Vec.with_capacity(s.ref_cols.len())
+    for i in 0..s.ref_cols.len() { rcs.push(s.ref_cols[i].clone()) }
+    DynFkDef {
+        name: s.name.clone(),
+        col_attnums: s.col_attnums.slice(0u64, s.col_attnums.len()),
+        ref_schema: s.ref_schema.clone(),
+        ref_table: s.ref_table.clone(),
+        ref_cols: rcs,
+        on_delete: s.on_delete,
+    }
+}
+
 /// Pure replay helper for dynamic WAL operations (shared by recovery, autocommit, and tx overlay).
 pub fn apply_dyn_wal_op(
     mut ds: DynStore,
@@ -180,13 +207,29 @@ pub fn apply_dyn_wal_op(
     mut max_ts_us: i64,
 ) {
     match op {
-        .CreateTable { table_oid, schema_name, table_name, cols } => {
+        .CreateTable { table_oid, schema_name, table_name, cols, indexes, checks, fks } => {
             let defs: Vec<DynColDef> = Vec.with_capacity(cols.len())
             for i in 0..cols.len() {
                 track_val_timestamp(cols[i].missing_val, mut max_ts_us)
                 defs.push(dyn_col_from_wal(cols[i]))
             }
-            let _ = dyn_store_create_table_with_oid(mut ds, mut cref, table_oid, schema_name, table_name, move defs)
+            let idxs: Vec<DynIndexDef> = Vec.with_capacity(indexes.len())
+            for i in 0..indexes.len() { idxs.push(idx_from_wal(indexes[i])) }
+            let chks: Vec<DynCheckDef> = Vec.with_capacity(checks.len())
+            for i in 0..checks.len() { chks.push(chk_from_wal(checks[i])) }
+            let fk_defs: Vec<DynFkDef> = Vec.with_capacity(fks.len())
+            for i in 0..fks.len() { fk_defs.push(fk_from_wal(fks[i])) }
+            let _ = dyn_store_create_table_with_oid(
+                mut ds,
+                mut cref,
+                table_oid,
+                schema_name,
+                table_name,
+                move defs,
+                move idxs,
+                move chks,
+                move fk_defs,
+            )
         }
         .DropTable { table_oid } => {
             let _ = dyn_store_drop_table(mut ds, mut cref, table_oid)
@@ -195,6 +238,24 @@ pub fn apply_dyn_wal_op(
             track_val_timestamp(col.missing_val, mut max_ts_us)
             let def: DynColDef = dyn_col_from_wal(col)
             let _ = dyn_store_alter_add_col(mut ds, mut cref, table_oid, move def)
+        }
+        .CreateIndex { table_oid, idx } => {
+            let _ = dyn_store_add_index(mut ds, mut cref, table_oid, idx_from_wal(idx))
+        }
+        .DropIndex { schema_name, idx_name } => {
+            let _ = dyn_store_drop_index_by_name(mut ds, mut cref, schema_name, idx_name)
+        }
+        .AlterAddConstraint { table_oid, kind, check, idx, fk } => {
+            if kind == CON_KIND_CHECK {
+                if check is .Some(c) { let _ = dyn_store_add_check(mut ds, mut cref, table_oid, chk_from_wal(c)) }
+            } else if kind == CON_KIND_UNIQUE || kind == CON_KIND_PK {
+                if idx is .Some(ix) { let _ = dyn_store_add_index(mut ds, mut cref, table_oid, idx_from_wal(ix)) }
+            } else if kind == CON_KIND_FK {
+                if fk is .Some(f) { let _ = dyn_store_add_fk(mut ds, mut cref, table_oid, fk_from_wal(f)) }
+            }
+        }
+        .AlterDropConstraint { table_oid, constraint_name } => {
+            let _ = dyn_store_drop_constraint(mut ds, mut cref, table_oid, constraint_name)
         }
         .DynInsert { table_oid, row_id, vals } => {
             let cloned: Vec<DynVal> = Vec.with_capacity(vals.len())

@@ -420,7 +420,11 @@ fn exec_constant_select(
         }
         if handled_builtin { continue }
 
-        let dv: DynVal = eval_expr_ast(arena, eid, eng.dyn_store, 0u32, 0u32, false, now_us, mut uuid_nonce, params)?
+        let vis_opt: Option<CatalogRef> = try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)
+        let vis_ref: CatalogRef = vis_opt ?? dyn_store_initial_catalog()
+        let empty_ctx: EvalRowCtx = eval_ctx_empty()
+        let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
+        let dv: DynVal = eval_expr_ctx(arena, eid, eng.dyn_store, vis_ref, empty_ctx, empty_cache, now_us, mut uuid_nonce, params)?
         let oid: i32 = match dv {
             .Bool(_) => OID_BOOL,
             .Bytes(_) => OID_BYTEA,
