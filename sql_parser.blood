@@ -1092,6 +1092,9 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
             return expr_arena_push(mut arena, .FuncCall { name, args, star, distinct, filter: filter_expr, order_by: fn_order })
         }
         if p_eat_kind(mut p, .Dot) {
+            if p_eat_kind(mut p, .Star) {
+                return expr_arena_push(mut arena, .RowStar { table: name })
+            }
             let col: str = p_expect_ident(mut p)?
             return expr_arena_push(mut arena, .Column { table: .Some(name), name: col })
         }
@@ -1945,10 +1948,14 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         fail syn_err("unsupported CREATE statement")
     }
 
-    // COMMENT ON ...
+    // COMMENT ON ... / ANALYZE ...
     if p_eat_kw(mut p, "comment") {
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
         return .CommentOn
+    }
+    if p_eat_kw(mut p, "analyze") || p_eat_kw(mut p, "vacuum") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .Analyze
     }
 
     // DROP ...
@@ -2292,6 +2299,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         let from_alias: Option<str> = .None
         let from_joins: Vec<JoinClause> = []
         let from_subquery: Option<u32> = .None
+        let from_col_aliases: Vec<str> = []
         if p_eat_kw(mut p, "from") {
             if p_eat_kind(mut p, .LParen) {
                 let sub_plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
@@ -2313,6 +2321,9 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             {
                 from_alias = .Some(p_expect_ident(mut p)?)
             }
+            if p_peek(p).kind == .LParen {
+                from_col_aliases = p_parse_ident_list_parens(mut p)?
+            }
             while p_is_kw(p, "join") || p_is_kw(p, "inner") || p_is_kw(p, "left") {
                 let jkind: JoinKind = if p_eat_kw(mut p, "left") { let _ = p_eat_kw(mut p, "outer"); .Left } else { let _ = p_eat_kw(mut p, "inner"); .Inner }
                 p_expect_kw(mut p, "join")?
@@ -2330,7 +2341,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             .None
         }
         let returning: Vec<SelectItem> = p_parse_returning(mut p, mut arena)?
-        return .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins, from_subquery }
+        return .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins, from_subquery, from_col_aliases }
     }
 
     // DELETE FROM <tbl> [AS alias] [WHERE ...] [RETURNING ...]
@@ -2373,8 +2384,41 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Explain { from_schema: .None, from_table: .None, where_expr: .None }
     }
 
-    // SELECT ... [FROM tbl [alias] [JOIN ...]] [WHERE ...] [GROUP BY ... [HAVING ...]] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [WITH PLAN CONTRACT (...)]
-    if p_is_kw(p, "select") {
+    // WITH [RECURSIVE] cte1 [(cols)] AS ([NOT] MATERIALIZED) (...), ... <main_stmt>
+    if p_eat_kw(mut p, "with") {
+        let recursive: bool = p_eat_kw(mut p, "recursive")
+        let ctes: Vec<CteDef> = []
+        while true {
+            let cname: str = p_expect_ident(mut p)?
+            let col_aliases: Vec<str> = if p_peek(p).kind == .LParen {
+                p_parse_ident_list_parens(mut p)?
+            } else {
+                []
+            }
+            p_expect_kw(mut p, "as")?
+            let _ = p_eat_kw(mut p, "not")
+            let _ = p_eat_kw(mut p, "materialized")
+            let body_sql: str = p_capture_balanced_parens_sql(mut p)?
+            ctes.push(CteDef { name: cname, col_aliases, body_sql })
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        let main_start: u64 = p_peek(p).start.to_u64()
+        let main_end: u64 = main_start
+        let pdepth: u32 = 0u32
+        while p_peek(p).kind != .Eof {
+            let tk: Token = p_peek(p)
+            if tk.kind == .LParen { pdepth += 1u32 }
+            else if tk.kind == .RParen { if pdepth > 0u32 { pdepth -= 1u32 } }
+            else if tk.kind == .Semi && pdepth == 0u32 { break }
+            main_end = tk.start.to_u64() + tk.len.to_u64()
+            p.pos += 1u64
+        }
+        let main_sql: str = if main_end >= main_start { p.sql[main_start..main_end].trim().clone() } else { "" }
+        return .WithCte { recursive, ctes, main_sql }
+    }
+
+    // SELECT / VALUES ...
+    if p_is_kw(p, "select") || p_is_kw(p, "values") {
         let plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
         let contract: PlanContract = p_parse_plan_contract(mut p)?
         return .Select {
@@ -2398,6 +2442,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             from_col_aliases: plan.from_col_aliases,
             lock_mode: plan.lock_mode,
             lock_wait: plan.lock_wait,
+            values_rows: plan.values_rows,
         }
     }
 
@@ -2449,6 +2494,11 @@ fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails {
         && !p_is_kw(p, "cross")
         && !p_is_kw(p, "on")
         && !p_is_kw(p, "using")
+        && !p_is_kw(p, "returning")
+        && !p_is_kw(p, "for")
+        && !p_is_kw(p, "union")
+        && !p_is_kw(p, "intersect")
+        && !p_is_kw(p, "except")
     {
         .Some(p_expect_ident(mut p)?)
     } else {
@@ -2463,6 +2513,36 @@ fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails {
 }
 
 fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fails { SqlError } {
+    if p_eat_kw(mut p, "values") {
+        let vrows: Vec<Vec<ExprId>> = []
+        while true {
+            p_expect_kind(mut p, .LParen, "'(' in VALUES")?
+            let row: Vec<ExprId> = []
+            if !p_eat_kind(mut p, .RParen) {
+                while true {
+                    row.push(p_parse_expr(mut p, mut arena)?)
+                    if !p_eat_kind(mut p, .Comma) { break }
+                }
+                p_expect_kind(mut p, .RParen, "')' in VALUES")?
+            }
+            vrows.push(move row)
+            if !p_eat_kind(mut p, .Comma) { break }
+        }
+        return SubqueryPlan {
+            items: [],
+            from_schema: .None,
+            from_table: .None,
+            from_alias: .None,
+            joins: [],
+            where_expr: .None,
+            group_by: [],
+            having: .None,
+            order_by: [],
+            limit: .None,
+            offset: .None,
+            values_rows: move vrows,
+        }
+    }
     p_expect_kw(mut p, "select")?
     let distinct: bool = false
     let distinct_on: Vec<ExprId> = []

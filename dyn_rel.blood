@@ -762,7 +762,7 @@ fn eval_expr_ctx_vt(
 ) -> DynVal needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
-        .Null | .DefaultVal => .Null,
+        .Null | .DefaultVal | .RowStar { .. } => .Null,
         .Bool(b) => .Bool(b),
         .Int(n) => .Int(n),
         .Float(s) => .Text(s.clone()),
@@ -962,32 +962,48 @@ fn eval_expr_ctx_vt(
                         return jsonb_remove_key(dyn_val_to_cell(lv).text, rv)?
                     }
                     // TimestampUs +/- Interval (microseconds)
-                    if (op == .Add || op == .Sub) && (lv is .TimestampUs(_)) {
-                        let ts_l: i64 = match lv { .TimestampUs(u) => u, _ => 0i64 }
+                    if (op == .Add || op == .Sub) && (lv is .TimestampUs(ts_l)) {
+                        if op == .Sub && (rv is .TimestampUs(ts_r)) {
+                            return .Int(ts_l - ts_r)
+                        }
                         if dyn_val_as_i64(rv) is .Some(delta_us) {
                             return .TimestampUs(if op == .Add { ts_l + delta_us } else { ts_l - delta_us })
                         }
                     }
-                    let .Some(a) = dyn_val_as_i64(lv) else {
-                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
-                    }
-                    let .Some(b) = dyn_val_as_i64(rv) else {
-                        fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
-                    }
-                    match op {
-                        .Add => .Int(a + b),
-                        .Sub => .Int(a - b),
-                        .Mul => .Int(a * b),
-                        .Div => {
-                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
-                            .Int(a / b)
+                    if dyn_val_as_i64(lv) is .Some(a) {
+                        if dyn_val_as_i64(rv) is .Some(b) {
+                            return match op {
+                                .Add => .Int(a + b),
+                                .Sub => .Int(a - b),
+                                .Mul => .Int(a * b),
+                                .Div => {
+                                    if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    .Int(a / b)
+                                }
+                                .Mod => {
+                                    if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    .Int(a % b)
+                                }
+                                _ => .Null,
+                            }
                         }
-                        .Mod => {
-                            if b == 0i64 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
-                            .Int(a % b)
-                        }
-                        _ => .Null,
                     }
+                    if (try std.num.parse_f64(dyn_val_to_cell(lv).text)) is .Ok(fa) {
+                        if (try std.num.parse_f64(dyn_val_to_cell(rv).text)) is .Ok(fb) {
+                            let fr: f64 = match op {
+                                .Add => fa + fb,
+                                .Sub => fa - fb,
+                                .Mul => fa * fb,
+                                .Div => {
+                                    if fb == 0.0 { fail SqlError { sqlstate: "22012", message: "division by zero", hint: "" } }
+                                    fa / fb
+                                }
+                                _ => 0.0,
+                            }
+                            return .FloatBits(fr.to_bits())
+                        }
+                    }
+                    fail SqlError { sqlstate: "22P02", message: "arithmetic requires numeric operands", hint: "" }
                 }
                 _ => .Null,
             }
@@ -1194,6 +1210,32 @@ fn eval_expr_ctx_vt(
             if name == "pg_terminate_backend" && args.len() == 1u64 {
                 return .Bool(false)
             }
+            if name == "hashtext" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let h: u32 = 2166136261u32
+                for k in 0..s.len() {
+                    h = (h ^ s.byte(k).to_u32()).wrapping_mul(16777619u32)
+                }
+                return .Int(h.to_i32().to_i64())
+            }
+            if name == "width_bucket" && args.len() == 4u64 {
+                let ov: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let lov: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let hiv: DynVal = eval_expr_ctx_vt(arena, args[2u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let cntv: DynVal = eval_expr_ctx_vt(arena, args[3u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (ov is .Null) || (lov is .Null) || (hiv is .Null) || (cntv is .Null) { return .Null }
+                let op_f: f64 = (try std.num.parse_f64(dyn_val_to_cell(ov).text)).ok() ?? 0.0
+                let lo_f: f64 = (try std.num.parse_f64(dyn_val_to_cell(lov).text)).ok() ?? 0.0
+                let hi_f: f64 = (try std.num.parse_f64(dyn_val_to_cell(hiv).text)).ok() ?? 1.0
+                let cnt: i64 = dyn_val_as_i64(cntv) ?? 1i64
+                if cnt <= 0i64 { fail SqlError { sqlstate: "22023", message: "count must be greater than zero", hint: "" } }
+                if op_f < lo_f { return .Int(0i64) }
+                if op_f >= hi_f { return .Int(cnt + 1i64) }
+                let b: i64 = (((op_f - lo_f) / (hi_f - lo_f)) * cnt.to_f64()).to_i64() + 1i64
+                return .Int(if b < 1i64 { 1i64 } else if b > cnt { cnt } else { b })
+            }
             if name == "has_schema_privilege" { return .Bool(true) }
             if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -1296,6 +1338,37 @@ fn eval_expr_ctx_vt(
                 return .Int(jsonb_array_length(dyn_val_to_cell(a).text)?)
             }
             if name == "to_jsonb" && args.len() == 1u64 {
+                if arena.nodes[args[0u64].idx.to_u64()] is .RowStar { table } {
+                    let lo_t: str = std.text.ascii_lower_str(table)
+                    for bi in 0..ctx.bindings.len() {
+                        if ctx.bindings[bi].alias == lo_t || ctx.bindings[bi].table_name == lo_t {
+                            let sl: u32 = ctx.slots[bi]
+                            if sl == DYN_NO_NODE { return .Null }
+                            let pairs: Vec<(str, JsonVal)> = []
+                            match ctx.bindings[bi].virtual_idx {
+                                .Some(vidx) => {
+                                    let vt: VirtualTable = vtables[vidx.to_u64()]
+                                    for c in 0..vt.cols.len() {
+                                        let v: DynVal = if sl.to_u64() < vt.rows.len() && c < vt.rows[sl.to_u64()].len() {
+                                            dyn_val_clone(vt.rows[sl.to_u64()][c])
+                                        } else { .Null }
+                                        pairs.push((vt.cols[c].name.clone(), dyn_val_to_json(v)))
+                                    }
+                                }
+                                .None => {
+                                    let sch: TableSchema = ds.schemas[ctx.bindings[bi].schema_id.to_u64()]
+                                    for c in 0..sch.cols.len() {
+                                        if sch.cols[c].is_dropped { continue }
+                                        let v: DynVal = dyn_row_cell_val(ds, ctx.bindings[bi].schema_id, sl, c)
+                                        pairs.push((sch.cols[c].name.clone(), dyn_val_to_json(v)))
+                                    }
+                                }
+                            }
+                            return .Jsonb(json_serialize(.Obj(move pairs)))
+                        }
+                    }
+                    return .Null
+                }
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 return .Jsonb(json_serialize(dyn_val_to_json(a)))
@@ -2093,6 +2166,35 @@ fn eval_agg_expr_on_group(
                 }
                 return .Null
             }
+            if name == "md5" && args.len() == 1u64 {
+                let av: DynVal = eval_agg_expr_on_group(arena, args[0u64], ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
+                if av is .Null { return .Null }
+                return match av {
+                    .Bytes(bs) => .Text(sql_md5_hex(bs.view_of())),
+                    _ => {
+                        let s: str = dyn_val_to_cell(av).text
+                        let b = std.bytes.Bytes.with_capacity(s.len())
+                        b.push_str(s)
+                        .Text(sql_md5_hex(b.view_of()))
+                    }
+                }
+            }
+            if name == "nullif" && args.len() == 2u64 {
+                let a: DynVal = eval_agg_expr_on_group(arena, args[0u64], ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
+                let b: DynVal = eval_agg_expr_on_group(arena, args[1u64], ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
+                if eval_cmp_op(.Eq, a, b) == .True { return .Null }
+                return a
+            }
+            if name == "lower" && args.len() == 1u64 {
+                let av: DynVal = eval_agg_expr_on_group(arena, args[0u64], ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
+                if av is .Null { return .Null }
+                return .Text(std.text.ascii_lower_str(dyn_val_to_cell(av).text))
+            }
+            if (name == "length" || name == "char_length") && args.len() == 1u64 {
+                let av: DynVal = eval_agg_expr_on_group(arena, args[0u64], ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
+                if av is .Null { return .Null }
+                return .Int(dyn_val_to_cell(av).text.len().to_i64())
+            }
         }
         .Subscript { expr, index } => {
             let av: DynVal = eval_agg_expr_on_group(arena, expr, ds, vis_ref, bindings, vtables, rows, group_indices, has_outer, outer_bindings, outer_slots, in_cache, now_us, mut uuid_nonce, params, sess_info)?
@@ -2830,6 +2932,19 @@ fn resolve_positional_expr(arena: ExprArena, eid: ExprId, items: [SelectItem]) -
             }
             eid
         }
+        .Column { table: .None, name } => {
+            let lo: str = std.text.ascii_lower_str(name)
+            for i in 0..items.len {
+                if items[i].alias is .Some(al) {
+                    if std.text.ascii_lower_str(al) == lo {
+                        if items[i].expr is .Some(target_eid) {
+                            return target_eid
+                        }
+                    }
+                }
+            }
+            eid
+        }
         _ => eid,
     }
 }
@@ -2869,7 +2984,7 @@ pub fn exec_subquery_plan(
     let dummy_locks: LockManager = lock_manager_new()
     exec_subquery_plan_locked(
         ds, vis_ref, plan, arena, has_outer, outer_bindings, outer_slots,
-        now_us, mut uuid_nonce, params, sess_info, mut dummy_locks, 0u32, 0u32, false,
+        now_us, mut uuid_nonce, params, sess_info, mut dummy_locks, 0u32, 0u32, false, false,
     )?
 }
 
@@ -2889,7 +3004,50 @@ pub fn exec_subquery_plan_locked(
     branch_id: u32,
     conn_idx: u32,
     in_tx: bool,
+    allow_retry_park: bool,
 ) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
+    // 0. Standalone VALUES (...) table (used by `FROM (VALUES ...) AS v(c1, c2)`)
+    if plan.values_rows.len() > 0u64 {
+        let ncols: u64 = plan.values_rows[0u64].len()
+        let vctx: EvalRowCtx = eval_ctx_with_session(
+            [], [], has_outer, clone_bindings(outer_bindings), outer_slots.to_vec(), sess_info,
+        )
+        let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
+        let out_rows: Vec<Vec<DynVal>> = Vec.with_capacity(plan.values_rows.len())
+        let col_oids: Vec<i32> = Vec.with_capacity(ncols)
+        for _ in 0..ncols { col_oids.push(OID_TEXT) }
+        for r in 0..plan.values_rows.len() {
+            let rv: Vec<DynVal> = Vec.with_capacity(ncols)
+            for c in 0..plan.values_rows[r].len() {
+                let v: DynVal = eval_expr_ctx_vt(arena, plan.values_rows[r][c], ds, vis_ref, vctx, [], empty_cache, now_us, mut uuid_nonce, params)?
+                if r == 0u64 && c < ncols {
+                    col_oids[c] = match v {
+                        .Bool(_) => OID_BOOL,
+                        .Int(_) => OID_INT8,
+                        .FloatBits(_) => OID_FLOAT8,
+                        .TimestampUs(_) => OID_TIMESTAMPTZ,
+                        .Uuid(_, _) => OID_UUID,
+                        .Bytes(_) => OID_BYTEA,
+                        .Jsonb(_) => OID_JSONB,
+                        _ => OID_TEXT,
+                    }
+                }
+                rv.push(move v)
+            }
+            out_rows.push(move rv)
+        }
+        let cols: Vec<QueryColumn> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            let cname: str = if c < plan.from_col_aliases.len() {
+                plan.from_col_aliases[c].clone()
+            } else {
+                "column${c + 1u64}"
+            }
+            cols.push(QueryColumn { name: cname, type_oid: col_oids[c] })
+        }
+        return QueryResult { tag: "SELECT ${out_rows.len()}", columns: cols, rows: out_rows }
+    }
+
     // 1. Expression-only SELECT (no FROM table, no FROM subquery, no FROM func)
     if plan.from_table.is_none() && plan.from_subquery.is_none() && plan.from_func.is_none() {
         let cols: Vec<QueryColumn> = []
@@ -3838,17 +3996,33 @@ pub fn exec_subquery_plan_locked(
                         hint: "",
                     },
                     .Wait => {
-                        if lock_would_deadlock(locks, sess_info.pid, .Row(rkey)) {
-                            fail SqlError {
-                                sqlstate: "40P01",
-                                message: "deadlock detected",
-                                hint: "",
+                        if allow_retry_park {
+                            match lock_acquire_row(mut locks, rkey, sess_info.pid, conn_idx, is_ex) {
+                                .Acquired => (),
+                                .Deadlock => fail SqlError {
+                                    sqlstate: "40P01",
+                                    message: "deadlock detected",
+                                    hint: "",
+                                },
+                                .Parked => fail SqlError {
+                                    sqlstate: "__PARK__",
+                                    message: "parked on row lock",
+                                    hint: "",
+                                },
                             }
-                        }
-                        fail SqlError {
-                            sqlstate: "55P03",
-                            message: "could not obtain lock on row (held by another transaction)",
-                            hint: "use NOWAIT, SKIP LOCKED, or retry after the holding transaction commits",
+                        } else {
+                            if lock_would_deadlock(locks, sess_info.pid, .Row(rkey)) {
+                                fail SqlError {
+                                    sqlstate: "40P01",
+                                    message: "deadlock detected",
+                                    hint: "",
+                                }
+                            }
+                            fail SqlError {
+                                sqlstate: "55P03",
+                                message: "could not obtain lock on row (held by another transaction)",
+                                hint: "use NOWAIT, SKIP LOCKED, or retry after the holding transaction commits",
+                            }
                         }
                     }
                 }

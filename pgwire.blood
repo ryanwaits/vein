@@ -515,6 +515,9 @@ enum ConnPhase {
         col_oid: i32,
         result_fmts: Vec<u16>,
     },
+    WaitingForRetry {
+        is_simple: bool,
+    },
     Closing,
 }
 
@@ -680,6 +683,8 @@ pub linear struct PgReactor {
     pub live_conns: u64
     pub next_pid: u32
     pub events: Vec<std.sys.PollEvent>
+    pub log_errors: bool = false
+    pub err_log: Vec<str> = []
 }
 
 pub fn reactor_open(
@@ -772,7 +777,19 @@ fn reactor_apply_cancel_request(
         if !matches_target { continue }
         let slot: Option<Conn> = std.mem.replace(mut r.conns[i], .None)
         let .Some(c) = move slot else { return }
-        if c.phase is .WaitingForLock { is_simple, .. } {
+        let cancel_simple_opt: Option<bool> = match c.phase {
+            .WaitingForLock { is_simple, .. } => .Some(is_simple),
+            .WaitingForRetry { is_simple } => .Some(is_simple),
+            _ => .None,
+        }
+        if cancel_simple_opt is .Some(is_simple) {
+            if c.phase is .WaitingForRetry { .. } {
+                let avail: u64 = c.rx_buf.len() - c.rx_off
+                if avail >= 5u64 {
+                    let msg_len: u64 = std.bytes.load_u32_be(c.rx_buf.view_of(), c.rx_off + 1u64).to_u64()
+                    if 1u64 + msg_len <= avail { c.rx_off += 1u64 + msg_len }
+                }
+            }
             lock_cancel_waiter(mut r.locks, c.sess.pid)
             r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .None)
             if c.sess.tx_status == .Active {
@@ -794,7 +811,7 @@ fn reactor_apply_cancel_request(
     }
 }
 
-fn reactor_wake_conn(mut r: PgReactor, conn_idx: u32) needs { std.sys.Poll, std.sys.Clock, std.sys.Net } {
+fn reactor_wake_conn(mut r: PgReactor, conn_idx: u32) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let idx: u64 = conn_idx.to_u64()
     if idx >= r.conns.len() { return }
     let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
@@ -817,6 +834,24 @@ fn reactor_wake_conn(mut r: PgReactor, conn_idx: u32) needs { std.sys.Poll, std.
         c.phase = .Ready
         sync_idle_tx_timer(mut r.timers, c)
         sync_conn_poll_interest(mut r.poller, mut c)
+        reactor_put_slot(mut r, idx, .Some(move c))
+        return
+    }
+    if c.phase is .WaitingForRetry { .. } {
+        r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .None)
+        c.phase = .Ready
+        while c.phase is .Ready {
+            if !process_ready_frame(mut r, mut c) { break }
+        }
+        compact_rx_buf(mut c)
+        if c.phase is .Closing {
+            reactor_cleanup_conn(mut r, move c)
+            return
+        }
+        sync_idle_tx_timer(mut r.timers, c)
+        sync_conn_poll_interest(mut r.poller, mut c)
+        reactor_put_slot(mut r, idx, .Some(move c))
+        return
     }
     reactor_put_slot(mut r, idx, .Some(move c))
 }
@@ -866,7 +901,7 @@ fn reactor_apply_rt_effects(
     mut r: PgReactor,
     mut c: Conn,
     move rt: ExecRuntime,
-) needs { std.sys.Poll, std.sys.Clock, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Random } {
     for i in 0..rt.applied_listen_ops.len() {
         match rt.applied_listen_ops[i] {
             .Listen(ch) => notify_listen(mut r.notify, c.conn_idx, c.sess.branch_id, ch),
@@ -907,7 +942,7 @@ fn reactor_apply_rt_effects(
     }
 }
 
-fn reactor_cleanup_conn(mut r: PgReactor, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn reactor_cleanup_conn(mut r: PgReactor, move c: Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let idx: u32 = c.conn_idx
     let pid: u32 = c.sess.pid
     let _ = try std.sys.Poll.deregister_fd(mut r.poller, c.fd.borrow())
@@ -1126,6 +1161,7 @@ fn process_ready_frame(
         }
         let snaps: Vec<ActiveSessionSnap> = reactor_snapshot_sessions(r, move .Some(move cur_snap))
         let rt: ExecRuntime = exec_runtime_new()
+        rt.allow_retry_park = true
         let exec_res: Result<Vec<QueryResult>, SqlError> = try {
             let v: Vec<QueryResult> = sql_exec_with_arena_rt(
                 mut r.eng,
@@ -1146,6 +1182,16 @@ fn process_ready_frame(
             std.sys.IoError { .. } => {
                 Result.Err(SqlError { sqlstate: "58030", message: "WAL I/O error", hint: "" })
             }
+        }
+        if rt.parked_for_retry {
+            c.rx_off -= frame_total
+            c.phase = .WaitingForRetry { is_simple: true }
+            if c.sess.lock_timeout_ms > 0u64 {
+                let now_ns: u64 = std.sys.Clock.now()
+                r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .Some(now_ns + c.sess.lock_timeout_ms * 1_000_000u64))
+            }
+            reactor_apply_rt_effects(mut r, mut c, move rt)
+            return false
         }
         if rt.parked_on_lock {
             c.phase = .WaitingForLock {
@@ -1171,7 +1217,10 @@ fn process_ready_frame(
                     }
                 }
             }
-            .Err(se) => write_sql_error(mut c.tx_buf, se),
+            .Err(se) => {
+                if r.log_errors { r.err_log.push("[simple] ${se.sqlstate}: ${se.message} | SQL: $query") }
+                write_sql_error(mut c.tx_buf, se)
+            }
         }
         flush_deferred_notifies_if_idle(mut c)
         write_ready(mut c.tx_buf, c.sess.tx_status)
@@ -1205,6 +1254,7 @@ fn process_ready_frame(
                         write_empty_frame(mut c.tx_buf, '1')
                     }
                     .Err(se) => {
+                        if r.log_errors { r.err_log.push("[parse] ${se.sqlstate}: ${se.message} | SQL: $qstr") }
                         c.skip_until_sync = true
                         if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
                         write_sql_error(mut c.tx_buf, se)
@@ -1344,8 +1394,9 @@ fn process_ready_frame(
             write_error(mut c.tx_buf, "34000", "portal '$portal_name' does not exist", "")
             return true
         }
-        let res_opt: Option<QueryResult> = match portal.cached_res {
-            .Some(cr) => .Some(cr),
+        let cached_opt: Option<QueryResult> = std.mem.replace(mut portal.cached_res, .None)
+        let res_opt: Option<QueryResult> = match cached_opt {
+            .Some(cr) => .Some(move cr),
             .None => match c.prepared.get_view(portal.stmt_name) {
                 .None => {
                     c.skip_until_sync = true
@@ -1363,6 +1414,7 @@ fn process_ready_frame(
                     }
                     let snaps: Vec<ActiveSessionSnap> = reactor_snapshot_sessions(r, move .Some(move cur_snap))
                     let rt: ExecRuntime = exec_runtime_new()
+                    rt.allow_retry_park = true
                     let exec_res: Result<Vec<QueryResult>, SqlError> = try {
                         let v: Vec<QueryResult> = sql_exec_parsed_rt(
                             mut r.eng,
@@ -1383,6 +1435,17 @@ fn process_ready_frame(
                         std.sys.IoError { .. } => {
                             Result.Err(SqlError { sqlstate: "58030", message: "WAL I/O error", hint: "" })
                         }
+                    }
+                    if rt.parked_for_retry {
+                        c.portals.insert(portal_name.clone(), move portal)
+                        c.rx_off -= frame_total
+                        c.phase = .WaitingForRetry { is_simple: false }
+                        if c.sess.lock_timeout_ms > 0u64 {
+                            let now_ns: u64 = std.sys.Clock.now()
+                            r.timers.set(timer_slot_of(c.conn_idx, TIMER_KIND_LOCK), .Some(now_ns + c.sess.lock_timeout_ms * 1_000_000u64))
+                        }
+                        reactor_apply_rt_effects(mut r, mut c, move rt)
+                        return false
                     }
                     if rt.parked_on_lock {
                         c.phase = .WaitingForLock {
@@ -1416,6 +1479,7 @@ fn process_ready_frame(
                             }
                         }
                         .Err(se) => {
+                            if r.log_errors { r.err_log.push("[exec] ${se.sqlstate}: ${se.message} | SQL: ${c.last_query}") }
                             c.skip_until_sync = true
                             write_sql_error(mut c.tx_buf, se)
                             .None
@@ -1536,7 +1600,7 @@ fn reactor_flush_conn_tx(
     mut r: PgReactor,
     idx: u64,
     want_gen: u32,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if idx >= r.conns.len() || r.slot_gens[idx] != want_gen { return }
     let slot: Option<Conn> = std.mem.replace(mut r.conns[idx], .None)
     let .Some(c) = move slot else { return }
@@ -1568,7 +1632,7 @@ fn reactor_flush_conn_tx(
 fn reactor_handle_timer(
     mut r: PgReactor,
     tslot: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if !r.timers.take_fired(tslot) { return }
     let idx: u64 = tslot / TIMERS_PER_CONN
     let kind: u64 = tslot % TIMERS_PER_CONN
@@ -1577,7 +1641,20 @@ fn reactor_handle_timer(
     let .Some(c) = move slot else { return }
 
     if kind == TIMER_KIND_LOCK {
-        if c.phase is .WaitingForLock { is_simple, .. } {
+        let locked_simple_opt: Option<bool> = match c.phase {
+            .WaitingForLock { is_simple, .. } => .Some(is_simple),
+            .WaitingForRetry { is_simple } => .Some(is_simple),
+            _ => .None,
+        }
+        if locked_simple_opt is .Some(is_simple) {
+            // Skip past the rewound frame on lock_timeout so we don't re-run it
+            if c.phase is .WaitingForRetry { .. } {
+                let avail: u64 = c.rx_buf.len() - c.rx_off
+                if avail >= 5u64 {
+                    let msg_len: u64 = std.bytes.load_u32_be(c.rx_buf.view_of(), c.rx_off + 1u64).to_u64()
+                    if 1u64 + msg_len <= avail { c.rx_off += 1u64 + msg_len }
+                }
+            }
             lock_cancel_waiter(mut r.locks, c.sess.pid)
             if c.sess.tx_status == .Active {
                 c.sess.tx_status = .Aborted
@@ -1705,6 +1782,15 @@ pub fn serve_pgwire(
     wal_path: str,
     durability: DurabilityMode,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError } {
+    serve_pgwire_opts(port, wal_path, durability, false)?
+}
+
+pub fn serve_pgwire_opts(
+    port: u16,
+    wal_path: str,
+    durability: DurabilityMode,
+    log_errors: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, EngineError } {
     let eng: VeinEngine = engine_open_mode(wal_path, durability)?
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
@@ -1725,6 +1811,7 @@ pub fn serve_pgwire(
     }
 
     let reactor: PgReactor = reactor_open(move listener, move eng)?
+    reactor.log_errors = log_errors
     defer reactor_close(move reactor)
 
     std.sys.Stdio.write_out("vein 0.4.0 listening on 127.0.0.1:$bound_port (Poll reactor, advisory locks, LISTEN/NOTIFY, pg_catalog, WAL v2)\n")?
@@ -1732,5 +1819,11 @@ pub fn serve_pgwire(
 
     while true {
         let _ = reactor_step(mut reactor, .None)?
+        if reactor.err_log.len() > 0u64 {
+            for ei in 0..reactor.err_log.len() {
+                std.sys.Stdio.eprintln(reactor.err_log[ei])
+            }
+            reactor.err_log.clear()
+        }
     }
 }

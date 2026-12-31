@@ -67,6 +67,8 @@ pub struct SessionState {
 
 pub struct ExecRuntime {
     pub parked_on_lock: bool
+    pub parked_for_retry: bool = false
+    pub allow_retry_park: bool = false
     pub parked_col_name: str
     pub parked_col_oid: i32
     pub woken_conns: Vec<u32>
@@ -537,6 +539,13 @@ pub fn sql_describe_stmt(
         ]),
         .UseBranch { .. } => (param_oids, [QueryColumn { name: "branch", type_oid: OID_TEXT }]),
         .Explain { .. } => (param_oids, [QueryColumn { name: "QUERY PLAN", type_oid: OID_TEXT }]),
+        .WithCte { main_sql, .. } => {
+            if (try parse_sql(main_sql)) is .Ok(ps) {
+                let (p_oids, m_cols) = sql_describe_stmt(eng, sess, ps.stmts, ps.arena, client_param_oids, max_param)
+                return (p_oids, m_cols)
+            }
+            (param_oids, [])
+        }
         _ => (param_oids, []),
     }
 }
@@ -1087,6 +1096,10 @@ fn exec_single_stmt_raw(
             return QueryResult { tag: "CREATE EXTENSION", columns: [], rows: [] }
         }
         .CommentOn => return QueryResult { tag: "COMMENT", columns: [], rows: [] },
+        .Analyze => return QueryResult { tag: "ANALYZE", columns: [], rows: [] },
+        .WithCte { recursive, ctes, main_sql } => {
+            return exec_with_cte(mut eng, mut sess, mut locks, sessions, recursive, ctes, main_sql, params, mut rt)?
+        }
         .AlterSchemaRename { old_name, new_name } => {
             let lo_old: str = std.text.ascii_lower_str(old_name)
             let lo_new: str = std.text.ascii_lower_str(new_name)
@@ -1382,6 +1395,227 @@ fn exec_single_stmt_raw(
     }
 }
 
+fn cte_put_ephemeral_table(
+    mut eng: VeinEngine,
+    branch_id: u32,
+    active_tx: Option<u64>,
+    schema_name: str,
+    table_name: str,
+    col_aliases: [str],
+    qr: QueryResult,
+) -> Option<u32> {
+    let tmp_cols: Vec<DynColDef> = Vec.with_capacity(qr.columns.len())
+    for c in 0..qr.columns.len() {
+        let cname: str = if c < col_aliases.len {
+            col_aliases[c].clone()
+        } else {
+            qr.columns[c].name.clone()
+        }
+        tmp_cols.push(DynColDef {
+            attnum: (c + 1u64).to_u16(),
+            name: cname,
+            type_oid: qr.columns[c].type_oid.to_u32(),
+            not_null: false,
+            is_pk: false,
+            default_kind: DEF_NONE,
+            default_lit: "",
+            missing_val: .Null,
+        })
+    }
+    if active_tx is .Some(tid) {
+        if eng.active_txs.remove(tid) is .Some(ov) {
+            let cref: CatalogRef = ov.dyn_ref
+            if dyn_store_find_table(eng.dyn_store, cref, schema_name, table_name) is .Some(old_oid) {
+                let _ = dyn_store_drop_table(mut eng.dyn_store, mut cref, old_oid)
+            }
+            let tmp_oid: u32 = dyn_store_create_table(mut eng.dyn_store, mut cref, schema_name, table_name, tmp_cols)
+            for r in 0..qr.rows.len() {
+                let rc: Vec<DynVal> = Vec.with_capacity(qr.rows[r].len())
+                for c in 0..qr.rows[r].len() { rc.push(dyn_val_clone(qr.rows[r][c])) }
+                let _ = dyn_store_insert_row(mut eng.dyn_store, mut cref, tmp_oid, move rc)
+            }
+            ov.dyn_ref = cref
+            eng.active_txs.insert(tid, move ov)
+            return .Some(tmp_oid)
+        }
+        return .None
+    }
+    if eng.branches.remove(branch_id) is .Some(b) {
+        let cref: CatalogRef = b.dyn_ref
+        if dyn_store_find_table(eng.dyn_store, cref, schema_name, table_name) is .Some(old_oid) {
+            let _ = dyn_store_drop_table(mut eng.dyn_store, mut cref, old_oid)
+        }
+        let tmp_oid: u32 = dyn_store_create_table(mut eng.dyn_store, mut cref, schema_name, table_name, tmp_cols)
+        for r in 0..qr.rows.len() {
+            let rc: Vec<DynVal> = Vec.with_capacity(qr.rows[r].len())
+            for c in 0..qr.rows[r].len() { rc.push(dyn_val_clone(qr.rows[r][c])) }
+            let _ = dyn_store_insert_row(mut eng.dyn_store, mut cref, tmp_oid, move rc)
+        }
+        b.dyn_ref = cref
+        eng.branches.insert(branch_id, move b)
+        return .Some(tmp_oid)
+    }
+    .None
+}
+
+fn cte_drop_ephemeral_tables(
+    mut eng: VeinEngine,
+    branch_id: u32,
+    active_tx: Option<u64>,
+    oids: [u32],
+) {
+    if oids.len == 0u64 { return }
+    if active_tx is .Some(tid) {
+        if eng.active_txs.remove(tid) is .Some(ov) {
+            let cref: CatalogRef = ov.dyn_ref
+            for i in 0..oids.len {
+                let _ = dyn_store_drop_table(mut eng.dyn_store, mut cref, oids[i])
+            }
+            ov.dyn_ref = cref
+            eng.active_txs.insert(tid, move ov)
+        }
+        return
+    }
+    if eng.branches.remove(branch_id) is .Some(b) {
+        let cref: CatalogRef = b.dyn_ref
+        for i in 0..oids.len {
+            let _ = dyn_store_drop_table(mut eng.dyn_store, mut cref, oids[i])
+        }
+        b.dyn_ref = cref
+        eng.branches.insert(branch_id, move b)
+    }
+}
+
+/// Splits a recursive CTE body at its top-level `UNION [ALL]` keyword.
+/// Returns `Some((base_sql, step_sql, is_union_all))` if a top-level UNION is present.
+fn cte_split_top_union(body_sql: str) -> Option<(str, str, bool)> {
+    let toks_r: Result<Vec<Token>, SqlError> = try lex_sql(body_sql)
+    let .Ok(toks) = toks_r else { return .None }
+    let depth: u32 = 0u32
+    for i in 0..toks.len() {
+        let k: TokKind = toks[i].kind
+        if k == .LParen { depth += 1u32 }
+        else if k == .RParen { if depth > 0u32 { depth -= 1u32 } }
+        else if depth == 0u32 && tok_is_kw(body_sql, toks[i], "union") {
+            let left_end: u64 = toks[i].start.to_u64()
+            let is_all: bool = (i + 1u64 < toks.len()) && tok_is_kw(body_sql, toks[i + 1u64], "all")
+            let right_idx: u64 = if is_all { i + 2u64 } else { i + 1u64 }
+            if right_idx >= toks.len() { return .None }
+            let right_start: u64 = toks[right_idx].start.to_u64()
+            return .Some((body_sql[0u64..left_end].trim().clone(), body_sql[right_start..body_sql.len()].trim().clone(), is_all))
+        }
+    }
+    .None
+}
+
+fn exec_with_cte(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    recursive: bool,
+    ctes: Vec<CteDef>,
+    main_sql: str,
+    params: Vec<DynVal>,
+    mut rt: ExecRuntime,
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let created_oids: Vec<u32> = []
+    defer {
+        cte_drop_ephemeral_tables(mut eng, sess.branch_id, sess.active_tx_id, created_oids.view_of())
+    }
+
+    for ci in 0..ctes.len() {
+        let cte: CteDef = ctes[ci]
+        if recursive {
+            if cte_split_top_union(cte.body_sql) is .Some((base_sql, step_sql, is_all)) {
+                let b_arena: ExprArena = expr_arena_with_capacity(32u64)
+                let b_res: Vec<QueryResult> = sql_exec_with_arena_rt(
+                    mut eng, mut sess, mut locks, sessions, base_sql, params, mut b_arena, false, mut rt,
+                )?
+                if rt.parked_on_lock || rt.parked_for_retry {
+                    return QueryResult { tag: "", columns: [], rows: [] }
+                }
+                let base_qr: QueryResult = (try b_res.pop()).ok() ?? QueryResult { tag: "SELECT 0", columns: [], rows: [] }
+                let total_cols: Vec<QueryColumn> = base_qr.columns
+                let total_rows: Vec<Vec<DynVal>> = []
+                let working_rows: Vec<Vec<DynVal>> = []
+                let seen: Set<str> = Set.new()
+                for r in 0..base_qr.rows.len() {
+                    let row_copy: Vec<DynVal> = Vec.with_capacity(base_qr.rows[r].len())
+                    for c in 0..base_qr.rows[r].len() { row_copy.push(dyn_val_clone(base_qr.rows[r][c])) }
+                    if !is_all {
+                        let hk: str = vals_hash_key(row_copy.view_of())
+                        if !seen.insert(hk) { continue }
+                    }
+                    let w_copy: Vec<DynVal> = Vec.with_capacity(row_copy.len())
+                    for c in 0..row_copy.len() { w_copy.push(dyn_val_clone(row_copy[c])) }
+                    total_rows.push(move row_copy)
+                    working_rows.push(move w_copy)
+                }
+
+                let iter: u64 = 0u64
+                while working_rows.len() > 0u64 && iter < 10_000u64 {
+                    iter += 1u64
+                    let w_cols: Vec<QueryColumn> = Vec.with_capacity(total_cols.len())
+                    for c in 0..total_cols.len() {
+                        w_cols.push(QueryColumn { name: total_cols[c].name.clone(), type_oid: total_cols[c].type_oid })
+                    }
+                    let w_qr = QueryResult { tag: "SELECT", columns: w_cols, rows: move working_rows }
+                    if cte_put_ephemeral_table(mut eng, sess.branch_id, sess.active_tx_id, "public", cte.name, cte.col_aliases.view_of(), w_qr) is .Some(woid) {
+                        created_oids.push(woid)
+                    }
+                    let s_arena: ExprArena = expr_arena_with_capacity(32u64)
+                    let s_res: Vec<QueryResult> = sql_exec_with_arena_rt(
+                        mut eng, mut sess, mut locks, sessions, step_sql.clone(), params, mut s_arena, false, mut rt,
+                    )?
+                    if rt.parked_on_lock || rt.parked_for_retry {
+                        return QueryResult { tag: "", columns: [], rows: [] }
+                    }
+                    let next_working: Vec<Vec<DynVal>> = []
+                    if (try s_res.pop()) is .Ok(sqr) {
+                        for r in 0..sqr.rows.len() {
+                            let rc: Vec<DynVal> = Vec.with_capacity(sqr.rows[r].len())
+                            for c in 0..sqr.rows[r].len() { rc.push(dyn_val_clone(sqr.rows[r][c])) }
+                            if !is_all {
+                                let hk: str = vals_hash_key(rc.view_of())
+                                if !seen.insert(hk) { continue }
+                            }
+                            let wc: Vec<DynVal> = Vec.with_capacity(rc.len())
+                            for c in 0..rc.len() { wc.push(dyn_val_clone(rc[c])) }
+                            total_rows.push(move rc)
+                            next_working.push(move wc)
+                        }
+                    }
+                    working_rows = move next_working
+                }
+                let final_qr = QueryResult { tag: "SELECT ${total_rows.len()}", columns: total_cols, rows: total_rows }
+                if cte_put_ephemeral_table(mut eng, sess.branch_id, sess.active_tx_id, "public", cte.name, cte.col_aliases.view_of(), final_qr) is .Some(foid) {
+                    created_oids.push(foid)
+                }
+                continue
+            }
+        }
+
+        let c_arena: ExprArena = expr_arena_with_capacity(32u64)
+        let c_res: Vec<QueryResult> = sql_exec_with_arena_rt(
+            mut eng, mut sess, mut locks, sessions, cte.body_sql, params, mut c_arena, false, mut rt,
+        )?
+        if rt.parked_on_lock || rt.parked_for_retry {
+            return QueryResult { tag: "", columns: [], rows: [] }
+        }
+        let c_qr: QueryResult = (try c_res.pop()).ok() ?? QueryResult { tag: "SELECT 0", columns: [], rows: [] }
+        if cte_put_ephemeral_table(mut eng, sess.branch_id, sess.active_tx_id, "public", cte.name, cte.col_aliases.view_of(), c_qr) is .Some(coid) {
+            created_oids.push(coid)
+        }
+    }
+
+    let m_arena: ExprArena = expr_arena_with_capacity(32u64)
+    let m_res: Vec<QueryResult> = sql_exec_with_arena_rt(
+        mut eng, mut sess, mut locks, sessions, main_sql, params, mut m_arena, false, mut rt,
+    )?
+    (try m_res.pop()).ok() ?? QueryResult { tag: "", columns: [], rows: [] }
+}
+
 fn exec_single_stmt(
     mut eng: VeinEngine,
     mut sess: SessionState,
@@ -1392,18 +1626,57 @@ fn exec_single_stmt(
     params: Vec<DynVal>,
     mut rt: ExecRuntime,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
-    exec_single_stmt_raw(mut eng, mut sess, mut locks, sessions, stmt, arena, params, mut rt) catch {
+    let res: QueryResult = exec_single_stmt_raw(mut eng, mut sess, mut locks, sessions, stmt, arena, params, mut rt) catch {
         EngineError.BranchExists { name } => fail map_engine_err(.BranchExists { name }),
         EngineError.BranchNotFound { name } => fail map_engine_err(.BranchNotFound { name }),
         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
         EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
-        EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+        EngineError.LockNotAvailable { branch_id } => {
+            if rt.allow_retry_park {
+                match lock_park_branch_write(mut locks, branch_id, sess.conn_idx, sess.pid) {
+                    .Deadlock => fail SqlError { sqlstate: "40P01", message: "deadlock detected", hint: "" },
+                    .Parked => {
+                        rt.parked_for_retry = true
+                        return QueryResult { tag: "", columns: [], rows: [] }
+                    }
+                    .Acquired => fail map_engine_err(.LockNotAvailable { branch_id }),
+                }
+            }
+            fail map_engine_err(.LockNotAvailable { branch_id })
+        }
         EngineError.SerializationFailure => fail map_engine_err(.SerializationFailure),
         EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
         EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
+        SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
+            if sqlstate == "__PARK__" && rt.allow_retry_park {
+                rt.parked_for_retry = true
+                return QueryResult { tag: "", columns: [], rows: [] }
+            }
+            if sqlstate == "55P03" && rt.allow_retry_park && eng.branch_write_lock.contains(sess.branch_id) {
+                if eng.branch_write_lock.lookup(sess.branch_id) != sess.active_tx_id {
+                    match lock_park_branch_write(mut locks, sess.branch_id, sess.conn_idx, sess.pid) {
+                        .Deadlock => fail SqlError { sqlstate: "40P01", message: "deadlock detected", hint: "" },
+                        .Parked => {
+                            rt.parked_for_retry = true
+                            return QueryResult { tag: "", columns: [], rows: [] }
+                        }
+                        .Acquired => (),
+                    }
+                }
+            }
+            fail SqlError { sqlstate, message, hint, detail, table, column, constraint }
+        }
         _ => ?,
     }
+    if sess.tx_status == .Active {
+        if eng.branch_write_lock.lookup(sess.branch_id) is .Some(holder_tx) {
+            if sess.active_tx_id == .Some(holder_tx) {
+                lock_note_branch_write_holder(mut locks, sess.branch_id, sess.pid)
+            }
+        }
+    }
+    res
 }
 
 fn needs_no_implicit_tx(stmts: Vec<Stmt>) -> bool {
@@ -1470,9 +1743,12 @@ pub fn sql_exec_parsed_rt(
             _ => ?,
         }
         match res {
-            .Ok(r) => results.push(move r),
+            .Ok(r) => {
+                if rt.parked_for_retry { return results }
+                results.push(move r)
+            }
             .Err(se) => {
-                if rt.parked_on_lock {
+                if rt.parked_on_lock || rt.parked_for_retry {
                     fail se
                 }
                 if implicit_tx_id is .Some(tid) {

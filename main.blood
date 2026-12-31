@@ -27,6 +27,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
         let port: u16 = 5433u16
         let wal_path: str = "/tmp/vein.wal"
         let durability: DurabilityMode = .Sync
+        let log_errors: bool = false
         let i: u64 = 1u64
         while i < args.len() {
             let a: str = args[i].clone()
@@ -37,6 +38,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
             } else if a == "--wal" && i + 1u64 < args.len() {
                 wal_path = args[i + 1u64].clone()
                 i += 2u64
+            } else if a == "--log-errors" {
+                log_errors = true
+                i += 1u64
             } else if a == "--no-fsync" {
                 durability = .Ephemeral
                 i += 1u64
@@ -51,7 +55,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
             }
         }
         let srv_ok: bool = try {
-            serve_pgwire(port, wal_path, durability)?
+            serve_pgwire_opts(port, wal_path, durability, log_errors)?
             true
         } catch {
             EngineError.BranchExists { .. } => false,

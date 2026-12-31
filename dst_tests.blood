@@ -2558,3 +2558,92 @@ test "m5: INSERT AS alias ON CONFLICT, VALUES DEFAULT, array CHECK equality, sta
         assert query_result_cell_text(gq[0u64], 2u64, 0u64) == "5"
     }
 }
+
+test "m5p2: WITH/RECURSIVE/data-modifying CTEs, VALUES tables, to_jsonb(t.*), UPDATE FROM RETURNING, GROUP/ORDER alias, md5(string_agg), pg_stat_user_tables & hashtext" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m5p2_cte.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let s: SessionState = session_new()
+
+        let _ = sql_exec(mut eng, mut s, "CREATE TABLE accts (addr text PRIMARY KEY, bal bigint NOT NULL DEFAULT 0)")?
+        let _ = sql_exec(mut eng, mut s, "INSERT INTO accts VALUES ('a1', 100), ('a2', 200)")?
+
+        // 1. FROM (VALUES ...) AS v(...) LEFT JOIN + to_jsonb(t.*) (NULL on miss, JSON object on hit)
+        let tj_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT v.addr, to_jsonb(t.*) AS snap
+             FROM (VALUES ('a1'), ('missing')) AS v(addr)
+             LEFT JOIN accts t ON t.addr = v.addr
+             ORDER BY v.addr ASC",
+        )?
+        assert tj_q[0u64].rows.len() == 2u64
+        assert !query_result_is_null(tj_q[0u64], 0u64, 1u64)
+        assert query_result_is_null(tj_q[0u64], 1u64, 1u64)
+
+        // 2. UPDATE ... FROM (VALUES ...) AS v(...) RETURNING v.idx
+        let up_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "UPDATE accts AS t SET bal = t.bal + v.delta
+             FROM (VALUES (0, 'a1', 50), (1, 'a2', -25)) AS v(idx, addr, delta)
+             WHERE t.addr = v.addr
+             RETURNING v.idx AS idx, t.bal AS bal",
+        )?
+        assert up_q[0u64].rows.len() == 2u64
+
+        // 3. Data-modifying CTE: WITH vals AS (VALUES ...), ins AS (INSERT ... RETURNING ...) SELECT ...
+        let cte_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "WITH vals(addr, bal) AS (VALUES ('a3', 300), ('a4', 400)),
+                  ins AS (INSERT INTO accts (addr, bal) SELECT addr, bal FROM vals RETURNING addr, bal)
+             SELECT count(*), sum(bal) FROM ins",
+        )?
+        assert query_result_cell_text(cte_q[0u64], 0u64, 0u64) == "2"
+        assert query_result_cell_text(cte_q[0u64], 0u64, 1u64) == "700"
+
+        // 4. WITH RECURSIVE CTE
+        let rec_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "WITH RECURSIVE nums(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM nums WHERE n < 5
+             )
+             SELECT sum(n) FROM nums",
+        )?
+        assert query_result_cell_text(rec_q[0u64], 0u64, 0u64) == "15"
+
+        // 5. SELECT alias in GROUP BY / ORDER BY + md5(string_agg(...)) + pg_stat_user_tables + hashtext + width_bucket + ANALYZE
+        let _ = sql_exec(mut eng, mut s, "ANALYZE accts")?
+        let grp_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT substr(addr, 1, 1) AS grp, count(*) AS cnt, md5(string_agg(addr, ',' ORDER BY addr ASC)) AS digest
+             FROM accts
+             GROUP BY grp
+             ORDER BY grp ASC",
+        )?
+        assert grp_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(grp_q[0u64], 0u64, 1u64) == "4"
+        assert query_result_cell_text(grp_q[0u64], 0u64, 2u64).len() == 32u64
+
+        let st_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT n_live_tup FROM pg_stat_user_tables WHERE schemaname = 'public' AND relname = 'accts'",
+        )?
+        assert query_result_cell_text(st_q[0u64], 0u64, 0u64) == "4"
+
+        let fn_q: Vec<QueryResult> = sql_exec(
+            mut eng,
+            mut s,
+            "SELECT hashtext('vein'), width_bucket(5, 0, 10, 4)",
+        )?
+        assert !query_result_is_null(fn_q[0u64], 0u64, 0u64)
+        assert query_result_cell_text(fn_q[0u64], 0u64, 1u64) == "3"
+    }
+}

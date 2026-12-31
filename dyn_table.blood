@@ -343,7 +343,7 @@ pub fn eval_expr_ast(
 ) -> DynVal needs { std.sys.Random } fails { SqlError } {
     let node: ExprNode = arena.nodes[eid.idx.to_u64()]
     match node {
-        .Null | .DefaultVal => .Null,
+        .Null | .DefaultVal | .RowStar { .. } => .Null,
         .Bool(b) => .Bool(b),
         .Int(n) => .Int(n),
         .Float(s) => .Text(s.clone()),
@@ -2596,7 +2596,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins, from_subquery } => {
+        .Update { schema, table, alias, sets, where_expr, returning, multi_sets, from_schema, from_table, from_alias, from_joins, from_subquery, from_col_aliases } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let .Some(table_oid) = dyn_store_find_table(eng.dyn_store, vis_ref, schema, table) else {
                 fail SqlError { sqlstate: "42P01", message: "relation '$table' does not exist", hint: "" }
@@ -2645,6 +2645,8 @@ pub fn dyn_exec_stmt(
             let ops: Vec<WalOp> = []
             let updated_rows: Vec<Vec<DynVal>> = []
             let updated_old_rows: Vec<Vec<DynVal>> = []
+            let from_ret_rows: Vec<Vec<DynVal>> = []
+            let from_ret_cols: Vec<QueryColumn> = []
             let ncols: u64 = eng.dyn_store.schemas[sid].cols.len()
 
             // Materialize UPDATE ... FROM (SELECT ...) alias into a temporary table inside scratch_ref!
@@ -2664,9 +2666,14 @@ pub fn dyn_exec_stmt(
                 )?
                 let tmp_cols: Vec<DynColDef> = Vec.with_capacity(sub_res.columns.len())
                 for c in 0..sub_res.columns.len() {
+                    let cname: str = if c < from_col_aliases.len() {
+                        from_col_aliases[c].clone()
+                    } else {
+                        sub_res.columns[c].name.clone()
+                    }
                     tmp_cols.push(DynColDef {
                         attnum: (c + 1u64).to_u16(),
-                        name: sub_res.columns[c].name.clone(),
+                        name: cname,
                         type_oid: sub_res.columns[c].type_oid.to_u32(),
                         not_null: false,
                         is_pk: false,
@@ -2858,6 +2865,55 @@ pub fn dyn_exec_stmt(
                             let ret_row: Vec<DynVal> = Vec.with_capacity(ncols)
                             for c in 0..ncols { ret_row.push(dyn_val_clone(post_row[c])) }
                             let _ = dyn_store_update_row(mut eng.dyn_store, mut scratch_ref, table_oid, rid, move post_row)
+                            if returning.len() > 0u64 {
+                                let new_slot: u32 = match dyn_store_table_state(eng.dyn_store, scratch_ref, table_oid) {
+                                    .Some(ts_n) => dyn_tree_get_slot(eng.dyn_store.pages, ts_n.data_root, ts_n.data_height, rid),
+                                    .None => rslot,
+                                }
+                                let r_slots: Vec<u32> = Vec.with_capacity(1u64 + from_tuples[ti].len())
+                                r_slots.push(new_slot)
+                                for k in 0..from_tuples[ti].len() { r_slots.push(from_tuples[ti][k]) }
+                                let r_binds: Vec<JoinBinding> = Vec.with_capacity(all_binds.len())
+                                for bi in 0..all_binds.len() {
+                                    r_binds.push(JoinBinding {
+                                        alias: all_binds[bi].alias.clone(),
+                                        table_name: all_binds[bi].table_name.clone(),
+                                        schema_id: all_binds[bi].schema_id,
+                                        table_oid: all_binds[bi].table_oid,
+                                        ts: all_binds[bi].ts,
+                                    })
+                                }
+                                let rctx = EvalRowCtx {
+                                    bindings: move r_binds,
+                                    slots: move r_slots,
+                                    has_outer: false,
+                                    outer_bindings: [],
+                                    outer_slots: [],
+                                    has_excluded: false,
+                                    excluded_vals: [],
+                                    pid: sess.pid,
+                                    branch_name: sess.branch_name.clone(),
+                                    current_schema: sess.current_schema.clone(),
+                                    deadline_ns: sess.query_deadline_ns,
+                                }
+                                if from_ret_cols.len() == 0u64 {
+                                    from_ret_cols = describe_select_items_multi(eng.dyn_store, all_binds.view_of(), arena, returning.view_of())
+                                }
+                                let prow: Vec<DynVal> = []
+                                for ri in 0..returning.len() {
+                                    let it: SelectItem = returning[ri]
+                                    if it.is_star {
+                                        for c in 0..ncols {
+                                            if !eng.dyn_store.schemas[sid].cols[c].is_dropped {
+                                                prow.push(dyn_val_clone(ret_row[c]))
+                                            }
+                                        }
+                                    } else if it.expr is .Some(reid) {
+                                        prow.push(eval_expr_ctx(arena, reid, eng.dyn_store, scratch_ref, rctx, in_cache, now_us, mut uuid_nonce, params)?)
+                                    }
+                                }
+                                from_ret_rows.push(move prow)
+                            }
                             ops.push(.DynUpdate { table_oid, row_id: rid, diffs })
                             updated_rows.push(ret_row)
                             updated_old_rows.push(pre_row_f)
@@ -2957,6 +3013,12 @@ pub fn dyn_exec_stmt(
             }
             let tag: str = "UPDATE ${updated_rows.len()}"
             if returning.len() > 0u64 {
+                if eff_from_table.is_some() {
+                    if from_ret_cols.len() == 0u64 {
+                        from_ret_cols = describe_select_items_multi(eng.dyn_store, [bind], arena, returning.view_of())
+                    }
+                    return .Some(QueryResult { tag, columns: from_ret_cols, rows: from_ret_rows })
+                }
                 return .Some(project_select_items(
                     eng.dyn_store.schemas[sid],
                     arena,
@@ -3072,9 +3134,9 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, lock_mode, lock_wait, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, lock_mode, lock_wait, values_rows, .. } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
-            if from_subquery.is_none() && from_func.is_none() {
+            if from_subquery.is_none() && from_func.is_none() && values_rows.len() == 0u64 {
                 let .Some(tbl) = from_table else { return .None }
                 let sch: str = from_schema ?? "public"
                 if sch == "vein" && (tbl == "events" || tbl == "balance_rollup") { return .None }
@@ -3103,6 +3165,9 @@ pub fn dyn_exec_stmt(
             )
             plan.lock_mode = lock_mode
             plan.lock_wait = lock_wait
+            let vr_copy: Vec<Vec<ExprId>> = Vec.with_capacity(values_rows.len())
+            for r in 0..values_rows.len() { vr_copy.push(values_rows[r].slice(0u64, values_rows[r].len())) }
+            plan.values_rows = move vr_copy
             // If derived subquery references pg_catalog / information_schema, let sql.blood route through pg_catalog scratch!
             if plan_uses_pg_catalog(plan, arena) {
                 return .None
@@ -3129,6 +3194,7 @@ pub fn dyn_exec_stmt(
                 sess.branch_id,
                 sess.conn_idx,
                 sess.tx_status == .Active,
+                rt.allow_retry_park,
             )?
             return .Some(res)
         }

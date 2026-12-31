@@ -210,6 +210,7 @@ pub struct SubqueryPlan {
     pub from_col_aliases: Vec<str> = []
     pub lock_mode: RowLockMode = .None
     pub lock_wait: RowLockWait = .Wait
+    pub values_rows: Vec<Vec<ExprId>> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +233,7 @@ pub enum ExprNode {
     Str(str),
     Param(u32), // 1-based ($1 -> 1u32)
     Column { table: Option<str>, name: str },
+    RowStar { table: str },
     Unary { op: UnaryOp, expr: ExprId },
     Binary { op: BinOp, left: ExprId, right: ExprId },
     IsNull { expr: ExprId, negated: bool },
@@ -374,6 +376,13 @@ pub enum OnConflictAction {
 }
 
 @derive(std.Eq)
+pub struct CteDef {
+    pub name: str
+    pub col_aliases: Vec<str>
+    pub body_sql: str
+}
+
+@derive(std.Eq)
 pub enum Stmt {
     Empty,
     Begin { isolation: IsolationLevel },
@@ -422,6 +431,7 @@ pub enum Stmt {
     },
     AlterSchemaRename { old_name: str, new_name: str },
     CommentOn,
+    Analyze,
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
     DropBranch { name: str },
@@ -488,6 +498,7 @@ pub enum Stmt {
         from_alias: Option<str> = .None,
         from_joins: Vec<JoinClause> = [],
         from_subquery: Option<u32> = .None,
+        from_col_aliases: Vec<str> = [],
     },
     Delete {
         schema: str,
@@ -517,11 +528,17 @@ pub enum Stmt {
         from_col_aliases: Vec<str> = [],
         lock_mode: RowLockMode = .None,
         lock_wait: RowLockWait = .Wait,
+        values_rows: Vec<Vec<ExprId>> = [],
     },
     Explain {
         from_schema: Option<str>,
         from_table: Option<str>,
         where_expr: Option<ExprId>,
+    },
+    WithCte {
+        recursive: bool,
+        ctes: Vec<CteDef>,
+        main_sql: str,
     },
 }
 

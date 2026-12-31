@@ -578,6 +578,7 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_index"
         || lo == "pg_indexes"
         || lo == "pg_trigger"
+        || lo == "pg_stat_user_tables"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -1242,6 +1243,27 @@ pub fn build_pg_catalog_scratch(
                         ])
                         tg_oid += 1i64
                     }
+                }
+            }
+        } else if tname == "pg_stat_user_tables" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12110u32, "pg_stat_user_tables", [
+                vcol(1u16, "relid", 26u32),
+                vcol(2u16, "schemaname", 25u32),
+                vcol(3u16, "relname", 25u32),
+                vcol(4u16, "n_live_tup", 20u32),
+                vcol(5u16, "n_dead_tup", 20u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Int(ts.table_oid.to_i64()),
+                        .Text(sch.schema_name.clone()),
+                        .Text(sch.table_name.clone()),
+                        .Int(ts.live_rows.to_i64()),
+                        .Int(0i64),
+                    ])
                 }
             }
         } else if tname == "schemata" {
