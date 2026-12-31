@@ -9,6 +9,7 @@ pub enum EngineError {
     CannotDropMain,
     CapacityExceeded,
     LockNotAvailable { branch_id: u32 },
+    SerializationFailure,
     ActiveTransaction,
     WalFailure { err: WalError },
     PlanContractViolation { reason: str, remediation: str },
@@ -81,11 +82,20 @@ pub struct Branch {
     pub dyn_ref: CatalogRef
 }
 
+pub struct TxSavepoint {
+    pub name: str
+    pub dyn_ref: CatalogRef
+    pub wal_len: u64
+    pub has_writes: bool
+    pub staged_notifies_len: u64
+}
+
 pub struct TxOverlay {
     pub tx_id: u64
     pub branch_id: u32
     pub base_lsn: u64
     pub tx_now_us: i64
+    pub isolation: IsolationLevel
     pub has_writes: bool
     pub dyn_ref: CatalogRef
     pub touched_events: bool
@@ -95,6 +105,7 @@ pub struct TxOverlay {
     pub ivm_root: IvmRoot
     pub pending_deltas: Vec<ZDelta>
     pub wal_buf: Vec<WalRecord>
+    pub savepoints: Vec<TxSavepoint>
 }
 
 pub linear struct VeinEngine {
@@ -807,6 +818,15 @@ pub fn engine_tx_begin(
     branch_id: u32,
     tx_now_us: i64,
 ) -> u64 fails { EngineError } {
+    engine_tx_begin_iso(mut eng, branch_id, tx_now_us, .ReadCommitted)?
+}
+
+pub fn engine_tx_begin_iso(
+    mut eng: VeinEngine,
+    branch_id: u32,
+    tx_now_us: i64,
+    isolation: IsolationLevel,
+) -> u64 fails { EngineError } {
     let .Some(b) = eng.branches.remove(branch_id) else {
         fail .BranchNotFound { name: "branch#$branch_id" }
     }
@@ -824,6 +844,7 @@ pub fn engine_tx_begin(
         branch_id,
         base_lsn,
         tx_now_us: ts_us,
+        isolation,
         has_writes: false,
         dyn_ref: forked_dyn,
         touched_events: false,
@@ -833,9 +854,136 @@ pub fn engine_tx_begin(
         ivm_root: ivm_root_empty(),
         pending_deltas: [],
         wal_buf: [],
+        savepoints: [],
     }
     eng.active_txs.insert(tx_id, move overlay)
     tx_id
+}
+
+pub fn engine_tx_set_isolation(mut eng: VeinEngine, tx_id: u64, isolation: IsolationLevel) {
+    if eng.active_txs.remove(tx_id) is .Some(ov) {
+        ov.isolation = isolation
+        eng.active_txs.insert(tx_id, move ov)
+    }
+}
+
+/// PostgreSQL default READ COMMITTED: refresh the read snapshot at the start of
+/// every statement if no local writes have occurred yet (so a session waking from
+/// `pg_advisory_xact_lock` or `FOR UPDATE` immediately sees newly committed rows).
+pub fn engine_tx_refresh_read_snapshot(mut eng: VeinEngine, tx_id: u64) {
+    let .Some(ov_v) = eng.active_txs.get_view(tx_id) else { return }
+    if ov_v.isolation != .ReadCommitted || ov_v.has_writes { return }
+    let bid: u32 = ov_v.branch_id
+    let cur_base: u64 = ov_v.base_lsn
+    let .Some(b_v) = eng.branches.get_view(bid) else { return }
+    if b_v.head_lsn == cur_base { return }
+
+    let .Some(ov) = eng.active_txs.remove(tx_id) else { return }
+    if eng.branches.remove(bid) is .Some(b) {
+        dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+        ov.dyn_ref = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+        ov.base_lsn = b.head_lsn
+        eng.branches.insert(bid, move b)
+    }
+    eng.active_txs.insert(tx_id, move ov)
+}
+
+/// O(1) CoW `SAVEPOINT name` inside an active explicit transaction.
+pub fn engine_tx_savepoint(
+    mut eng: VeinEngine,
+    tx_id: u64,
+    name: str,
+    staged_notifies_len: u64,
+) fails { EngineError } {
+    let .Some(ov) = eng.active_txs.remove(tx_id) else {
+        fail .BranchNotFound { name: "tx#$tx_id" }
+    }
+    let sp_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut ov.dyn_ref)
+    let sp = TxSavepoint {
+        name: std.text.ascii_lower_str(name),
+        dyn_ref: sp_ref,
+        wal_len: ov.wal_buf.len(),
+        has_writes: ov.has_writes,
+        staged_notifies_len,
+    }
+    ov.savepoints.push(move sp)
+    eng.active_txs.insert(tx_id, move ov)
+}
+
+/// `ROLLBACK TO [SAVEPOINT] name`: restores the CoW overlay and truncates `wal_buf`
+/// back to the named savepoint (keeping the savepoint itself active per PG semantics).
+/// Returns `Some(staged_notifies_len)` on success, or `None` if savepoint does not exist.
+pub fn engine_tx_rollback_to_savepoint(
+    mut eng: VeinEngine,
+    tx_id: u64,
+    name: str,
+) -> Option<u64> {
+    let .Some(ov) = eng.active_txs.remove(tx_id) else { return .None }
+    let lo: str = std.text.ascii_lower_str(name)
+    let found_idx: Option<u64> = .None
+    let k: u64 = ov.savepoints.len()
+    while k > 0u64 {
+        k -= 1u64
+        if ov.savepoints[k].name == lo {
+            found_idx = .Some(k)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        eng.active_txs.insert(tx_id, move ov)
+        return .None
+    }
+    // Release any savepoints newer than `idx`
+    while ov.savepoints.len() > idx + 1u64 {
+        if (try ov.savepoints.pop()) is .Ok(newer) {
+            dyn_catalog_release(mut eng.dyn_store, newer.dyn_ref)
+        }
+    }
+    // Restore overlay from `ov.savepoints[idx]` (forking so the savepoint stays reusable!)
+    dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+    let sp_ref: CatalogRef = ov.savepoints[idx].dyn_ref
+    let restored: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut sp_ref)
+    ov.savepoints[idx].dyn_ref = sp_ref
+    ov.dyn_ref = restored
+    let target_wal: u64 = ov.savepoints[idx].wal_len
+    while ov.wal_buf.len() > target_wal {
+        let _ = try ov.wal_buf.pop()
+    }
+    let notif_len: u64 = ov.savepoints[idx].staged_notifies_len
+    eng.active_txs.insert(tx_id, move ov)
+    .Some(notif_len)
+}
+
+/// `RELEASE [SAVEPOINT] name`: drops the named savepoint and all newer savepoints.
+pub fn engine_tx_release_savepoint(mut eng: VeinEngine, tx_id: u64, name: str) -> bool {
+    let .Some(ov) = eng.active_txs.remove(tx_id) else { return false }
+    let lo: str = std.text.ascii_lower_str(name)
+    let found_idx: Option<u64> = .None
+    let k: u64 = ov.savepoints.len()
+    while k > 0u64 {
+        k -= 1u64
+        if ov.savepoints[k].name == lo {
+            found_idx = .Some(k)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        eng.active_txs.insert(tx_id, move ov)
+        return false
+    }
+    while ov.savepoints.len() > idx {
+        if (try ov.savepoints.pop()) is .Ok(sp) {
+            dyn_catalog_release(mut eng.dyn_store, sp.dyn_ref)
+        }
+    }
+    eng.active_txs.insert(tx_id, move ov)
+    true
+}
+
+fn release_tx_savepoints(mut ds: DynStore, sps: [TxSavepoint]) {
+    for i in 0..sps.len {
+        dyn_catalog_release(mut ds, sps[i].dyn_ref)
+    }
 }
 
 /// Returns the CatalogRef visible to `sess` (private TxOverlay if inside BEGIN, else committed branch).
@@ -868,6 +1016,11 @@ fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError
     }
     if eng.branches.remove(bid_u32) is .Some(b) {
         if b.head_lsn != base_lsn {
+            if mut_ov.isolation == .RepeatableRead {
+                eng.branches.insert(bid_u32, move b)
+                eng.active_txs.insert(tx_id, move mut_ov)
+                fail .SerializationFailure
+            }
             dyn_catalog_release(mut eng.dyn_store, mut_ov.dyn_ref)
             mut_ov.dyn_ref = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
             mut_ov.base_lsn = b.head_lsn
@@ -888,6 +1041,7 @@ pub fn engine_tx_commit(
     let .Some(ov) = eng.active_txs.remove(tx_id) else {
         return
     }
+    release_tx_savepoints(mut eng.dyn_store, ov.savepoints.view_of())
     if eng.branch_write_lock.lookup(ov.branch_id) is .Some(holder) {
         if holder == tx_id {
             let _ = eng.branch_write_lock.remove(ov.branch_id)
@@ -958,6 +1112,7 @@ pub fn engine_tx_rollback(mut eng: VeinEngine, tx_id: u64) {
     let .Some(ov) = eng.active_txs.remove(tx_id) else {
         return
     }
+    release_tx_savepoints(mut eng.dyn_store, ov.savepoints.view_of())
     if eng.branch_write_lock.lookup(ov.branch_id) is .Some(holder) {
         if holder == tx_id {
             let _ = eng.branch_write_lock.remove(ov.branch_id)

@@ -42,6 +42,7 @@ fn open_wal_for_sweep(path: str) -> Option<VeinEngine> needs { std.sys.Fs } fail
         EngineError.CannotDropMain => .None,
         EngineError.CapacityExceeded => .None,
         EngineError.LockNotAvailable { .. } => .None,
+        EngineError.SerializationFailure => .None,
         EngineError.ActiveTransaction => .None,
         EngineError.PlanContractViolation { .. } => .None,
         _ => ?,
@@ -2338,5 +2339,153 @@ test "m4b: PL/pgSQL DO blocks, triggers, NEW mutation, RAISE ERRCODE, WHEN, pg_n
             }
             assert guard3_err == "23514"
         }
+    }
+}
+
+test "m4c: READ COMMITTED fresh snapshot, REPEATABLE READ 40001, SERIALIZABLE 0A000, SAVEPOINT recovery, FOR UPDATE SKIP LOCKED/NOWAIT & DROP DATABASE WITH (FORCE)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m4c_iso.wal"
+        let eng: VeinEngine = engine_open(wal_path, true)?
+        defer { let _ = try engine_close(move eng) }
+        let locks: LockManager = lock_manager_new()
+        let s1: SessionState = session_new()
+        s1.pid = 101u32
+        s1.conn_idx = 0u32
+        let s2: SessionState = session_new()
+        s2.pid = 102u32
+        s2.conn_idx = 1u32
+
+        let _ = sql_exec(mut eng, mut s1, "CREATE TABLE jobs (id int PRIMARY KEY, status text NOT NULL, val int NOT NULL)")?
+        let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (1, 'pending', 10), (2, 'pending', 20), (3, 'pending', 30)")?
+
+        // 1. Default READ COMMITTED: s1 opens BEGIN, s2 commits a new row, s1 sees it immediately on next SELECT!
+        let _ = sql_exec(mut eng, mut s1, "BEGIN")?
+        let q1_before: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT count(*) FROM jobs")?
+        assert query_result_cell_text(q1_before[0u64], 0u64, 0u64) == "3"
+        let _ = sql_exec(mut eng, mut s2, "INSERT INTO jobs VALUES (4, 'pending', 40)")?
+        let q1_after: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT count(*) FROM jobs")?
+        assert query_result_cell_text(q1_after[0u64], 0u64, 0u64) == "4"
+        let _ = sql_exec(mut eng, mut s1, "COMMIT")?
+
+        // 2. REPEATABLE READ (SI): s1 holds BEGIN-time snapshot; concurrent commit by s2 stays invisible and triggers 40001 on s1 write!
+        let _ = sql_exec(mut eng, mut s1, "BEGIN ISOLATION LEVEL REPEATABLE READ")?
+        let rr_before: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT count(*) FROM jobs")?
+        assert query_result_cell_text(rr_before[0u64], 0u64, 0u64) == "4"
+        let _ = sql_exec(mut eng, mut s2, "INSERT INTO jobs VALUES (5, 'pending', 50)")?
+        let rr_still: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT count(*) FROM jobs")?
+        assert query_result_cell_text(rr_still[0u64], 0u64, 0u64) == "4"
+        let rr_err: str = try {
+            let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (6, 'pending', 60)")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert rr_err == "40001"
+        let _ = sql_exec(mut eng, mut s1, "ROLLBACK")?
+
+        // 3. Honest SERIALIZABLE policy: explicitly rejected with 0A000
+        let ser_err: str = try {
+            let _ = sql_exec(mut eng, mut s1, "BEGIN ISOLATION LEVEL SERIALIZABLE")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert ser_err == "0A000"
+
+        // 4. SAVEPOINT + ROLLBACK TO SAVEPOINT (including recovery from 23505 aborted tx!) + RELEASE SAVEPOINT
+        let _ = sql_exec(mut eng, mut s1, "BEGIN")?
+        let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (10, 'sp', 100)")?
+        let _ = sql_exec(mut eng, mut s1, "SAVEPOINT sp1")?
+        let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (11, 'sp', 110)")?
+        let dup_err: str = try {
+            let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (10, 'dup', 999)")?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert dup_err == "23505"
+        assert s1.tx_status == .Aborted
+        let _ = sql_exec(mut eng, mut s1, "ROLLBACK TO SAVEPOINT sp1")?
+        assert s1.tx_status == .Active
+        let sp_q: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT id FROM jobs WHERE status = 'sp' ORDER BY id ASC")?
+        assert sp_q[0u64].rows.len() == 1u64
+        assert query_result_cell_text(sp_q[0u64], 0u64, 0u64) == "10"
+        let _ = sql_exec(mut eng, mut s1, "INSERT INTO jobs VALUES (12, 'sp', 120)")?
+        let _ = sql_exec(mut eng, mut s1, "RELEASE SAVEPOINT sp1")?
+        let _ = sql_exec(mut eng, mut s1, "COMMIT")?
+        let sp_fin: Vec<QueryResult> = sql_exec(mut eng, mut s1, "SELECT id FROM jobs WHERE status = 'sp' ORDER BY id ASC")?
+        assert sp_fin[0u64].rows.len() == 2u64
+        assert query_result_cell_text(sp_fin[0u64], 1u64, 0u64) == "12"
+
+        // 5. FOR UPDATE SKIP LOCKED + FOR UPDATE NOWAIT + release on COMMIT
+        let rt1: ExecRuntime = exec_runtime_new()
+        let rt2: ExecRuntime = exec_runtime_new()
+        let a1: ExprArena = expr_arena_with_capacity(32u64)
+        let a2: ExprArena = expr_arena_with_capacity(32u64)
+        let _ = sql_exec_with_arena_rt(mut eng, mut s1, mut locks, [], "BEGIN", [], mut a1, false, mut rt1)?
+        let _ = sql_exec_with_arena_rt(mut eng, mut s2, mut locks, [], "BEGIN", [], mut a2, false, mut rt2)?
+
+        // s1 locks job id=1
+        let r1: Vec<QueryResult> = sql_exec_with_arena_rt(
+            mut eng, mut s1, mut locks, [],
+            "SELECT id FROM jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+            [], mut a1, false, mut rt1,
+        )?
+        assert r1[0u64].rows.len() == 1u64
+        assert query_result_cell_text(r1[0u64], 0u64, 0u64) == "1"
+
+        // s2 with SKIP LOCKED skips job id=1 and locks job id=2!
+        let r2: Vec<QueryResult> = sql_exec_with_arena_rt(
+            mut eng, mut s2, mut locks, [],
+            "SELECT id FROM jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+            [], mut a2, false, mut rt2,
+        )?
+        assert r2[0u64].rows.len() == 1u64
+        assert query_result_cell_text(r2[0u64], 0u64, 0u64) == "2"
+
+        // s2 with NOWAIT on job id=1 fails immediately with 55P03!
+        let nw_err: str = try {
+            let _ = sql_exec_with_arena_rt(
+                mut eng, mut s2, mut locks, [],
+                "SELECT id FROM jobs WHERE id = 1 FOR UPDATE NOWAIT",
+                [], mut a2, false, mut rt2,
+            )?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert nw_err == "55P03"
+
+        let _ = sql_exec_with_arena_rt(mut eng, mut s2, mut locks, [], "ROLLBACK", [], mut a2, false, mut rt2)?
+        let _ = sql_exec_with_arena_rt(mut eng, mut s1, mut locks, [], "COMMIT", [], mut a1, false, mut rt1)?
+
+        // 6. DROP DATABASE without FORCE rejects active other session (55006); WITH (FORCE) succeeds & sets rt.force_drop_branch!
+        let _ = sql_exec(mut eng, mut s1, "CREATE DATABASE scratch_m4c TEMPLATE main")?
+        let sc_bid: u32 = engine_resolve_branch(eng, "scratch_m4c")?
+        let active_snaps: Vec<ActiveSessionSnap> = [ActiveSessionSnap {
+            branch_id: sc_bid,
+            datname: "scratch_m4c",
+            pid: s2.pid,
+            application_name: "worker",
+            state: "idle",
+            query: "",
+        }]
+        let rt_drop: ExecRuntime = exec_runtime_new()
+        let ad: ExprArena = expr_arena_with_capacity(16u64)
+        let in_use_err: str = try {
+            let _ = sql_exec_with_arena_rt(mut eng, mut s1, mut locks, active_snaps.view_of(), "DROP DATABASE scratch_m4c", [], mut ad, false, mut rt_drop)?
+            ""
+        } catch {
+            SqlError { sqlstate, .. } => sqlstate,
+            _ => ?,
+        }
+        assert in_use_err == "55006"
+
+        let _ = sql_exec_with_arena_rt(mut eng, mut s1, mut locks, active_snaps.view_of(), "DROP DATABASE scratch_m4c WITH (FORCE)", [], mut ad, false, mut rt_drop)?
+        assert rt_drop.force_drop_branch == .Some(sc_bid)
     }
 }

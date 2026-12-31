@@ -1493,16 +1493,25 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Empty
     }
 
-    // Transactions
+    // Transactions & Savepoints
     if p_eat_kw(mut p, "begin") {
         let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
-        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-        return .Begin
+        let iso: IsolationLevel = p_parse_tx_isolation(mut p)?
+        return .Begin { isolation: iso }
     }
     if p_is_kw(p, "start") && p_is_kw_at(p, 1u64, "transaction") {
         p.pos += 2u64
-        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-        return .Begin
+        let iso: IsolationLevel = p_parse_tx_isolation(mut p)?
+        return .Begin { isolation: iso }
+    }
+    if p_eat_kw(mut p, "savepoint") {
+        let name: str = p_expect_ident(mut p)?
+        return .Savepoint { name }
+    }
+    if p_eat_kw(mut p, "release") {
+        let _ = p_eat_kw(mut p, "savepoint")
+        let name: str = p_expect_ident(mut p)?
+        return .ReleaseSavepoint { name }
     }
     if p_eat_kw(mut p, "commit") || p_eat_kw(mut p, "end") {
         let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
@@ -1510,11 +1519,20 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
     }
     if p_eat_kw(mut p, "rollback") || p_eat_kw(mut p, "abort") {
         let _ = p_eat_kw(mut p, "transaction") || p_eat_kw(mut p, "work")
+        if p_eat_kw(mut p, "to") {
+            let _ = p_eat_kw(mut p, "savepoint")
+            let name: str = p_expect_ident(mut p)?
+            return .RollbackToSavepoint { name }
+        }
         return .Rollback
     }
 
-    // Session GUCs / LISTEN / UNLISTEN / NOTIFY / DEALLOCATE / DISCARD
+    // Session GUCs / SET TRANSACTION / LISTEN / UNLISTEN / NOTIFY / DEALLOCATE / DISCARD
     if p_eat_kw(mut p, "set") {
+        if p_eat_kw(mut p, "transaction") {
+            let iso: IsolationLevel = p_parse_tx_isolation(mut p)?
+            return .SetTransaction { isolation: iso }
+        }
         let local: bool = p_eat_kw(mut p, "local")
         if !local { let _ = p_eat_kw(mut p, "session") }
         let name: str = if p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent {
@@ -2001,8 +2019,15 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
             let name: str = p_expect_ident(mut p)?
-            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-            return .DropDatabase { name, if_exists }
+            let force: bool = false
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "force") {
+                    force = true
+                } else {
+                    p.pos += 1u64
+                }
+            }
+            return .DropDatabase { name, if_exists, force }
         }
         if p_eat_kw(mut p, "table") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
@@ -2359,10 +2384,38 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             from_func: plan.from_func,
             from_with_ordinality: plan.from_with_ordinality,
             from_col_aliases: plan.from_col_aliases,
+            lock_mode: plan.lock_mode,
+            lock_wait: plan.lock_wait,
         }
     }
 
     fail syn_err("unsupported SQL statement")
+}
+
+fn p_parse_tx_isolation(mut p: Parser) -> IsolationLevel fails { SqlError } {
+    let iso: IsolationLevel = .ReadCommitted
+    while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+        if p_eat_kw(mut p, "isolation") {
+            p_expect_kw(mut p, "level")?
+            if p_eat_kw(mut p, "read") {
+                if p_eat_kw(mut p, "committed") || p_eat_kw(mut p, "uncommitted") {
+                    iso = .ReadCommitted
+                } else {
+                    fail syn_err("expected COMMITTED or UNCOMMITTED after READ")
+                }
+            } else if p_eat_kw(mut p, "repeatable") {
+                p_expect_kw(mut p, "read")?
+                iso = .RepeatableRead
+            } else if p_eat_kw(mut p, "serializable") {
+                iso = .Serializable
+            } else {
+                fail syn_err("unsupported isolation level")
+            }
+        } else {
+            p.pos += 1u64
+        }
+    }
+    iso
 }
 
 fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails { SqlError } {
@@ -2538,13 +2591,40 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
     }
     let limit: Option<ExprId> = .None
     let offset: Option<ExprId> = .None
-    while p_is_kw(p, "limit") || p_is_kw(p, "offset") {
+    let lock_mode: RowLockMode = .None
+    let lock_wait: RowLockWait = .Wait
+    while p_is_kw(p, "limit") || p_is_kw(p, "offset") || p_is_kw(p, "for") {
         if p_eat_kw(mut p, "limit") {
             if !p_eat_kw(mut p, "all") {
                 limit = .Some(p_parse_expr(mut p, mut arena)?)
             }
         } else if p_eat_kw(mut p, "offset") {
             offset = .Some(p_parse_expr(mut p, mut arena)?)
+        } else if p_eat_kw(mut p, "for") {
+            if p_is_kw(p, "no") && p_is_kw_at(p, 1u64, "key") {
+                p.pos += 2u64
+            } else {
+                let _ = p_eat_kw(mut p, "key")
+            }
+            if p_eat_kw(mut p, "update") {
+                lock_mode = .ForUpdate
+            } else if p_eat_kw(mut p, "share") {
+                lock_mode = .ForShare
+            } else {
+                fail syn_err("expected UPDATE or SHARE after FOR")
+            }
+            if p_eat_kw(mut p, "of") {
+                while true {
+                    let _ = p_expect_ident(mut p)?
+                    if !p_eat_kind(mut p, .Comma) { break }
+                }
+            }
+            if p_eat_kw(mut p, "nowait") {
+                lock_wait = .NoWait
+            } else if p_is_kw(p, "skip") && p_is_kw_at(p, 1u64, "locked") {
+                p.pos += 2u64
+                lock_wait = .SkipLocked
+            }
         }
     }
     SubqueryPlan {
@@ -2565,6 +2645,8 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
         from_func,
         from_with_ordinality,
         from_col_aliases,
+        lock_mode,
+        lock_wait,
     }
 }
 

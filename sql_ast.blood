@@ -168,6 +168,27 @@ pub struct OrderItem {
 }
 
 /// Flat non-recursive SELECT plan stored inside `ExprArena.subqueries`.
+@derive(Copy, std.Eq)
+pub enum IsolationLevel {
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+@derive(Copy, std.Eq)
+pub enum RowLockMode {
+    None,
+    ForUpdate,
+    ForShare,
+}
+
+@derive(Copy, std.Eq)
+pub enum RowLockWait {
+    Wait,
+    NoWait,
+    SkipLocked,
+}
+
 @derive(std.Eq)
 pub struct SubqueryPlan {
     pub items: Vec<SelectItem>
@@ -187,6 +208,8 @@ pub struct SubqueryPlan {
     pub from_func: Option<ExprId> = .None
     pub from_with_ordinality: bool = false
     pub from_col_aliases: Vec<str> = []
+    pub lock_mode: RowLockMode = .None
+    pub lock_wait: RowLockWait = .Wait
 }
 
 // ---------------------------------------------------------------------------
@@ -352,9 +375,13 @@ pub enum OnConflictAction {
 @derive(std.Eq)
 pub enum Stmt {
     Empty,
-    Begin,
+    Begin { isolation: IsolationLevel },
+    SetTransaction { isolation: IsolationLevel },
     Commit,
     Rollback,
+    Savepoint { name: str },
+    RollbackToSavepoint { name: str },
+    ReleaseSavepoint { name: str },
     SetGuc { local: bool, name: str, val: str },
     Deallocate,
     Discard,
@@ -398,7 +425,7 @@ pub enum Stmt {
     UseBranch { name: str },
     DropBranch { name: str },
     CreateDatabase { name: str, template: Option<str> },
-    DropDatabase { name: str, if_exists: bool },
+    DropDatabase { name: str, if_exists: bool, force: bool = false },
     ShowBranches,
     ShowStats,
     ShowGuc { name: str },
@@ -486,6 +513,8 @@ pub enum Stmt {
         from_func: Option<ExprId> = .None,
         from_with_ordinality: bool = false,
         from_col_aliases: Vec<str> = [],
+        lock_mode: RowLockMode = .None,
+        lock_wait: RowLockWait = .Wait,
     },
     Explain {
         from_schema: Option<str>,

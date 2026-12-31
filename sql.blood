@@ -72,6 +72,7 @@ pub struct ExecRuntime {
     pub woken_conns: Vec<u32>
     pub emitted_notifies: Vec<PendingNotify>
     pub applied_listen_ops: Vec<ListenOp>
+    pub force_drop_branch: Option<u32> = .None
 }
 
 pub fn exec_runtime_new() -> ExecRuntime {
@@ -147,6 +148,11 @@ pub fn map_engine_err(e: EngineError) -> SqlError {
             sqlstate: "55P03",
             message: "could not obtain write lock on branch #$branch_id (concurrent transaction in progress)",
             hint: "retry after the other transaction commits or rolls back",
+        },
+        .SerializationFailure => SqlError {
+            sqlstate: "40001",
+            message: "could not serialize access due to concurrent update",
+            hint: "retry the REPEATABLE READ transaction",
         },
         .ActiveTransaction => SqlError {
             sqlstate: "25001",
@@ -756,6 +762,7 @@ fn exec_constant_select(
                         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
                         EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
                         EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+                        EngineError.SerializationFailure => fail map_engine_err(.SerializationFailure),
                         EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
                         EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
                         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
@@ -795,6 +802,7 @@ fn exec_constant_select(
                         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
                         EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
                         EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+                        EngineError.SerializationFailure => fail map_engine_err(.SerializationFailure),
                         EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
                         EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
                         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
@@ -873,6 +881,19 @@ fn exec_single_stmt_raw(
                 tx_finish_rollback_side_effects(mut sess, mut locks, mut rt)
                 return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
             }
+            .RollbackToSavepoint { name } => {
+                if sess.active_tx_id is .Some(tid) {
+                    if engine_tx_rollback_to_savepoint(mut eng, tid, name) is .Some(nlen) {
+                        while sess.staged_notifies.len() > nlen {
+                            let _ = try sess.staged_notifies.pop()
+                        }
+                        sess.tx_status = .Active
+                        return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
+                    }
+                    fail SqlError { sqlstate: "3B001", message: "savepoint \"$name\" does not exist", hint: "" }
+                }
+                fail SqlError { sqlstate: "25P01", message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", hint: "" }
+            }
             _ => fail SqlError {
                 sqlstate: "25P02",
                 message: "current transaction is aborted, commands ignored until end of transaction block",
@@ -881,18 +902,83 @@ fn exec_single_stmt_raw(
         }
     }
 
+    // PostgreSQL default READ COMMITTED: refresh read snapshot at start of every statement
+    if sess.tx_status == .Active {
+        if sess.active_tx_id is .Some(tid) {
+            match stmt {
+                .Commit | .Rollback | .Savepoint { .. } | .RollbackToSavepoint { .. } | .ReleaseSavepoint { .. } | .SetTransaction { .. } => (),
+                _ => engine_tx_refresh_read_snapshot(mut eng, tid),
+            }
+        }
+    }
+
     match stmt {
-        .Begin => {
+        .Begin { isolation } => {
+            if isolation == .Serializable {
+                fail SqlError {
+                    sqlstate: "0A000",
+                    message: "SERIALIZABLE isolation level is not yet supported by vein",
+                    hint: "use READ COMMITTED (default) or REPEATABLE READ",
+                }
+            }
             if sess.tx_status == .Active {
                 return QueryResult { tag: "BEGIN", columns: [], rows: [] }
             }
             ensure_session_branch(eng, mut sess)?
             let now_us: i64 = engine_alloc_now_us(mut eng)
-            let tid: u64 = engine_tx_begin(mut eng, sess.branch_id, now_us)?
+            let tid: u64 = engine_tx_begin_iso(mut eng, sess.branch_id, now_us, isolation)?
             sess.tx_status = .Active
             sess.active_tx_id = .Some(tid)
             sess.tx_now_us = now_us
             return QueryResult { tag: "BEGIN", columns: [], rows: [] }
+        }
+        .SetTransaction { isolation } => {
+            if isolation == .Serializable {
+                fail SqlError {
+                    sqlstate: "0A000",
+                    message: "SERIALIZABLE isolation level is not yet supported by vein",
+                    hint: "use READ COMMITTED (default) or REPEATABLE READ",
+                }
+            }
+            if sess.active_tx_id is .Some(tid) {
+                engine_tx_set_isolation(mut eng, tid, isolation)
+            }
+            return QueryResult { tag: "SET", columns: [], rows: [] }
+        }
+        .Savepoint { name } => {
+            if sess.tx_status != .Active {
+                fail SqlError { sqlstate: "25P01", message: "SAVEPOINT can only be used in transaction blocks", hint: "" }
+            }
+            if sess.active_tx_id is .Some(tid) {
+                engine_tx_savepoint(mut eng, tid, name, sess.staged_notifies.len())?
+            }
+            return QueryResult { tag: "SAVEPOINT", columns: [], rows: [] }
+        }
+        .RollbackToSavepoint { name } => {
+            if sess.tx_status != .Active {
+                fail SqlError { sqlstate: "25P01", message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", hint: "" }
+            }
+            if sess.active_tx_id is .Some(tid) {
+                if engine_tx_rollback_to_savepoint(mut eng, tid, name) is .Some(nlen) {
+                    while sess.staged_notifies.len() > nlen {
+                        let _ = try sess.staged_notifies.pop()
+                    }
+                    return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
+                }
+                fail SqlError { sqlstate: "3B001", message: "savepoint \"$name\" does not exist", hint: "" }
+            }
+            return QueryResult { tag: "ROLLBACK", columns: [], rows: [] }
+        }
+        .ReleaseSavepoint { name } => {
+            if sess.tx_status != .Active {
+                fail SqlError { sqlstate: "25P01", message: "RELEASE SAVEPOINT can only be used in transaction blocks", hint: "" }
+            }
+            if sess.active_tx_id is .Some(tid) {
+                if !engine_tx_release_savepoint(mut eng, tid, name) {
+                    fail SqlError { sqlstate: "3B001", message: "savepoint \"$name\" does not exist", hint: "" }
+                }
+            }
+            return QueryResult { tag: "RELEASE", columns: [], rows: [] }
         }
         .Commit => {
             if sess.active_tx_id is .Some(tid) {
@@ -1145,7 +1231,7 @@ fn exec_single_stmt_raw(
                 rows: [[.Text(j)]],
             }
         }
-        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, contract, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, .. } => {
             let plan: SubqueryPlan = make_select_plan_from_stmt(
                 items,
                 from_schema,
@@ -1303,6 +1389,7 @@ fn exec_single_stmt(
         EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
         EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
         EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+        EngineError.SerializationFailure => fail map_engine_err(.SerializationFailure),
         EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
         EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
@@ -1313,7 +1400,7 @@ fn exec_single_stmt(
 fn needs_no_implicit_tx(stmts: Vec<Stmt>) -> bool {
     for i in 0..stmts.len() {
         match stmts[i] {
-            .Begin | .Commit | .Rollback | .CreateDatabase { .. } | .DropDatabase { .. } | .CreateBranch { .. } | .DropBranch { .. } | .UseBranch { .. } => {
+            .Begin { .. } | .Commit | .Rollback | .CreateDatabase { .. } | .DropDatabase { .. } | .CreateBranch { .. } | .DropBranch { .. } | .UseBranch { .. } => {
                 return true
             }
             _ => (),
@@ -1401,6 +1488,7 @@ pub fn sql_exec_parsed_rt(
             EngineError.CannotDropMain => fail map_engine_err(.CannotDropMain),
             EngineError.CapacityExceeded => fail map_engine_err(.CapacityExceeded),
             EngineError.LockNotAvailable { branch_id } => fail map_engine_err(.LockNotAvailable { branch_id }),
+            EngineError.SerializationFailure => fail map_engine_err(.SerializationFailure),
             EngineError.ActiveTransaction => fail map_engine_err(.ActiveTransaction),
             EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
             EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),

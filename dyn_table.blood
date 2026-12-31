@@ -1424,9 +1424,28 @@ pub fn dyn_exec_stmt(
             let _ = engine_create_branch(mut eng, name, parent)?
             return .Some(QueryResult { tag: "CREATE DATABASE", columns: [], rows: [] })
         }
-        .DropDatabase { name, if_exists } => {
+        .DropDatabase { name, if_exists, force } => {
             if sess.tx_status == .Active {
                 fail SqlError { sqlstate: "25001", message: "DROP DATABASE cannot run inside a transaction block", hint: "" }
+            }
+            let target_bid: Option<u32> = try engine_resolve_branch(eng, name)
+            if target_bid is .Some(bid) {
+                let has_other_sessions: bool = for si in 0..sessions.len {
+                    if sessions[si].branch_id == bid && sessions[si].pid != sess.pid {
+                        break true
+                    }
+                } else { false }
+                if has_other_sessions {
+                    if force {
+                        rt.force_drop_branch = .Some(bid)
+                    } else {
+                        fail SqlError {
+                            sqlstate: "55006",
+                            message: "database \"$name\" is being accessed by other users",
+                            hint: "use DROP DATABASE ... WITH (FORCE) to terminate other sessions",
+                        }
+                    }
+                }
             }
             if if_exists {
                 let _dropped: bool = try {
@@ -3020,7 +3039,7 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag, columns: [], rows: [] })
         }
-        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, .. } => {
+        .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, lock_mode, lock_wait, .. } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             if from_subquery.is_none() && from_func.is_none() {
                 let .Some(tbl) = from_table else { return .None }
@@ -3049,6 +3068,8 @@ pub fn dyn_exec_stmt(
                 from_with_ordinality,
                 from_col_aliases.view_of(),
             )
+            plan.lock_mode = lock_mode
+            plan.lock_wait = lock_wait
             // If derived subquery references pg_catalog / information_schema, let sql.blood route through pg_catalog scratch!
             if plan_uses_pg_catalog(plan, arena) {
                 return .None
@@ -3059,7 +3080,7 @@ pub fn dyn_exec_stmt(
                 current_schema: sess.current_schema.clone(),
                 deadline_ns: sess.query_deadline_ns,
             }
-            let res: QueryResult = exec_subquery_plan(
+            let res: QueryResult = exec_subquery_plan_locked(
                 eng.dyn_store,
                 vis_ref,
                 plan,
@@ -3071,6 +3092,10 @@ pub fn dyn_exec_stmt(
                 mut uuid_nonce,
                 params,
                 si,
+                mut locks,
+                sess.branch_id,
+                sess.conn_idx,
+                sess.tx_status == .Active,
             )?
             return .Some(res)
         }

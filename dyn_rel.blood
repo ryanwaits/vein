@@ -2660,6 +2660,30 @@ pub fn exec_subquery_plan(
     params: Vec<DynVal>,
     sess_info: EvalSessionInfo,
 ) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
+    let dummy_locks: LockManager = lock_manager_new()
+    exec_subquery_plan_locked(
+        ds, vis_ref, plan, arena, has_outer, outer_bindings, outer_slots,
+        now_us, mut uuid_nonce, params, sess_info, mut dummy_locks, 0u32, 0u32, false,
+    )?
+}
+
+pub fn exec_subquery_plan_locked(
+    ds: DynStore,
+    vis_ref: CatalogRef,
+    plan: SubqueryPlan,
+    arena: ExprArena,
+    has_outer: bool,
+    outer_bindings: [JoinBinding],
+    outer_slots: [u32],
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynVal>,
+    sess_info: EvalSessionInfo,
+    mut locks: LockManager,
+    branch_id: u32,
+    conn_idx: u32,
+    in_tx: bool,
+) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     // 1. Expression-only SELECT (no FROM table, no FROM subquery, no FROM func)
     if plan.from_table.is_none() && plan.from_subquery.is_none() && plan.from_func.is_none() {
         let cols: Vec<QueryColumn> = []
@@ -3577,6 +3601,39 @@ pub fn exec_subquery_plan(
     for k in loop_start..row_order.len() {
         if out_rows.len() >= limit_n { break }
         let r_idx: u64 = row_order[k]
+        // M4c Row-level locking: FOR UPDATE / FOR SHARE [NOWAIT | SKIP LOCKED]
+        if in_tx && plan.lock_mode != .None && bindings.len() > 0u64 && bindings[0u64].table_oid != 0u32 && joined[r_idx].slots.len() > 0u64 {
+            let rkey = RowLockKey {
+                branch_id,
+                table_oid: bindings[0u64].table_oid,
+                row_id: joined[r_idx].slots[0u64].to_u64(),
+            }
+            let is_ex: bool = plan.lock_mode == .ForUpdate
+            if !lock_try_acquire_row(mut locks, rkey, sess_info.pid, conn_idx, is_ex) {
+                match plan.lock_wait {
+                    .SkipLocked => continue,
+                    .NoWait => fail SqlError {
+                        sqlstate: "55P03",
+                        message: "could not obtain lock on row in relation",
+                        hint: "",
+                    },
+                    .Wait => {
+                        if lock_would_deadlock(locks, sess_info.pid, .Row(rkey)) {
+                            fail SqlError {
+                                sqlstate: "40P01",
+                                message: "deadlock detected",
+                                hint: "",
+                            }
+                        }
+                        fail SqlError {
+                            sqlstate: "55P03",
+                            message: "could not obtain lock on row (held by another transaction)",
+                            hint: "use NOWAIT, SKIP LOCKED, or retry after the holding transaction commits",
+                        }
+                    }
+                }
+            }
+        }
         let ctx: EvalRowCtx = eval_ctx_with_session(
             clone_bindings(bindings.view_of()),
             joined[r_idx].slots.slice(0u64, joined[r_idx].slots.len()),

@@ -883,6 +883,28 @@ fn reactor_apply_rt_effects(
             reactor_wake_conn(mut r, wc)
         }
     }
+    // M4c: DROP DATABASE ... WITH (FORCE) terminates all other sessions attached to that branch
+    if rt.force_drop_branch is .Some(drop_bid) {
+        let n_conns: u64 = r.conns.len()
+        for j in 0..n_conns {
+            if j == c.conn_idx.to_u64() { continue }
+            let slot: Option<Conn> = std.mem.replace(mut r.conns[j], .None)
+            let .Some(oc) = move slot else { continue }
+            if oc.sess.branch_id == drop_bid {
+                if oc.sess.active_tx_id is .Some(tid) {
+                    engine_tx_rollback(mut r.eng, tid)
+                    oc.sess.active_tx_id = .None
+                }
+                oc.sess.tx_status = .Idle
+                let _ = lock_release_xact(mut r.locks, oc.sess.pid)
+                let _ = lock_unlock_all_session(mut r.locks, oc.sess.pid)
+                write_error(mut oc.tx_buf, "57P01", "terminating connection due to administrator command", "")
+                oc.close_after_flush = true
+                sync_conn_poll_interest(mut r.poller, mut oc)
+            }
+            reactor_put_slot(mut r, j, .Some(move oc))
+        }
+    }
 }
 
 fn reactor_cleanup_conn(mut r: PgReactor, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -1641,6 +1663,7 @@ pub fn reactor_step(
         EngineError.CannotDropMain => false,
         EngineError.CapacityExceeded => false,
         EngineError.LockNotAvailable { .. } => false,
+        EngineError.SerializationFailure => false,
         EngineError.ActiveTransaction => false,
         EngineError.PlanContractViolation { .. } => false,
         std.sys.IoError { .. } => false,

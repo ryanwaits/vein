@@ -47,10 +47,27 @@ pub struct AdvisoryLockEntry {
     pub waiters: Vec<LockWaiter>
 }
 
+@derive(Copy, std.Eq, std.Hash)
+pub struct RowLockKey {
+    pub branch_id: u32
+    pub table_oid: u32
+    pub row_id: u64
+}
+
+pub struct RowLockEntry {
+    pub key: RowLockKey
+    pub holder_pid: u32
+    pub holder_conn: u32
+    pub is_exclusive: bool
+    pub shared_pids: Vec<u32>
+    pub waiters: Vec<LockWaiter>
+}
+
 @derive(Copy, std.Eq)
 pub enum WaitTarget {
     Advisory(AdvisoryLockKey),
     BranchWrite(u32),
+    Row(RowLockKey),
 }
 
 @derive(Copy, std.Eq)
@@ -74,6 +91,7 @@ pub struct PgLockRow {
 
 pub struct LockManager {
     pub locks: Map<AdvisoryLockKey, AdvisoryLockEntry>
+    pub row_locks: Map<RowLockKey, RowLockEntry>
     pub waiting_on: Map<u32, WaitTarget>        // waiter_pid -> target
     pub branch_holders: Map<u32, u32>           // branch_id -> holder_pid
     pub branch_waiters: Map<u32, Vec<(u32, u32)>> // branch_id -> [(conn_idx, pid)]
@@ -82,6 +100,7 @@ pub struct LockManager {
 pub fn lock_manager_new() -> LockManager {
     LockManager {
         locks: Map.new(),
+        row_locks: Map.new(),
         waiting_on: Map.new(),
         branch_holders: Map.new(),
         branch_waiters: Map.new(),
@@ -95,6 +114,10 @@ fn wait_target_holder_pid(lm: LockManager, target: WaitTarget) -> u32 {
             .None => 0u32,
         },
         .BranchWrite(bid) => lm.branch_holders.lookup(bid) ?? 0u32,
+        .Row(rk) => match lm.row_locks.get_view(rk) {
+            .Some(e) => e.holder_pid,
+            .None => 0u32,
+        },
     }
 }
 
@@ -289,7 +312,140 @@ pub fn lock_release_xact(mut lm: LockManager, pid: u32) -> Vec<u32> {
             })
         }
     }
+    // Also release all transaction-scoped row locks held by `pid`
+    let rkeys: Vec<RowLockKey> = lm.row_locks.keys_view().to_vec()
+    for i in 0..rkeys.len() {
+        let rk: RowLockKey = rkeys[i]
+        let .Some(re) = lm.row_locks.remove(rk) else { continue }
+        let kept_shared: Vec<u32> = Vec.with_capacity(re.shared_pids.len())
+        for j in 0..re.shared_pids.len() {
+            if re.shared_pids[j] != pid { kept_shared.push(re.shared_pids[j]) }
+        }
+        let was_primary: bool = re.holder_pid == pid
+        if !was_primary && kept_shared.len() == re.shared_pids.len() {
+            lm.row_locks.insert(rk, move re)
+            continue
+        }
+        if !was_primary && kept_shared.len() > 0u64 {
+            lm.row_locks.insert(rk, RowLockEntry {
+                key: rk,
+                holder_pid: re.holder_pid,
+                holder_conn: re.holder_conn,
+                is_exclusive: re.is_exclusive,
+                shared_pids: move kept_shared,
+                waiters: re.waiters,
+            })
+            continue
+        }
+        if was_primary && kept_shared.len() > 0u64 {
+            let new_h: u32 = kept_shared[0u64]
+            lm.row_locks.insert(rk, RowLockEntry {
+                key: rk,
+                holder_pid: new_h,
+                holder_conn: re.holder_conn,
+                is_exclusive: false,
+                shared_pids: move kept_shared,
+                waiters: re.waiters,
+            })
+            continue
+        }
+        // No holders remain: wake all parked waiters so they re-try on fresh READ COMMITTED snapshot
+        for w in 0..re.waiters.len() {
+            let _ = lm.waiting_on.remove(re.waiters[w].pid)
+            woken.push(re.waiters[w].conn_idx)
+        }
+    }
     woken
+}
+
+/// Non-blocking row lock attempt (for `NOWAIT` / `SKIP LOCKED`).
+pub fn lock_try_acquire_row(
+    mut lm: LockManager,
+    key: RowLockKey,
+    pid: u32,
+    conn_idx: u32,
+    is_exclusive: bool,
+) -> bool {
+    match lm.row_locks.remove(key) {
+        .None => {
+            let sp: Vec<u32> = if is_exclusive { [] } else { [pid] }
+            lm.row_locks.insert(key, RowLockEntry {
+                key,
+                holder_pid: pid,
+                holder_conn: conn_idx,
+                is_exclusive,
+                shared_pids: move sp,
+                waiters: [],
+            })
+            true
+        }
+        .Some(entry) => {
+            // Re-entrant by same pid
+            if entry.holder_pid == pid && (entry.is_exclusive || !is_exclusive || entry.shared_pids.len() <= 1u64) {
+                let next_ex: bool = entry.is_exclusive || is_exclusive
+                let next_sp: Vec<u32> = if next_ex { [] } else { entry.shared_pids }
+                lm.row_locks.insert(key, RowLockEntry {
+                    key,
+                    holder_pid: pid,
+                    holder_conn: conn_idx,
+                    is_exclusive: next_ex,
+                    shared_pids: move next_sp,
+                    waiters: entry.waiters,
+                })
+                return true
+            }
+            // Compatible shared lock
+            if !is_exclusive && !entry.is_exclusive {
+                let has_me: bool = for j in 0..entry.shared_pids.len() {
+                    if entry.shared_pids[j] == pid { break true }
+                } else { false }
+                let sp: Vec<u32> = entry.shared_pids
+                if !has_me { sp.push(pid) }
+                lm.row_locks.insert(key, RowLockEntry {
+                    key,
+                    holder_pid: entry.holder_pid,
+                    holder_conn: entry.holder_conn,
+                    is_exclusive: false,
+                    shared_pids: move sp,
+                    waiters: entry.waiters,
+                })
+                return true
+            }
+            lm.row_locks.insert(key, move entry)
+            false
+        }
+    }
+}
+
+/// Blocking row lock attempt (for `FOR UPDATE` / `FOR SHARE` default wait mode) with wait-for deadlock check.
+pub fn lock_acquire_row(
+    mut lm: LockManager,
+    key: RowLockKey,
+    pid: u32,
+    conn_idx: u32,
+    is_exclusive: bool,
+) -> LockAcquireOutcome {
+    if lock_try_acquire_row(mut lm, key, pid, conn_idx, is_exclusive) {
+        return .Acquired
+    }
+    if lock_would_deadlock(lm, pid, .Row(key)) {
+        return .Deadlock
+    }
+    if lm.row_locks.remove(key) is .Some(entry) {
+        let ws: Vec<LockWaiter> = entry.waiters
+        ws.push(LockWaiter { conn_idx, pid, is_xact: true })
+        lm.row_locks.insert(key, RowLockEntry {
+            key,
+            holder_pid: entry.holder_pid,
+            holder_conn: entry.holder_conn,
+            is_exclusive: entry.is_exclusive,
+            shared_pids: entry.shared_pids,
+            waiters: move ws,
+        })
+        lm.waiting_on.insert(pid, .Row(key))
+        return .Parked
+    }
+    .Acquired
 }
 
 /// Cancels a parked waiter (due to `lock_timeout`, `CancelRequest`, or disconnect).
@@ -323,6 +479,22 @@ pub fn lock_cancel_waiter(mut lm: LockManager, pid: u32) {
                 if kept.len() > 0u64 {
                     lm.branch_waiters.insert(bid, move kept)
                 }
+            }
+        }
+        .Row(rk) => {
+            if lm.row_locks.remove(rk) is .Some(re) {
+                let kept: Vec<LockWaiter> = Vec.with_capacity(re.waiters.len())
+                for i in 0..re.waiters.len() {
+                    if re.waiters[i].pid != pid { kept.push(re.waiters[i]) }
+                }
+                lm.row_locks.insert(rk, RowLockEntry {
+                    key: rk,
+                    holder_pid: re.holder_pid,
+                    holder_conn: re.holder_conn,
+                    is_exclusive: re.is_exclusive,
+                    shared_pids: re.shared_pids,
+                    waiters: move kept,
+                })
             }
         }
     }
