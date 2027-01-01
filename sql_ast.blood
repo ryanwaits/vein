@@ -251,6 +251,13 @@ pub enum ExprNode {
     ExistsSubquery { subq_id: u32, negated: bool },
     AnyOp { op: BinOp, left: ExprId, array_expr: ExprId },
     Between { expr: ExprId, low: ExprId, high: ExprId, negated: bool },
+    LikeEscape {
+        expr: ExprId,
+        pattern: ExprId,
+        escape: ExprId,
+        case_insensitive: bool,
+        negated: bool,
+    },
     Cast { expr: ExprId, target: SqlType },
     ArrayLit { elems: Vec<ExprId> },
     RowLit { elems: Vec<ExprId> },
@@ -318,6 +325,7 @@ pub const FK_SET_NULL: u8 = 3u8
 pub enum AstTableConstraint {
     PrimaryKey { name: str, cols: Vec<str> },
     PrimaryKeyUsingIndex { name: str, idx_name: str },
+    UniqueUsingIndex { name: str, idx_name: str },
     Unique { name: str, cols: Vec<str>, nulls_not_distinct: bool = false },
     Check { name: str, expr_sql: str },
     ForeignKey {

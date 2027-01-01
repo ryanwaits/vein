@@ -499,6 +499,8 @@ def main():
                 """, True),
                 ("v58.chr_and_current_setting", "SELECT chr(124), current_setting('standard_conforming_strings')"),
                 ("v58.regnamespace", "SELECT 'public'::regnamespace::int"),
+                ("v58.like_escape_backslash", r"SELECT '100%_real' ILIKE '%\%\_real%' ESCAPE '\', '100X_real' ILIKE '%\%\_real%' ESCAPE '\', '100%x' LIKE '100%x' ESCAPE ''"),
+                ("v58.like_escape_bad_22025", "SELECT 'abc' LIKE 'a%' ESCAPE '!!'", True),
                 ("v58.correlated_lateral_derived", """
                     SELECT base.uid, lat.top_amt
                     FROM (SELECT id AS uid FROM users WHERE id <= 2 ORDER BY id) base
@@ -583,6 +585,27 @@ def main():
             except Exception as e:
                 failed += 1
                 print(f"  ✗ v58.stmt_transition_triggers: {e}", file=sys.stderr)
+
+            # ALTER TABLE ... ADD CONSTRAINT ... UNIQUE USING INDEX + pg_constraint + ON CONFLICT
+            try:
+                uniq_idx_stmts = [
+                    "CREATE TABLE v58_u (a int NOT NULL, b text NOT NULL, v int NOT NULL)",
+                    "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS v58_u_ab_idx ON v58_u (a, b)",
+                    "ALTER TABLE v58_u ADD CONSTRAINT v58_u_ab_idx UNIQUE USING INDEX v58_u_ab_idx",
+                    "INSERT INTO v58_u VALUES (1, 'x', 10)",
+                    "INSERT INTO v58_u VALUES (1, 'x', 20) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+                ]
+                for cur in (cpg, cv):
+                    for st in uniq_idx_stmts:
+                        cur.execute(st)
+                msg1 = run_case(cpg, cv, "v58.unique_using_index_upsert", "SELECT a, b, v FROM v58_u")
+                msg2 = run_case(cpg, cv, "v58.unique_using_index_pg_constraint", "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'v58_u_ab_idx' AND conrelid = to_regclass('v58_u'))")
+                passed += 2
+                print(f"  ✓ v58.unique_using_index_upsert: {msg1}")
+                print(f"  ✓ v58.unique_using_index_pg_constraint: {msg2}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v58.unique_using_index: {e}", file=sys.stderr)
 
         print(f"\n=== PG 18 DIFFERENTIAL PARITY SUMMARY: {passed}/{passed + failed} PASSED (0-diff vs PostgreSQL 18) ===")
     finally:

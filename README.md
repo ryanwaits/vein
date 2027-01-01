@@ -191,7 +191,7 @@ blood check --all-errors   # Type-check & verify zero-unsafe invariants
 blood test --guard         # Run all 29 guarded tests (DST crash sweeps, fuzzers, SQL/vector/FTS parity)
 blood build -o ./vein      # Compile ~2.1 MB native release binary
 
-# Run the live differential parity oracle against native PostgreSQL 18 (86/86 0-diff)
+# Run the live differential parity oracle against native PostgreSQL 18 (90/90 0-diff)
 uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 ```
 

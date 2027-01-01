@@ -1266,6 +1266,20 @@ fn eval_expr_ctx_vt(
             let tb: TriBool = tri_and(eval_cmp_op(.Gte, v, lo), eval_cmp_op(.Lte, v, hi))
             tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
         }
+        .LikeEscape { expr, pattern, escape, case_insensitive, negated } => {
+            let lv: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            let rv: DynVal = eval_expr_ctx_vt(arena, pattern, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            let ev: DynVal = eval_expr_ctx_vt(arena, escape, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            if (lv is .Null) || (rv is .Null) || (ev is .Null) { return .Null }
+            let esc_s: str = dyn_val_to_cell(ev).text
+            if esc_s.len() > 1u64 {
+                fail SqlError { sqlstate: "22025", message: "invalid escape string", hint: "Escape string must be empty or one character." }
+            }
+            let has_esc: bool = esc_s.len() == 1u64
+            let esc_b: u8 = if has_esc { esc_s.byte(0u64) } else { 0u8 }
+            let m: bool = sql_like_match_esc(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text, case_insensitive, has_esc, esc_b)
+            .Bool(if negated { !m } else { m })
+        }
         .FuncCall { name, args, .. } => {
             if name == "now" || name == "current_timestamp" || name == "clock_timestamp" || name == "statement_timestamp" || name == "transaction_timestamp" {
                 return .TimestampUs(now_us)
@@ -3139,7 +3153,7 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             }
             _ => 0u32,
         },
-        .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. } | .AnyOp { .. } | .Between { .. } => 16u32,
+        .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. } | .AnyOp { .. } | .Between { .. } | .LikeEscape { .. } => 16u32,
         _ => 0u32,
     }
 }
@@ -3292,6 +3306,11 @@ pub fn infer_params_in_expr_multi(
             infer_params_in_expr_multi(arena, expr, ds, vis_ref, bindings, 0u32, mut oids)
             infer_params_in_expr_multi(arena, low, ds, vis_ref, bindings, l_oid, mut oids)
             infer_params_in_expr_multi(arena, high, ds, vis_ref, bindings, l_oid, mut oids)
+        }
+        .LikeEscape { expr, pattern, escape, .. } => {
+            infer_params_in_expr_multi(arena, expr, ds, vis_ref, bindings, 25u32, mut oids)
+            infer_params_in_expr_multi(arena, pattern, ds, vis_ref, bindings, 25u32, mut oids)
+            infer_params_in_expr_multi(arena, escape, ds, vis_ref, bindings, 25u32, mut oids)
         }
         .ArrayLit { elems } | .RowLit { elems } => {
             for i in 0..elems.len() {

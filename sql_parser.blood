@@ -766,12 +766,22 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
             }
             if p_eat_kw(mut p, "like") {
                 let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
-                lhs = expr_arena_push(mut arena, .Binary { op: .NotLike, left: lhs, right: rhs })
+                if p_eat_kw(mut p, "escape") {
+                    let esc: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                    lhs = expr_arena_push(mut arena, .LikeEscape { expr: lhs, pattern: rhs, escape: esc, case_insensitive: false, negated: true })
+                } else {
+                    lhs = expr_arena_push(mut arena, .Binary { op: .NotLike, left: lhs, right: rhs })
+                }
                 continue
             }
             if p_eat_kw(mut p, "ilike") {
                 let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
-                lhs = expr_arena_push(mut arena, .Binary { op: .NotILike, left: lhs, right: rhs })
+                if p_eat_kw(mut p, "escape") {
+                    let esc: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                    lhs = expr_arena_push(mut arena, .LikeEscape { expr: lhs, pattern: rhs, escape: esc, case_insensitive: true, negated: true })
+                } else {
+                    lhs = expr_arena_push(mut arena, .Binary { op: .NotILike, left: lhs, right: rhs })
+                }
                 continue
             }
             if p_eat_kw(mut p, "between") {
@@ -795,6 +805,20 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
             p_expect_kw(mut p, "and")?
             let high: ExprId = p_parse_expr_bp(mut p, mut arena, 45u8)?
             lhs = expr_arena_push(mut arena, .Between { expr: lhs, low, high, negated: false })
+            continue
+        }
+
+        if tok_is_kw(p.sql, tk, "like") || tok_is_kw(p.sql, tk, "ilike") {
+            if 40u8 < min_bp { break }
+            let ci: bool = tok_is_kw(p.sql, tk, "ilike")
+            p.pos += 1u64
+            let rhs: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+            if p_eat_kw(mut p, "escape") {
+                let esc: ExprId = p_parse_expr_bp(mut p, mut arena, 41u8)?
+                lhs = expr_arena_push(mut arena, .LikeEscape { expr: lhs, pattern: rhs, escape: esc, case_insensitive: ci, negated: false })
+            } else {
+                lhs = expr_arena_push(mut arena, .Binary { op: if ci { .ILike } else { .Like }, left: lhs, right: rhs })
+            }
             continue
         }
 
@@ -1444,6 +1468,12 @@ fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableCo
         return .Some(.PrimaryKey { name: nm, cols })
     }
     if p_eat_kw(mut p, "unique") {
+        if p_eat_kw(mut p, "using") {
+            p_expect_kw(mut p, "index")?
+            let idx_name: str = p_expect_ident(mut p)?
+            let nm: str = if cname.len() > 0u64 { cname } else { idx_name.clone() }
+            return .Some(.UniqueUsingIndex { name: nm, idx_name })
+        }
         let nulls_not_distinct: bool = false
         if p_eat_kw(mut p, "nulls") {
             nulls_not_distinct = p_eat_kw(mut p, "not")

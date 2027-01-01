@@ -212,13 +212,38 @@ pub fn dyn_val_cmp(a: DynVal, b: DynVal) -> Option<i32> {
 }
 
 pub fn sql_like_match(text: str, pat: str, case_insensitive: bool) -> bool {
+    sql_like_match_esc(text, pat, case_insensitive, true, '\\')
+}
+
+pub fn sql_like_match_esc(
+    text: str,
+    pat: str,
+    case_insensitive: bool,
+    has_esc: bool,
+    esc_byte: u8,
+) -> bool {
     let t: str = if case_insensitive { std.text.ascii_lower_str(text) } else { text.clone() }
     let p: str = if case_insensitive { std.text.ascii_lower_str(pat) } else { pat.clone() }
+    let eff_esc: u8 = if case_insensitive && esc_byte >= 'A' && esc_byte <= 'Z' { esc_byte + 32u8 } else { esc_byte }
     let ti: u64 = 0u64
     let pi: u64 = 0u64
     let star_p: u64 = 0xFFFF_FFFFu64
     let star_t: u64 = 0u64
     while ti < t.len() {
+        if pi < p.len() && has_esc && p.byte(pi) == eff_esc {
+            if pi + 1u64 < p.len() && p.byte(pi + 1u64) == t.byte(ti) {
+                ti += 1u64
+                pi += 2u64
+                continue
+            }
+            if star_p != 0xFFFF_FFFFu64 {
+                pi = star_p + 1u64
+                star_t += 1u64
+                ti = star_t
+                continue
+            }
+            return false
+        }
         if pi < p.len() && (p.byte(pi) == '_' || p.byte(pi) == t.byte(ti)) {
             ti += 1u64
             pi += 1u64
@@ -636,6 +661,20 @@ fn eval_expr_ast_vals(
             let c2: TriBool = eval_cmp_op(.Lte, v, hi)
             let tb: TriBool = tri_and(c1, c2)
             tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
+        }
+        .LikeEscape { expr, pattern, escape, case_insensitive, negated } => {
+            let lv: DynVal = eval_expr_ast_vals(arena, expr, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let rv: DynVal = eval_expr_ast_vals(arena, pattern, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            let ev: DynVal = eval_expr_ast_vals(arena, escape, ds, schema_id, row_slot, has_row, row_vals, now_us, mut uuid_nonce, params)?
+            if (lv is .Null) || (rv is .Null) || (ev is .Null) { return .Null }
+            let esc_s: str = dyn_val_to_cell(ev).text
+            if esc_s.len() > 1u64 {
+                fail SqlError { sqlstate: "22025", message: "invalid escape string", hint: "Escape string must be empty or one character." }
+            }
+            let has_esc: bool = esc_s.len() == 1u64
+            let esc_b: u8 = if has_esc { esc_s.byte(0u64) } else { 0u8 }
+            let m: bool = sql_like_match_esc(dyn_val_to_cell(lv).text, dyn_val_to_cell(rv).text, case_insensitive, has_esc, esc_b)
+            .Bool(if negated { !m } else { m })
         }
         .FuncCall { name, args, .. } => {
             if name == "now" || name == "current_timestamp" {
@@ -3094,6 +3133,21 @@ pub fn dyn_exec_stmt(
                                     fail SqlError { sqlstate: "42704", message: "index \"$idx_name\" for table \"$cur_tbl_name\" does not exist", hint: "" }
                                 }
                                 step_ops.push(.PromotePkIndex { table_oid, idx_name: idx_name.clone(), pk_name: cname.clone() })
+                            }
+                            .UniqueUsingIndex { name: cname, idx_name } => {
+                                let lo_idx: str = std.text.ascii_lower_str(idx_name)
+                                let idx_pos: Option<u64> = for k in 0..eng.dyn_store.schemas[sid].indexes.len() {
+                                    if std.text.ascii_lower_str(eng.dyn_store.schemas[sid].indexes[k].name) == lo_idx { break .Some(k) }
+                                } else { .None }
+                                let .Some(k) = idx_pos else {
+                                    fail SqlError { sqlstate: "42704", message: "index \"$idx_name\" for table \"$cur_tbl_name\" does not exist", hint: "" }
+                                }
+                                if !eng.dyn_store.schemas[sid].indexes[k].is_unique {
+                                    fail SqlError { sqlstate: "42809", message: "\"$idx_name\" is not a unique index", hint: "" }
+                                }
+                                if std.text.ascii_lower_str(cname) != lo_idx {
+                                    step_ops.push(.AlterRenameIndex { table_oid, old_name: idx_name.clone(), new_name: cname.clone() })
+                                }
                             }
                             .ForeignKey { name: cname, cols: fk_cols, ref_schema, ref_table, ref_cols, on_delete } => {
                                 let atts: Vec<u16> = resolve_col_attnums_from_schema(eng.dyn_store.schemas[sid], fk_cols.view_of())?
