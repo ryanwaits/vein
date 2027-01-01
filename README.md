@@ -137,15 +137,27 @@ Vein is currently **v0.5.8-beta** — built and tested for **local development, 
 | Constraints & Indexes (`PK`, `UNIQUE`, `FK` cascades, `CHECK`, `EXCLUDE`, partial/expression indexes) | Supported | Enforced on `INSERT`, `UPDATE`, and `COPY FROM STDIN` |
 | Transactions & Concurrency (`READ COMMITTED`, `REPEATABLE READ`, `SAVEPOINT`, `FOR UPDATE [SKIP LOCKED]`, advisory locks, `LISTEN/NOTIFY`) | Supported | Non-blocking Poll reactor with deadlock detection (`40P01`) |
 | Bulk loading (`COPY ... FROM STDIN` CSV & TEXT) | Supported | Streaming PG Wire `CopyIn` with full constraint checks |
-| Procedural SQL (`DO $$` blocks, row triggers, `CREATE FUNCTION`) | Supported | Covers standard migration & trigger workflows |
+| Procedural SQL (`DO $$` blocks, row & statement triggers with `REFERENCING NEW/OLD TABLE`, `CREATE FUNCTION`) | Supported | Covers standard migration, live-rewrite, & trigger workflows |
 | Instant CoW Branching (`CREATE DATABASE ... TEMPLATE`, `DROP DATABASE ... WITH (FORCE)`) | Supported | Millisecond zero-copy forks with automatic page GC |
 | Vector Search (`vector(N)`, `<->`, `<=>`, `<#>`, `l2_distance`, `cosine_distance`, `inner_product`) | Supported | Pure-Blood `CREATE EXTENSION vector` (no C extension ABI needed) |
 | Basic Full-Text Search (`to_tsvector`, `to_tsquery`, `plainto_tsquery`, `@@`, `ts_rank`) | Supported | Supports `&`, `\|`, `!`, and `prefix:*` queries |
+| Schema Roles & ACLs (`CREATE ROLE`, `SET [LOCAL] ROLE`, `GRANT`/`REVOKE` -> `42501`) | Supported | Schema-level read/write/DDL isolation (Row-Level Security `CREATE POLICY` not yet) |
 | `SERIALIZABLE` isolation | **Not yet** | Explicitly rejected with SQLSTATE `0A000` (never silently downgraded) |
-| External C Extensions (`PostGIS`, `TimescaleDB`, custom `.so`) | **Not yet** | No C ABI extension host (keeps 0 `unsafe` & 1.9 MB binary) |
-| Roles, `GRANT`, Row-Level Security (RLS) | **Not yet** | Local/CI trust auth only |
+| External C Extensions (`PostGIS`, `TimescaleDB`, custom `.so`) | **Not yet** | No C ABI extension host (keeps 0 `unsafe` & ~2.1 MB binary) |
 | Streaming replication, PITR, multi-GB out-of-core datasets | **Not yet** | Single-node, memory-resident with WAL + checkpoints |
-| PostgreSQL `EXPLAIN` planner text parity | **Non-goal** | Vein has its own execution engine & JSON explain output |
+| PostgreSQL `EXPLAIN` planner text parity | **Non-goal** | Vein has its own execution engine — gate PG-planner-only `EXPLAIN` tests with `skipIf(isVein())` (see below) |
+
+### Gating Postgres-Planner-Only (`EXPLAIN`) Tests
+
+Because Vein does not clone PostgreSQL's C cost-based optimizer, tests that assert exact PostgreSQL `EXPLAIN` planner text (e.g. `"Index Only Scan using ..."`) should only run against your production-matching Postgres CI gate. `startVein()` sets `VEIN=1` automatically, so you can keep local & PR Vein runs 100% green (`0 fail`):
+
+```ts
+import { isVein } from "./helpers/ts/vein"; // or Boolean(process.env.VEIN)
+
+describe.skipIf(isVein())("postgres index plan contracts", () => {
+  // Runs on real Postgres in deploy/nightly CI; cleanly skipped on Vein
+});
+```
 
 ---
 
@@ -177,9 +189,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 blood check --all-errors   # Type-check & verify zero-unsafe invariants
 blood test --guard         # Run all 29 guarded tests (DST crash sweeps, fuzzers, SQL/vector/FTS parity)
-blood build -o ./vein      # Compile 1.9 MB native release binary
+blood build -o ./vein      # Compile ~2.1 MB native release binary
 
-# Run the live differential parity oracle against native PostgreSQL 18 (42/42 0-diff)
+# Run the live differential parity oracle against native PostgreSQL 18 (86/86 0-diff)
 uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 ```
 

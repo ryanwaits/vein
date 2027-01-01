@@ -18,6 +18,18 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import net from "node:net";
 
+/**
+ * Returns `true` when tests are running against Vein (`VEIN=1` set by
+ * `startVein()` or your test runner). Use this to skip PostgreSQL-internal
+ * `EXPLAIN` planner-text tests in local/PR Vein runs while keeping them active
+ * on your production-matching Postgres CI gate:
+ *
+ *   describe.skipIf(isVein())("postgres index plan contracts", () => { ... });
+ */
+export function isVein(): boolean {
+  return process.env.VEIN === "1" || process.env.VEIN === "true";
+}
+
 export interface StartVeinOptions {
   /** Path to the `vein` binary (defaults to `process.env.VEIN_BIN || "vein"`). */
   binary?: string;
@@ -169,6 +181,7 @@ export async function startVein(opts: StartVeinOptions = {}): Promise<VeinHandle
 
   const parsed = new URL(readyUrl);
   const boundPort = Number(parsed.port);
+  process.env.VEIN = "1";
 
   const fork = async (name?: string, template = "main"): Promise<VeinBranch> => {
     const branchName = name ?? `vein_t_${randomBytes(6).toString("hex")}`;
