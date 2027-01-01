@@ -918,14 +918,18 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
             if name == "gen_random_uuid" { return 2950u32 }
             if name == "length" || name == "char_length" || name == "octet_length" || name == "strpos"
                 || name == "jsonb_array_length" || name == "extract" || name == "currval" || name == "nextval" || name == "setval"
+                || name == "abs" || name == "array_length" || name == "cardinality"
             {
                 return 20u32
+            }
+            if name == "ceil" || name == "ceiling" || name == "floor" || name == "round" || name == "trunc" {
+                return 1700u32
             }
             if name == "array_remove" { return 1009u32 }
             if name == "pg_backend_pid" { return 23u32 }
             if name == "to_regclass" { return 26u32 }
             if name == "decode" { return 17u32 }
-            if name == "jsonb_build_object" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
+            if name == "jsonb_build_object" || name == "jsonb_build_array" || name == "json_build_array" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
                 return 3802u32
             }
             if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock"
@@ -2337,13 +2341,59 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag: "ALTER INDEX", columns: [], rows: [] })
         }
-        .CreateTable { if_not_exists, schema, name, cols, constraints } => {
+        .CreateTable { if_not_exists, schema, name, cols, constraints, as_select } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             if dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) is .Some(_) {
                 if if_not_exists {
                     return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [] })
                 }
                 fail SqlError { sqlstate: "42P07", message: "relation '$name' already exists", hint: "" }
+            }
+            if as_select is .Some(subq_id) {
+                let si = EvalSessionInfo {
+                    pid: sess.pid,
+                    branch_name: sess.branch_name.clone(),
+                    current_schema: sess.current_schema.clone(),
+                    deadline_ns: sess.query_deadline_ns,
+                }
+                let sub_res: QueryResult = exec_subquery_plan(
+                    eng.dyn_store, vis_ref, arena.subqueries[subq_id.to_u64()], arena,
+                    false, [], [], now_us, mut uuid_nonce, params, si,
+                )?
+                let new_oid: u32 = eng.dyn_store.next_table_oid
+                eng.dyn_store.next_table_oid += 1u32
+                let ctas_cols: Vec<WalColSpec> = Vec.with_capacity(sub_res.columns.len())
+                for c in 0..sub_res.columns.len() {
+                    ctas_cols.push(WalColSpec {
+                        attnum: (c + 1u64).to_u16(),
+                        name: sub_res.columns[c].name.clone(),
+                        type_oid: sub_res.columns[c].type_oid.to_u32(),
+                        not_null: false,
+                        is_pk: false,
+                        default_kind: DEF_NONE,
+                        default_lit: "",
+                        missing_val: .Null,
+                        is_dropped: false,
+                        identity_seq: "",
+                        generated_expr: "",
+                    })
+                }
+                let ctas_ops: Vec<WalOp> = Vec.with_capacity(sub_res.rows.len() + 1u64)
+                ctas_ops.push(.CreateTable {
+                    table_oid: new_oid,
+                    schema_name: schema.clone(),
+                    table_name: name.clone(),
+                    cols: ctas_cols,
+                    indexes: [],
+                    checks: [],
+                    fks: [],
+                })
+                let nrows_ctas: u64 = sub_res.rows.len()
+                for r in 0..nrows_ctas {
+                    ctas_ops.push(.DynInsert { table_oid: new_oid, row_id: r, vals: sub_res.rows[r].slice(0u64, sub_res.rows[r].len()) })
+                }
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ctas_ops)?
+                return .Some(QueryResult { tag: "SELECT $nrows_ctas", columns: [], rows: [] })
             }
             let wal_cols: Vec<WalColSpec> = Vec.with_capacity(cols.len())
             let wal_idxs: Vec<WalIndexSpec> = []

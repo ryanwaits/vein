@@ -1950,6 +1950,35 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
             return .CreateDatabase { name, template }
         }
+        let _ = p_eat_kw(mut p, "temp") || p_eat_kw(mut p, "temporary") || p_eat_kw(mut p, "unlogged")
+        if p_eat_kw(mut p, "type") {
+            let (schema, name) = p_parse_table_name(mut p)?
+            let labels: Vec<str> = []
+            if p_eat_kw(mut p, "as") && p_eat_kw(mut p, "enum") {
+                p_expect_kind(mut p, .LParen, "'(' in CREATE TYPE AS ENUM")?
+                while !p_eat_kind(mut p, .RParen) {
+                    if p_peek(p).kind == .Eof { fail syn_err("unterminated ENUM label list") }
+                    let tk: Token = p_bump(mut p)
+                    labels.push(decode_str_lit(p.sql, tk))
+                    let _ = p_eat_kind(mut p, .Comma)
+                }
+            } else {
+                while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            }
+            return .CreateTypeEnum { schema, name, labels }
+        }
+        if p_eat_kw(mut p, "view") {
+            let (schema, name) = p_parse_table_name(mut p)?
+            p_expect_kw(mut p, "as")?
+            let start_off: u64 = p_peek(p).start.to_u64()
+            let end_off: u64 = start_off
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                let tk: Token = p_bump(mut p)
+                end_off = tk.start.to_u64() + tk.len.to_u64()
+            }
+            let body_sql: str = if end_off > start_off { p.sql[start_off..end_off].clone() } else { "" }
+            return .CreateView { or_replace, schema, name, body_sql }
+        }
         if p_eat_kw(mut p, "table") {
             let if_not_exists: bool = false
             if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
@@ -1957,21 +1986,49 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 p.pos += 3u64
             }
             let (schema, name) = p_parse_table_name(mut p)?
-            p_expect_kind(mut p, .LParen, "'(' in CREATE TABLE")?
             let cols: Vec<AstColDef> = []
             let constraints: Vec<AstTableConstraint> = []
-            while !p_eat_kind(mut p, .RParen) {
-                if p_peek(p).kind == .Eof { fail syn_err("unterminated CREATE TABLE") }
-                if p_is_kw(p, "primary") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "constraint") || p_is_kw(p, "foreign") || p_is_kw(p, "exclude") {
-                    if p_parse_table_constraint(mut p, name)? is .Some(tc) {
-                        constraints.push(move tc)
+            let as_select: Option<u32> = .None
+            if p_peek(p).kind == .LParen {
+                p.pos += 1u64
+                while !p_eat_kind(mut p, .RParen) {
+                    if p_peek(p).kind == .Eof { fail syn_err("unterminated CREATE TABLE") }
+                    if p_is_kw(p, "primary") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "constraint") || p_is_kw(p, "foreign") || p_is_kw(p, "exclude") {
+                        if p_parse_table_constraint(mut p, name)? is .Some(tc) {
+                            constraints.push(move tc)
+                        }
+                    } else {
+                        cols.push(p_parse_col_def(mut p, mut arena)?)
                     }
-                } else {
-                    cols.push(p_parse_col_def(mut p, mut arena)?)
+                    let _ = p_eat_kind(mut p, .Comma)
                 }
-                let _ = p_eat_kind(mut p, .Comma)
             }
-            return .CreateTable { if_not_exists, schema, name, cols, constraints }
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "as") {
+                    let sp: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+                    as_select = .Some(expr_arena_push_subquery(mut arena, move sp))
+                    break
+                }
+                if p_eat_kw(mut p, "on") {
+                    let _ = p_eat_kw(mut p, "commit")
+                    if p_eat_kw(mut p, "drop") {
+                        // accepted
+                    } else if p_eat_kw(mut p, "preserve") || p_eat_kw(mut p, "delete") {
+                        let _ = p_eat_kw(mut p, "rows")
+                    }
+                } else if p_eat_kw(mut p, "with") {
+                    if p_peek(p).kind == .LParen {
+                        let _ = p_capture_balanced_parens_sql(mut p)?
+                    } else {
+                        p.pos += 1u64
+                    }
+                } else if p_eat_kw(mut p, "tablespace") {
+                    let _ = p_expect_ident(mut p)?
+                } else {
+                    break
+                }
+            }
+            return .CreateTable { if_not_exists, schema, name, cols, constraints, as_select }
         }
         // CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON tbl (cols...) [WHERE pred]
         let is_unique_idx: bool = p_eat_kw(mut p, "unique")
@@ -2154,6 +2211,20 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
             return .DropDatabase { name, if_exists, force }
         }
+        if p_eat_kw(mut p, "type") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let (schema, name) = p_parse_table_name(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropType { if_exists, schema, name }
+        }
+        if p_eat_kw(mut p, "view") {
+            let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
+            if if_exists { p.pos += 2u64 }
+            let (schema, name) = p_parse_table_name(mut p)?
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .DropView { if_exists, schema, name }
+        }
         if p_eat_kw(mut p, "role") || p_eat_kw(mut p, "user") {
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
             return .NoOpDcl { tag: "DROP ROLE" }
@@ -2216,6 +2287,25 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
 
     // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER SEQUENCE / ALTER ROLE / ALTER DEFAULT PRIVILEGES / ALTER TABLE
     if p_eat_kw(mut p, "alter") {
+        if p_eat_kw(mut p, "type") {
+            let (schema, name) = p_parse_table_name(mut p)?
+            let if_not_exists: bool = false
+            let label: str = ""
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_eat_kw(mut p, "add") && p_eat_kw(mut p, "value") {
+                    if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
+                        if_not_exists = true
+                        p.pos += 3u64
+                    }
+                    if p_peek(p).kind == .StrLit {
+                        label = decode_str_lit(p.sql, p_bump(mut p))
+                    }
+                } else {
+                    p.pos += 1u64
+                }
+            }
+            return .AlterTypeAddValue { schema, name, label, if_not_exists }
+        }
         if p_eat_kw(mut p, "default") {
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
             return .NoOpDcl { tag: "ALTER DEFAULT PRIVILEGES" }
@@ -2804,6 +2894,7 @@ fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails {
         && !p_is_kw(p, "union")
         && !p_is_kw(p, "intersect")
         && !p_is_kw(p, "except")
+        && !p_is_kw(p, "tablesample")
     {
         .Some(p_expect_ident(mut p)?)
     } else {
@@ -2938,6 +3029,13 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
             let (al, cal) = p_parse_from_alias_and_cols(mut p)?
             from_alias = al
             from_col_aliases = cal
+            if p_eat_kw(mut p, "tablesample") {
+                let _ = p_expect_ident(mut p)?
+                if p_peek(p).kind == .LParen { let _ = p_capture_balanced_parens_sql(mut p)? }
+                if p_eat_kw(mut p, "repeatable") && p_peek(p).kind == .LParen {
+                    let _ = p_capture_balanced_parens_sql(mut p)?
+                }
+            }
         }
         while p_is_kw(p, "join")
             || p_is_kw(p, "inner")

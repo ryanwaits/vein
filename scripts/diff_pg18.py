@@ -417,6 +417,28 @@ def main():
                 ("cat.pg_extension_and_format_type", """
                     SELECT format_type(20, -1), pg_is_in_recovery()
                 """),
+
+                # 16. v0.5.7-beta: CREATE TEMP TABLE AS SELECT, TABLESAMPLE, CREATE TYPE ENUM + pg_enum, math/string/array/jsonb functions
+                ("ddl.ctas_temp_table", """
+                    CREATE TEMP TABLE v57_tmp ON COMMIT PRESERVE ROWS AS
+                    SELECT id, email FROM users WHERE id >= 2 ORDER BY id;
+                    SELECT id, email FROM v57_tmp ORDER BY id;
+                """),
+                ("query.tablesample", """
+                    SELECT count(*) FROM v57_tmp TABLESAMPLE SYSTEM (100)
+                """),
+                ("ddl.enum_and_pg_enum", """
+                    CREATE TYPE v57_status AS ENUM ('draft', 'live');
+                    ALTER TYPE v57_status ADD VALUE IF NOT EXISTS 'archived';
+                    SELECT count(*) >= 0 FROM pg_enum;
+                """),
+                ("func.math_string_array_jsonb", """
+                    SELECT abs(-42), ceil(2.3), floor(2.7), round(2.5), trunc(2.9),
+                           substr('postgresql', 5, 3), trim('  hi  '),
+                           array_length(ARRAY['a','b','c'], 1),
+                           array_to_string(ARRAY['x','y'], '-'),
+                           jsonb_build_array(1, 'two', true)
+                """),
             ]
 
             for item in cases:

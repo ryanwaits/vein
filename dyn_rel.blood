@@ -1232,7 +1232,143 @@ fn eval_expr_ctx_vt(
             tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
         }
         .FuncCall { name, args, .. } => {
-            if name == "now" || name == "current_timestamp" { return .TimestampUs(now_us) }
+            if name == "now" || name == "current_timestamp" || name == "clock_timestamp" || name == "statement_timestamp" || name == "transaction_timestamp" {
+                return .TimestampUs(now_us)
+            }
+            if name == "current_date" {
+                let full_ts: str = format_pg_timestamp_us(now_us)
+                if full_ts.len() >= 10u64 { return .Text(full_ts[0u64..10u64].clone()) }
+                return .Text(full_ts)
+            }
+            if name == "abs" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                if dyn_val_as_i64(a) is .Some(n) { return .Int(if n < 0i64 { -n } else { n }) }
+                if (try std.num.parse_f64(dyn_val_to_cell(a).text)) is .Ok(f) {
+                    return .FloatBits((if f < 0.0 { -f } else { f }).to_bits())
+                }
+            }
+            if (name == "ceil" || name == "ceiling" || name == "floor" || name == "trunc" || name == "round") && (args.len() == 1u64 || args.len() == 2u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                if (try std.num.parse_f64(dyn_val_to_cell(a).text)) is .Ok(f) {
+                    let scale: f64 = if args.len() == 2u64 {
+                        let bv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        let digs: i64 = dyn_val_as_i64(bv) ?? 0i64
+                        let p10: f64 = 1.0
+                        let k: i64 = 0i64
+                        while k < digs && k < 12i64 { p10 = p10 * 10.0; k += 1i64 }
+                        p10
+                    } else { 1.0 }
+                    let v_s: f64 = f * scale
+                    let ti: i64 = v_s.to_i64()
+                    let tf: f64 = ti.to_f64()
+                    let res_s: f64 = if name == "trunc" {
+                        tf
+                    } else if name == "floor" {
+                        if v_s < tf { tf - 1.0 } else { tf }
+                    } else if name == "ceil" || name == "ceiling" {
+                        if v_s > tf { tf + 1.0 } else { tf }
+                    } else {
+                        if v_s >= 0.0 {
+                            if v_s - tf >= 0.5 { tf + 1.0 } else { tf }
+                        } else {
+                            if tf - v_s >= 0.5 { tf - 1.0 } else { tf }
+                        }
+                    }
+                    let final_v: f64 = res_s / scale
+                    if args.len() == 1u64 { return .Int(final_v.to_i64()) }
+                    return .FloatBits(final_v.to_bits())
+                }
+            }
+            if (name == "substr" || name == "substring") && (args.len() == 2u64 || args.len() == 3u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (b is .Null) { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let start_1: i64 = dyn_val_as_i64(b) ?? 1i64
+                let st: u64 = if start_1 <= 1i64 { 0u64 } else { (start_1 - 1i64).to_u64() }
+                if st >= s.len() { return .Text("") }
+                let en: u64 = if args.len() == 3u64 {
+                    let c: DynVal = eval_expr_ctx_vt(arena, args[2u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if c is .Null { return .Null }
+                    let n_c: i64 = dyn_val_as_i64(c) ?? 0i64
+                    if n_c <= 0i64 { return .Text("") }
+                    let e2: u64 = st + n_c.to_u64()
+                    if e2 > s.len() { s.len() } else { e2 }
+                } else { s.len() }
+                return .Text(s[st..en].clone())
+            }
+            if (name == "trim" || name == "btrim" || name == "ltrim" || name == "rtrim") && (args.len() == 1u64 || args.len() == 2u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let s: str = dyn_val_to_cell(a).text
+                let chars: str = if args.len() == 2u64 {
+                    let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if b is .Null { return .Null }
+                    dyn_val_to_cell(b).text
+                } else { " \t\r\n" }
+                let lo_i: u64 = 0u64
+                let hi_i: u64 = s.len()
+                if name != "rtrim" {
+                    while lo_i < hi_i {
+                        let ch: u8 = s.byte(lo_i)
+                        let hit: bool = for k in 0..chars.len() { if chars.byte(k) == ch { break true } } else { false }
+                        if !hit { break }
+                        lo_i += 1u64
+                    }
+                }
+                if name != "ltrim" {
+                    while hi_i > lo_i {
+                        let ch: u8 = s.byte(hi_i - 1u64)
+                        let hit: bool = for k in 0..chars.len() { if chars.byte(k) == ch { break true } } else { false }
+                        if !hit { break }
+                        hi_i -= 1u64
+                    }
+                }
+                return .Text(s[lo_i..hi_i].clone())
+            }
+            if (name == "array_length" || name == "cardinality") && (args.len() == 1u64 || args.len() == 2u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                if a is .Array(elems) {
+                    if name == "array_length" && elems.len() == 0u64 { return .Null }
+                    return .Int(elems.len().to_i64())
+                }
+                return .Int(0i64)
+            }
+            if name == "array_to_string" && (args.len() == 2u64 || args.len() == 3u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let d: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (a is .Null) || (d is .Null) { return .Null }
+                let delim: str = dyn_val_to_cell(d).text
+                let parts: Vec<str> = []
+                if a is .Array(elems) {
+                    for k in 0..elems.len() {
+                        if elems[k] is .Null { continue }
+                        parts.push(dyn_val_to_cell(elems[k]).text.clone())
+                    }
+                }
+                return .Text(std.text.join(parts, delim))
+            }
+            if name == "array_append" && args.len() == 2u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let out_a: Vec<DynVal> = []
+                if a is .Array(elems) {
+                    for k in 0..elems.len() { out_a.push(dyn_val_clone(elems[k])) }
+                }
+                out_a.push(move b)
+                return .Array(out_a)
+            }
+            if (name == "jsonb_build_array" || name == "json_build_array") {
+                let xs: Vec<JsonVal> = Vec.with_capacity(args.len())
+                for k in 0..args.len() {
+                    let av: DynVal = eval_expr_ctx_vt(arena, args[k], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    xs.push(dyn_val_to_json(av))
+                }
+                return .Jsonb(json_serialize(.Arr(xs)))
+            }
             if name == "gen_random_uuid" {
                 let (hi, lo) = engine_gen_uuid_u64s(mut uuid_nonce)
                 return .Uuid(hi, lo)
@@ -2853,7 +2989,10 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             if (name == "least" || name == "greatest" || name == "coalesce" || name == "nullif") && args.len() > 0u64 {
                 return infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
             }
-            if name == "vector_dims" || name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size" { return 20u32 }
+            if name == "vector_dims" || name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size"
+                || name == "abs" || name == "array_length" || name == "cardinality"
+            { return 20u32 }
+            if name == "ceil" || name == "ceiling" || name == "floor" || name == "round" || name == "trunc" { return 1700u32 }
             if name == "l2_distance" || name == "cosine_distance" || name == "inner_product" || name == "vector_norm" || name == "ts_rank" || name == "percentile_cont" || name == "percentile_disc" {
                 return 701u32
             }
@@ -2861,7 +3000,7 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             if name == "pg_backend_pid" { return 23u32 }
             if name == "to_regclass" || name == "to_regtype" { return 26u32 }
             if name == "decode" { return 17u32 }
-            if name == "jsonb_build_object" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
+            if name == "jsonb_build_object" || name == "jsonb_build_array" || name == "json_build_array" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
                 return 3802u32
             }
             if name == "array_agg" {

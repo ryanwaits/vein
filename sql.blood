@@ -1152,6 +1152,11 @@ fn exec_single_stmt_raw(
             return QueryResult { tag: "CREATE SCHEMA", columns: [], rows: [] }
         }
         .NoOpDcl { tag } => return QueryResult { tag: tag.clone(), columns: [], rows: [] },
+        .CreateTypeEnum { .. } => return QueryResult { tag: "CREATE TYPE", columns: [], rows: [] },
+        .AlterTypeAddValue { .. } => return QueryResult { tag: "ALTER TYPE", columns: [], rows: [] },
+        .DropType { .. } => return QueryResult { tag: "DROP TYPE", columns: [], rows: [] },
+        .CreateView { .. } => return QueryResult { tag: "CREATE VIEW", columns: [], rows: [] },
+        .DropView { .. } => return QueryResult { tag: "DROP VIEW", columns: [], rows: [] },
         .DropSchema { if_exists, name } => {
             // Transactionally drop all tables & sequences in the schema via WAL ops so ROLLBACK restores them!
             ensure_session_branch(eng, mut sess)?

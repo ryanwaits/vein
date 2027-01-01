@@ -469,6 +469,34 @@ pub enum Stmt {
         name: str,
         cols: Vec<AstColDef>,
         constraints: Vec<AstTableConstraint>,
+        as_select: Option<u32> = .None,
+    },
+    CreateTypeEnum {
+        schema: str,
+        name: str,
+        labels: Vec<str>,
+    },
+    AlterTypeAddValue {
+        schema: str,
+        name: str,
+        label: str,
+        if_not_exists: bool,
+    },
+    DropType {
+        if_exists: bool,
+        schema: str,
+        name: str,
+    },
+    CreateView {
+        or_replace: bool,
+        schema: str,
+        name: str,
+        body_sql: str,
+    },
+    DropView {
+        if_exists: bool,
+        schema: str,
+        name: str,
     },
     DropTable {
         if_exists: bool,

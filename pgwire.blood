@@ -526,6 +526,7 @@ enum ConnPhase {
         has_header: bool,
         null_str: str,
         buf: std.bytes.Bytes,
+        is_simple: bool = true,
     },
     Closing,
 }
@@ -1515,6 +1516,48 @@ fn process_ready_frame(
                     .None
                 }
                 .Some(entry) => {
+                    // Support Extended-Query `COPY ... FROM STDIN` (e.g. postgres.js / pg-copy-streams)
+                    if entry.stmts.len() == 1u64 {
+                        if entry.stmts[0u64] is .CopyFromStdin { schema, table, cols, is_csv, delimiter, has_header, null_str } {
+                            let ncols_copy: u16 = if cols.len() > 0u64 {
+                                cols.len().to_u16()
+                            } else {
+                                match try engine_visible_catalog(r.eng, c.sess.branch_id, c.sess.active_tx_id) {
+                                    .Ok(vref) => match dyn_store_find_table(r.eng.dyn_store, vref, schema, table) {
+                                        .Some(toid) => match dyn_store_table_state(r.eng.dyn_store, vref, toid) {
+                                            .Some(ts) => {
+                                                let cnt: u16 = 0u16
+                                                for ci in 0..r.eng.dyn_store.schemas[ts.schema_id.to_u64()].cols.len() {
+                                                    if !r.eng.dyn_store.schemas[ts.schema_id.to_u64()].cols[ci].is_dropped { cnt += 1u16 }
+                                                }
+                                                cnt
+                                            }
+                                            .None => 0u16,
+                                        },
+                                        .None => 0u16,
+                                    },
+                                    .Err(_) => 0u16,
+                                }
+                            }
+                            let lo: u64 = begin_pg_frame(mut c.tx_buf, 'G')
+                            c.tx_buf.push_byte(0u8)
+                            c.tx_buf.push_u16_be(ncols_copy)
+                            for _ in 0..ncols_copy.to_u64() { c.tx_buf.push_u16_be(0u16) }
+                            end_pg_frame(mut c.tx_buf, lo)
+                            c.phase = .CopyIn {
+                                schema: schema.clone(),
+                                table: table.clone(),
+                                cols: cols.slice(0u64, cols.len()),
+                                is_csv,
+                                delimiter,
+                                has_header,
+                                null_str: null_str.clone(),
+                                buf: std.bytes.Bytes.with_capacity(4096u64),
+                                is_simple: false,
+                            }
+                            return true
+                        }
+                    }
                     let cur_snap = ActiveSessionSnap {
                         branch_id: c.sess.branch_id,
                         datname: c.sess.branch_name.clone(),
@@ -1671,13 +1714,13 @@ fn process_copy_in_frame(
     c.rx_off += frame_total
 
     let old_phase: ConnPhase = std.mem.replace(mut c.phase, .Ready)
-    let .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf } = move old_phase else {
+    let .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf, is_simple } = move old_phase else {
         return false
     }
 
     if tag == 'd' {
         buf.push_bytes(payload.view_of())
-        c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf }
+        c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf, is_simple }
         return true
     }
     if tag == 'c' {
@@ -1709,21 +1752,25 @@ fn process_copy_in_frame(
                 write_sql_error(mut c.tx_buf, se)
             }
         }
-        flush_deferred_notifies_if_idle(mut c)
-        write_ready(mut c.tx_buf, c.sess.tx_status)
+        if is_simple {
+            flush_deferred_notifies_if_idle(mut c)
+            write_ready(mut c.tx_buf, c.sess.tx_status)
+        }
         sync_idle_tx_timer(mut r.timers, c)
         return true
     }
     if tag == 'f' {
         if c.sess.tx_status == .Active { c.sess.tx_status = .Aborted }
         write_error(mut c.tx_buf, "57014", "COPY from stdin failed: client aborted", "")
-        flush_deferred_notifies_if_idle(mut c)
-        write_ready(mut c.tx_buf, c.sess.tx_status)
+        if is_simple {
+            flush_deferred_notifies_if_idle(mut c)
+            write_ready(mut c.tx_buf, c.sess.tx_status)
+        }
         sync_idle_tx_timer(mut r.timers, c)
         return true
     }
     // Unexpected message during CopyIn
-    c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf }
+    c.phase = .CopyIn { schema, table, cols, is_csv, delimiter, has_header, null_str, buf, is_simple }
     true
 }
 

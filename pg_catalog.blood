@@ -585,12 +585,27 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_proc"
         || lo == "pg_extension"
         || lo == "pg_views"
+        || lo == "pg_matviews"
         || lo == "pg_tables"
+        || lo == "pg_enum"
+        || lo == "pg_depend"
+        || lo == "pg_inherits"
+        || lo == "pg_description"
+        || lo == "pg_database"
+        || lo == "pg_settings"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
     let lo: str = std.text.ascii_lower_str(tbl)
-    lo == "tables" || lo == "columns" || lo == "table_constraints" || lo == "key_column_usage" || lo == "schemata"
+    lo == "tables"
+        || lo == "columns"
+        || lo == "table_constraints"
+        || lo == "key_column_usage"
+        || lo == "schemata"
+        || lo == "sequences"
+        || lo == "views"
+        || lo == "referential_constraints"
+        || lo == "check_constraints"
 }
 
 pub fn is_pg_catalog_ref(schema_opt: Option<str>, table: str) -> bool {
@@ -1424,6 +1439,63 @@ pub fn build_pg_catalog_scratch(
                 vcol(3u16, "viewowner", 25u32),
                 vcol(4u16, "definition", 25u32),
             ])
+        } else if tname == "pg_matviews" {
+            let _ = register_virtual_table(mut scratch, mut sref, 12114u32, "pg_matviews", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "matviewname", 25u32),
+                vcol(3u16, "matviewowner", 25u32),
+                vcol(4u16, "tablespace", 25u32),
+                vcol(5u16, "hasindexes", 16u32),
+                vcol(6u16, "ispopulated", 16u32),
+                vcol(7u16, "definition", 25u32),
+            ])
+        } else if tname == "pg_depend" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2608u32, "pg_depend", [
+                vcol(1u16, "classid", 26u32),
+                vcol(2u16, "objid", 26u32),
+                vcol(3u16, "objsubid", 23u32),
+                vcol(4u16, "refclassid", 26u32),
+                vcol(5u16, "refobjid", 26u32),
+                vcol(6u16, "refobjsubid", 23u32),
+                vcol(7u16, "deptype", 25u32),
+            ])
+        } else if tname == "pg_inherits" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2611u32, "pg_inherits", [
+                vcol(1u16, "inhrelid", 26u32),
+                vcol(2u16, "inhparent", 26u32),
+                vcol(3u16, "inhseqno", 23u32),
+            ])
+        } else if tname == "pg_description" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2609u32, "pg_description", [
+                vcol(1u16, "objoid", 26u32),
+                vcol(2u16, "classoid", 26u32),
+                vcol(3u16, "objsubid", 23u32),
+                vcol(4u16, "description", 25u32),
+            ])
+        } else if tname == "pg_database" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1262u32, "pg_database", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "datname", 25u32),
+                vcol(3u16, "datistemplate", 16u32),
+                vcol(4u16, "datallowconn", 16u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(16384i64), .Text("main"), .Bool(false), .Bool(true)])
+            }
+        } else if tname == "pg_settings" {
+            let _ = register_virtual_table(mut scratch, mut sref, 12115u32, "pg_settings", [
+                vcol(1u16, "name", 25u32),
+                vcol(2u16, "setting", 25u32),
+                vcol(3u16, "unit", 25u32),
+                vcol(4u16, "category", 25u32),
+            ])
+        } else if tname == "pg_enum" {
+            let _ = register_virtual_table(mut scratch, mut sref, 3501u32, "pg_enum", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "enumtypid", 26u32),
+                vcol(3u16, "enumsortorder", 700u32),
+                vcol(4u16, "enumlabel", 25u32),
+            ])
         } else if tname == "pg_tables" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 12113u32, "pg_tables", [
                 vcol(1u16, "schemaname", 25u32),
@@ -1451,6 +1523,67 @@ pub fn build_pg_catalog_scratch(
                     ])
                 }
             }
+        } else if tname == "sequences" {
+            let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12105u32, "sequences", [
+                vcol(1u16, "sequence_catalog", 25u32),
+                vcol(2u16, "sequence_schema", 25u32),
+                vcol(3u16, "sequence_name", 25u32),
+                vcol(4u16, "data_type", 25u32),
+                vcol(5u16, "numeric_precision", 23u32),
+                vcol(6u16, "start_value", 25u32),
+                vcol(7u16, "minimum_value", 25u32),
+                vcol(8u16, "maximum_value", 25u32),
+                vcol(9u16, "increment", 25u32),
+                vcol(10u16, "cycle_option", 25u32),
+            ])
+            if populate_rows {
+                let skeys: Vec<str> = user_ds.catalogs[ucid].sequences.keys_view().to_vec()
+                for si in 0..skeys.len() {
+                    let full_k: str = skeys[si]
+                    let (sch_s, nm_s) = match (try full_k.find(".")).ok() {
+                        .Some(di) => (full_k[0u64..di].clone(), full_k[(di + 1u64)..full_k.len()].clone()),
+                        .None => ("public", full_k.clone()),
+                    }
+                    let step_s: str = match user_ds.catalogs[ucid].sequences.get_view(full_k) {
+                        .Some(sq) => "${sq.step}",
+                        .None => "1",
+                    }
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Text("main"),
+                        .Text(sch_s),
+                        .Text(nm_s),
+                        .Text("bigint"),
+                        .Int(64i64),
+                        .Text("1"),
+                        .Text("1"),
+                        .Text("9223372036854775807"),
+                        .Text(step_s),
+                        .Text("NO"),
+                    ])
+                }
+            }
+        } else if tname == "views" {
+            let _ = register_info_schema_table(mut scratch, mut sref, 12106u32, "views", [
+                vcol(1u16, "table_catalog", 25u32),
+                vcol(2u16, "table_schema", 25u32),
+                vcol(3u16, "table_name", 25u32),
+                vcol(4u16, "view_definition", 25u32),
+            ])
+        } else if tname == "referential_constraints" {
+            let _ = register_info_schema_table(mut scratch, mut sref, 12107u32, "referential_constraints", [
+                vcol(1u16, "constraint_catalog", 25u32),
+                vcol(2u16, "constraint_schema", 25u32),
+                vcol(3u16, "constraint_name", 25u32),
+                vcol(4u16, "update_rule", 25u32),
+                vcol(5u16, "delete_rule", 25u32),
+            ])
+        } else if tname == "check_constraints" {
+            let _ = register_info_schema_table(mut scratch, mut sref, 12108u32, "check_constraints", [
+                vcol(1u16, "constraint_catalog", 25u32),
+                vcol(2u16, "constraint_schema", 25u32),
+                vcol(3u16, "constraint_name", 25u32),
+                vcol(4u16, "check_clause", 25u32),
+            ])
         } else if tname == "schemata" {
             let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12104u32, "schemata", [
                 vcol(1u16, "catalog_name", 25u32),
