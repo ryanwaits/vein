@@ -818,6 +818,7 @@ fn pg_type_catalog_rows() -> Vec<(i64, str, i64, str, str, i64, i64)> {
 
 fn col_default_expr_text(c: DynColDef) -> str {
     if c.default_kind == DEF_NOW { return "now()" }
+    if c.default_kind == DEF_NOW_OFFSET { return "(now() + '${c.default_lit} microseconds'::interval)" }
     if c.default_kind == DEF_GEN_UUID { return "gen_random_uuid()" }
     if c.default_kind == DEF_NEXTVAL { return "nextval('${c.default_lit}'::regclass)" }
     if c.default_kind == DEF_LITERAL { return c.default_lit.clone() }
@@ -1155,6 +1156,7 @@ pub fn build_pg_catalog_scratch(
                 vcol(8u16, "confkey", 1005u32),
                 vcol(9u16, "convalidated", 16u32),
                 vcol(10u16, "conindid", 26u32),
+                vcol(11u16, "confdeltype", 25u32),
             ])
             if populate_rows {
                 let con_oid: i64 = 60000i64
@@ -1179,6 +1181,7 @@ pub fn build_pg_catalog_scratch(
                                 .Null,
                                 .Bool(true),
                                 .Int(idx_oid),
+                                .Text(" "),
                             ])
                             con_oid += 1i64
                         }
@@ -1195,6 +1198,7 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Bool(true),
                             .Int(0i64),
+                            .Text(" "),
                         ])
                         con_oid += 1i64
                     }
@@ -1206,6 +1210,10 @@ pub fn build_pg_catalog_scratch(
                             .Some(ro) => ro.to_i64(),
                             .None => 0i64,
                         }
+                        let del_code: str = if fk.on_delete == FK_CASCADE { "c" }
+                            else if fk.on_delete == FK_SET_NULL { "n" }
+                            else if fk.on_delete == FK_RESTRICT { "r" }
+                            else { "a" }
                         vrow_push(mut scratch, mut sref, toid, [
                             .Int(con_oid),
                             .Text(fk.name.clone()),
@@ -1217,6 +1225,7 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Bool(true),
                             .Int(0i64),
+                            .Text(del_code),
                         ])
                         con_oid += 1i64
                     }
@@ -1237,6 +1246,7 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Bool(true),
                             .Int(0i64),
+                            .Text(" "),
                         ])
                         con_oid += 1i64
                     }
@@ -1319,7 +1329,7 @@ pub fn build_pg_catalog_scratch(
                     for tri in 0..sch.triggers.len() {
                         let tr: DynTriggerDef = sch.triggers[tri]
                         // PG tgtype bitmask: bit0=ROW(1), bit1=BEFORE(2), bit2=INSERT(4), bit3=DELETE(8), bit4=UPDATE(16)
-                        let tgtype: i64 = 1i64
+                        let tgtype: i64 = (if tr.for_each_row { 1i64 } else { 0i64 })
                             + (if tr.timing == TRIG_BEFORE { 2i64 } else { 0i64 })
                             + (if (tr.events & TRIG_INSERT) != 0u8 { 4i64 } else { 0i64 })
                             + (if (tr.events & TRIG_DELETE) != 0u8 { 8i64 } else { 0i64 })

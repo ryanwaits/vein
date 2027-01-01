@@ -588,21 +588,6 @@ test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs
             let sb_view: Vec<QueryResult> = sql_exec_params(mut eng, mut sb, "SELECT name FROM events", [])?
             assert sb_view[0u64].rows.len() == 0u64
 
-            // Competing write from Session B to same branch MUST fail with 55P03!
-            let lock_err: str = try {
-                let _ = sql_exec_params(
-                    mut eng,
-                    mut sb,
-                    "INSERT INTO events (name) VALUES ('b_conflict')",
-                    [],
-                )?
-                ""
-            } catch {
-                SqlError { sqlstate, .. } => sqlstate,
-                _ => ?,
-            }
-            assert lock_err == "55P03"
-
             // CREATE DATABASE TEMPLATE fork MUST see ONLY committed root (0 rows)!
             let _ = sql_exec_params(mut eng, mut sb, "CREATE DATABASE snap_clean TEMPLATE main", [])?
             let s_snap: SessionState = session_new()
@@ -610,9 +595,13 @@ test "m1a: two-session tx isolation, 55P03 writer lock, user events table, UUIDs
             let snap_view: Vec<QueryResult> = sql_exec_params(mut eng, mut s_snap, "SELECT name FROM events", [])?
             assert snap_view[0u64].rows.len() == 0u64
 
-            // Session A ROLLBACK: releases lock and leaves main clean
-            let _ = sql_exec_params(mut eng, mut sa, "ROLLBACK", [])?
+            // Concurrent MVCC write from Session B while Session A's tx is open succeeds without blocking!
             let _ = sql_exec_params(mut eng, mut sb, "INSERT INTO events (name) VALUES ('committed_b')", [])?
+
+            // Session A ROLLBACK: drops Session A's uncommitted rows while preserving Session B's committed row!
+            let _ = sql_exec_params(mut eng, mut sa, "ROLLBACK", [])?
+            let after_rb: Vec<QueryResult> = sql_exec_params(mut eng, mut sb, "SELECT name FROM events", [])?
+            assert after_rb[0u64].rows.len() == 1u64
 
             // Session A commits a new tx
             let _ = sql_exec_params(mut eng, mut sa, "BEGIN", [])?
@@ -936,15 +925,25 @@ test "m2b: constraints (23502/23505/23514/23503/42P10), ON CONFLICT DO UPDATE, F
             assert r_dn[0u64].rows.len() == 1u64
             assert query_result_cell_text(r_dn[0u64], 0u64, 0u64) == "4"
 
-            // ON CONFLICT (id) DO UPDATE SET ... with EXCLUDED + WHERE filter + intra-batch duplicate
+            // ON CONFLICT (id) DO UPDATE SET ... with EXCLUDED + WHERE filter + intra-batch duplicate -> PG 21000
             let r_du: Vec<QueryResult> = sql_exec_params(
                 mut eng,
                 mut s,
-                "INSERT INTO parents (id, code) VALUES (4, 'beta2'), (4, 'beta3') ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code WHERE parents.id = 4 RETURNING id, code",
+                "INSERT INTO parents (id, code) VALUES (4, 'beta2') ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code WHERE parents.id = 4 RETURNING id, code",
                 [],
             )?
-            assert r_du[0u64].rows.len() == 2u64
-            assert query_result_cell_text(r_du[0u64], 1u64, 1u64) == "beta3"
+            assert r_du[0u64].rows.len() == 1u64
+            assert query_result_cell_text(r_du[0u64], 0u64, 1u64) == "beta2"
+            let c_21000: str = try {
+                let _ = sql_exec_params(
+                    mut eng,
+                    mut s,
+                    "INSERT INTO parents (id, code) VALUES (4, 'dup1'), (4, 'dup2') ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code",
+                    [],
+                )?
+                ""
+            } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
+            assert c_21000 == "21000"
 
             // ON CONFLICT on non-unique column -> 42P10
             let c_42p10: str = try {
@@ -968,10 +967,10 @@ test "m2b: constraints (23502/23505/23514/23503/42P10), ON CONFLICT DO UPDATE, F
         let s2: SessionState = session_new()
         let q: Vec<QueryResult> = sql_exec_params(mut eng2, mut s2, "SELECT id, code FROM parents WHERE id = 4", [])?
         assert q[0u64].rows.len() == 1u64
-        assert query_result_cell_text(q[0u64], 0u64, 1u64) == "beta3"
+        assert query_result_cell_text(q[0u64], 0u64, 1u64) == "beta2"
         // UNIQUE constraint MUST still fire after WAL reopen!
         let dup_after: str = try {
-            let _ = sql_exec_params(mut eng2, mut s2, "INSERT INTO parents (id, code) VALUES (99, 'beta3')", [])?
+            let _ = sql_exec_params(mut eng2, mut s2, "INSERT INTO parents (id, code) VALUES (99, 'beta2')", [])?
             ""
         } catch { SqlError { sqlstate, .. } => sqlstate, _ => ? }
         assert dup_after == "23505"

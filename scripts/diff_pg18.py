@@ -483,6 +483,107 @@ def main():
                 failed += 1
                 print(f"  ✗ tx.savepoint_verify: {e}", file=sys.stderr)
 
+            # 12. v0.5.8-beta generic PG parity: interval cast, queryable sequence, OVERRIDING SYSTEM VALUE,
+            #     ON CONFLICT intra-batch 21000, strict int cast 22P02, ON COMMIT DROP,
+            #     FOR EACH STATEMENT REFERENCING NEW/OLD TABLE, correlated LATERAL on derived table,
+            #     current_user, overflowing NUMERIC literal
+            v58_cases = [
+                ("v58.interval_cast", "SELECT ('2025-01-01 00:00:00+00'::timestamptz + '30 minutes'::interval) = '2025-01-01 00:30:00+00'::timestamptz"),
+                ("v58.current_user_nonempty", "SELECT length(current_user) > 0, length(session_user) > 0"),
+                ("v58.numeric_i64_overflow", "SELECT 99999999999999999999 > 1000000000"),
+                ("v58.strict_int_22P02", "INSERT INTO users (id, email) VALUES ('not_a_number', 'bad@example.com')", True),
+                ("v58.upsert_intrabatch_21000", """
+                    INSERT INTO orders (id, user_id, amount, status)
+                    VALUES (901, 2, '1.0000', 'open'), (901, 2, '2.0000', 'paid')
+                    ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status
+                """, True),
+                ("v58.chr_and_current_setting", "SELECT chr(124), current_setting('standard_conforming_strings')"),
+                ("v58.regnamespace", "SELECT 'public'::regnamespace::int"),
+                ("v58.correlated_lateral_derived", """
+                    SELECT base.uid, lat.top_amt
+                    FROM (SELECT id AS uid FROM users WHERE id <= 2 ORDER BY id) base
+                    CROSS JOIN LATERAL (
+                        SELECT max(o.amount) AS top_amt FROM orders o WHERE o.user_id = base.uid
+                    ) lat
+                    ORDER BY base.uid
+                """),
+            ]
+            for item in v58_cases:
+                name, sql = item[0], item[1]
+                expect_err = item[2] if len(item) > 2 else False
+                try:
+                    msg = run_case(cpg, cv, name, sql, expect_error=expect_err)
+                    passed += 1
+                    print(f"  ✓ {name}: {msg}")
+                except AssertionError as e:
+                    failed += 1
+                    print(f"  ✗ {e}", file=sys.stderr)
+
+            # Queryable sequence + OVERRIDING SYSTEM VALUE
+            try:
+                for cur in (cpg, cv):
+                    cur.execute("CREATE SEQUENCE v58_seq START 42")
+                    cur.execute("SELECT nextval('v58_seq')")
+                    cur.execute("CREATE TABLE v58_id (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tag text)")
+                    cur.execute("INSERT INTO v58_id (id, tag) OVERRIDING SYSTEM VALUE VALUES (77, 'explicit')")
+                msg1 = run_case(cpg, cv, "v58.seq_queryable", "SELECT last_value, is_called FROM v58_seq")
+                msg2 = run_case(cpg, cv, "v58.overriding_system_value", "SELECT id, tag FROM v58_id")
+                passed += 2
+                print(f"  ✓ v58.seq_queryable: {msg1}")
+                print(f"  ✓ v58.overriding_system_value: {msg2}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v58.seq_or_identity: {e}", file=sys.stderr)
+
+            # ON COMMIT DROP
+            try:
+                for conn in (pg_conn, v_conn):
+                    conn.autocommit = False
+                    with conn.cursor() as cur:
+                        cur.execute("CREATE TEMP TABLE v58_tmp (k int) ON COMMIT DROP")
+                        cur.execute("INSERT INTO v58_tmp VALUES (1)")
+                    conn.commit()
+                    conn.autocommit = True
+                msg = run_case(cpg, cv, "v58.on_commit_drop", "SELECT * FROM v58_tmp", expect_error=True)
+                passed += 1
+                print(f"  ✓ v58.on_commit_drop: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v58.on_commit_drop: {e}", file=sys.stderr)
+
+            # FOR EACH STATEMENT REFERENCING NEW TABLE / OLD TABLE
+            try:
+                stmt_trig_ddl = """
+                    CREATE TABLE v58_src (id int PRIMARY KEY, val text);
+                    CREATE TABLE v58_audit (op text, k int);
+                    CREATE FUNCTION v58_log_ins() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO v58_audit (op, k) SELECT 'I', id FROM new_rows;
+                        RETURN NULL;
+                    END;
+                    $$;
+                    CREATE FUNCTION v58_log_del() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO v58_audit (op, k) SELECT 'D', id FROM old_rows;
+                        RETURN NULL;
+                    END;
+                    $$;
+                    CREATE TRIGGER v58_t_ins AFTER INSERT ON v58_src
+                        REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION v58_log_ins();
+                    CREATE TRIGGER v58_t_del AFTER DELETE ON v58_src
+                        REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION v58_log_del();
+                    INSERT INTO v58_src VALUES (1, 'a'), (2, 'b');
+                    DELETE FROM v58_src WHERE id = 1;
+                """
+                for cur in (cpg, cv):
+                    cur.execute(stmt_trig_ddl)
+                msg = run_case(cpg, cv, "v58.stmt_transition_triggers", "SELECT op, k FROM v58_audit ORDER BY op, k")
+                passed += 1
+                print(f"  ✓ v58.stmt_transition_triggers: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v58.stmt_transition_triggers: {e}", file=sys.stderr)
+
         print(f"\n=== PG 18 DIFFERENTIAL PARITY SUMMARY: {passed}/{passed + failed} PASSED (0-diff vs PostgreSQL 18) ===")
     finally:
         srv.terminate()

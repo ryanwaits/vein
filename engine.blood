@@ -106,6 +106,8 @@ pub struct TxOverlay {
     pub pending_deltas: Vec<ZDelta>
     pub wal_buf: Vec<WalRecord>
     pub savepoints: Vec<TxSavepoint>
+    pub saved_user_schemas: Vec<str> = []
+    pub schema_mutated: bool = false
 }
 
 pub linear struct VeinEngine {
@@ -133,6 +135,7 @@ pub linear struct VeinEngine {
     pub user_schemas: Vec<str>
     pub group_commit_active: bool
     pub group_sync_needed: bool
+    pub role_schema_grants: Map<str, u8> = Map.new()
 }
 
 fn new_main_branch() -> Branch {
@@ -343,6 +346,9 @@ pub fn apply_dyn_wal_op(
                 update_cols: ucs,
                 when_sql: trig.when_sql.clone(),
                 func_name: trig.func_name.clone(),
+                for_each_row: trig.for_each_row,
+                new_table: trig.new_table.clone(),
+                old_table: trig.old_table.clone(),
             })
         }
         .DropTrigger { table_oid, name } => {
@@ -412,7 +418,30 @@ fn replay_wal_records(
                 }
             }
             .CreateBranch { parent_id, fork_lsn, name } => {
-                if branches.remove(parent_id) is .Some(parent_b) {
+                if parent_id == 0xFFFF_FFFFu32 {
+                    let new_id: u32 = rec_bid
+                    if new_id >= next_branch_id {
+                        next_branch_id = new_id + 1u32
+                    }
+                    let empty_dyn: CatalogRef = dyn_store_new_empty_catalog(mut dyn_store)
+                    let b = Branch {
+                        id: new_id,
+                        name: name.clone(),
+                        parent_id: 0u32,
+                        fork_lsn,
+                        head_lsn: rec_lsn,
+                        alive: true,
+                        row_count: 0u64,
+                        page_root: page_root_empty(),
+                        idx_root: index_root_empty(),
+                        ivm_root: ivm_root_empty(),
+                        pending_deltas: [],
+                        dyn_ref: empty_dyn,
+                    }
+                    branches.insert(new_id, move b)
+                    name_to_id.insert(name.clone(), new_id)
+                    branches_created += 1u64
+                } else if branches.remove(parent_id) is .Some(parent_b) {
                     flush_branch_ivm_inner(mut ivm, mut parent_b)
                     let forked_pages: PageRoot = page_root_fork(mut pages, parent_b.page_root)
                     let forked_idx: IdxRoot = index_root_fork(mut index, parent_b.idx_root)
@@ -855,6 +884,8 @@ pub fn engine_tx_begin_iso(
         pending_deltas: [],
         wal_buf: [],
         savepoints: [],
+        saved_user_schemas: eng.user_schemas.slice(0u64, eng.user_schemas.len()),
+        schema_mutated: false,
     }
     eng.active_txs.insert(tx_id, move overlay)
     tx_id
@@ -867,12 +898,21 @@ pub fn engine_tx_set_isolation(mut eng: VeinEngine, tx_id: u64, isolation: Isola
     }
 }
 
+pub fn engine_tx_mark_schema_mutated(mut eng: VeinEngine, active_tx: Option<u64>) {
+    if active_tx is .Some(tid) {
+        if eng.active_txs.remove(tid) is .Some(ov) {
+            ov.schema_mutated = true
+            eng.active_txs.insert(tid, move ov)
+        }
+    }
+}
+
 /// PostgreSQL default READ COMMITTED: refresh the read snapshot at the start of
 /// every statement if no local writes have occurred yet (so a session waking from
 /// `pg_advisory_xact_lock` or `FOR UPDATE` immediately sees newly committed rows).
 pub fn engine_tx_refresh_read_snapshot(mut eng: VeinEngine, tx_id: u64) {
     let .Some(ov_v) = eng.active_txs.get_view(tx_id) else { return }
-    if ov_v.isolation != .ReadCommitted || ov_v.has_writes { return }
+    if ov_v.isolation != .ReadCommitted { return }
     let bid: u32 = ov_v.branch_id
     let cur_base: u64 = ov_v.base_lsn
     let .Some(b_v) = eng.branches.get_view(bid) else { return }
@@ -880,10 +920,35 @@ pub fn engine_tx_refresh_read_snapshot(mut eng: VeinEngine, tx_id: u64) {
 
     let .Some(ov) = eng.active_txs.remove(tx_id) else { return }
     if eng.branches.remove(bid) is .Some(b) {
-        dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
-        ov.dyn_ref = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
-        ov.base_lsn = b.head_lsn
+        let new_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+        let new_base_lsn: u64 = b.head_lsn
         eng.branches.insert(bid, move b)
+        if ov.wal_buf.len() > 0u64 {
+            let dummy_ts: i64 = 0i64
+            let old_buf: Vec<WalRecord> = std.mem.take(mut ov.wal_buf)
+            let new_wal_buf: Vec<WalRecord> = Vec.with_capacity(old_buf.len())
+            for rec in move old_buf {
+                let rec_bid: u32 = rec.branch_id
+                let eff_op: WalOp = match move rec.op {
+                    .DynInsert { table_oid, row_id, vals } => {
+                        let eff_rid: u64 = match dyn_store_table_state(eng.dyn_store, new_ref, table_oid) {
+                            .Some(ts) => {
+                                if row_id < ts.next_row_id { ts.next_row_id } else { row_id }
+                            }
+                            .None => row_id,
+                        }
+                        .DynInsert { table_oid, row_id: eff_rid, vals }
+                    }
+                    other => other,
+                }
+                apply_dyn_wal_op(mut eng.dyn_store, mut new_ref, eff_op, mut dummy_ts)
+                new_wal_buf.push(WalRecord { lsn: 0u64, branch_id: rec_bid, op: move eff_op })
+            }
+            ov.wal_buf = move new_wal_buf
+        }
+        dyn_catalog_release(mut eng.dyn_store, ov.dyn_ref)
+        ov.dyn_ref = new_ref
+        ov.base_lsn = new_base_lsn
     }
     eng.active_txs.insert(tx_id, move ov)
 }
@@ -999,8 +1064,10 @@ pub fn engine_visible_catalog(eng: VeinEngine, branch_id: u32, active_tx: Option
     b.dyn_ref
 }
 
-/// Acquires the M1-M2 single-writer branch lock on first write inside an explicit tx.
-fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError } {
+/// Acquires a write overlay on first write inside an explicit tx.
+/// Built-in `events` writes pass `lock_branch = true` (single-writer lock);
+/// dynamic-table writes pass `lock_branch = false` (concurrent MVCC with commit-time rebase).
+fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64, lock_branch: bool) fails { EngineError } {
     let .Some(ov_view) = eng.active_txs.get_view(tx_id) else {
         fail .BranchNotFound { name: "tx#$tx_id" }
     }
@@ -1008,8 +1075,15 @@ fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError
     let already_writing: bool = ov_view.has_writes
     let base_lsn: u64 = ov_view.base_lsn
     engine_check_branch_alive(eng, bid_u32)?
-    check_branch_unlocked_for(eng, bid_u32, tx_id)?
-    if already_writing { return }
+    if lock_branch {
+        check_branch_unlocked_for(eng, bid_u32, tx_id)?
+    }
+    if already_writing {
+        if lock_branch {
+            eng.branch_write_lock.insert(bid_u32, tx_id)
+        }
+        return
+    }
 
     let .Some(mut_ov) = eng.active_txs.remove(tx_id) else {
         fail .BranchNotFound { name: "tx#$tx_id" }
@@ -1028,7 +1102,9 @@ fn tx_acquire_write_overlay(mut eng: VeinEngine, tx_id: u64) fails { EngineError
         eng.branches.insert(bid_u32, move b)
     }
     mut_ov.has_writes = true
-    eng.branch_write_lock.insert(bid_u32, tx_id)
+    if lock_branch {
+        eng.branch_write_lock.insert(bid_u32, tx_id)
+    }
     eng.active_txs.insert(tx_id, move mut_ov)
 }
 
@@ -1067,8 +1143,50 @@ pub fn engine_tx_commit(
         fail .BranchNotFound { name: "branch#${ov.branch_id}" }
     }
 
+    // If another tx committed concurrently on this branch while `ov` was open,
+    // rebase `ov.wal_buf` onto the current live branch catalog (renumbering colliding
+    // DynInsert row_ids so WAL and in-memory state stay 100% consistent).
+    let needs_rebase: bool = match eng.branches.get_view(ov.branch_id) {
+        .Some(bv) => bv.head_lsn != ov.base_lsn,
+        .None => false,
+    }
+    let publish_ref: CatalogRef = ov.dyn_ref
+    if needs_rebase {
+        if eng.branches.remove(ov.branch_id) is .Some(b) {
+            let rebased_ref: CatalogRef = dyn_catalog_fork(mut eng.dyn_store, mut b.dyn_ref)
+            eng.branches.insert(ov.branch_id, move b)
+            let dummy_ts: i64 = 0i64
+            let old_buf: Vec<WalRecord> = std.mem.take(mut ov.wal_buf)
+            let new_wal_buf: Vec<WalRecord> = Vec.with_capacity(old_buf.len())
+            for rec in move old_buf {
+                let rec_bid: u32 = rec.branch_id
+                let eff_op: WalOp = match move rec.op {
+                    .DynInsert { table_oid, row_id, vals } => {
+                        let eff_rid: u64 = match dyn_store_table_state(eng.dyn_store, rebased_ref, table_oid) {
+                            .Some(ts) => {
+                                if row_id < ts.next_row_id {
+                                    ts.next_row_id
+                                } else {
+                                    row_id
+                                }
+                            }
+                            .None => row_id,
+                        }
+                        .DynInsert { table_oid, row_id: eff_rid, vals }
+                    }
+                    other => other,
+                }
+                apply_dyn_wal_op(mut eng.dyn_store, mut rebased_ref, eff_op, mut dummy_ts)
+                new_wal_buf.push(WalRecord { lsn: 0u64, branch_id: rec_bid, op: move eff_op })
+            }
+            dyn_catalog_release(mut eng.dyn_store, publish_ref)
+            publish_ref = rebased_ref
+            ov.wal_buf = move new_wal_buf
+        }
+    }
+
     // Write + sync WAL FIRST; on failure, writer is poisoned and branch stays untouched!
-    let ov_ref: CatalogRef = ov.dyn_ref
+    let ov_ref: CatalogRef = publish_ref
     errdefer dyn_catalog_release(mut eng.dyn_store, ov_ref)
     let eff_dur: DurabilityMode = engine_effective_durability(mut eng)
     let new_next_lsn: u64 = wal_append_tx(
@@ -1112,6 +1230,9 @@ pub fn engine_tx_rollback(mut eng: VeinEngine, tx_id: u64) {
     let .Some(ov) = eng.active_txs.remove(tx_id) else {
         return
     }
+    if ov.schema_mutated {
+        eng.user_schemas = ov.saved_user_schemas
+    }
     release_tx_savepoints(mut eng.dyn_store, ov.savepoints.view_of())
     if eng.branch_write_lock.lookup(ov.branch_id) is .Some(holder) {
         if holder == tx_id {
@@ -1138,12 +1259,23 @@ pub fn engine_apply_dyn_ops(
     engine_check_branch_alive(eng, branch_id)?
 
     if active_tx is .Some(tid) {
-        tx_acquire_write_overlay(mut eng, tid)?
+        tx_acquire_write_overlay(mut eng, tid, false)?
         let .Some(ov) = eng.active_txs.remove(tid) else {
             fail .BranchNotFound { name: "tx#$tid" }
         }
         let dummy_ts: i64 = 0i64
         for op in move ops {
+            // PostgreSQL sequences (`nextval`) are non-transactional: mirror non-drop SeqSet
+            // into the live branch immediately so concurrent sessions never draw duplicate IDs.
+            match op {
+                .SeqSet { seq_name, current_val, is_called, step, is_drop } => {
+                    if !is_drop && eng.branches.remove(branch_id) is .Some(b) {
+                        dyn_store_seq_put(mut eng.dyn_store, mut b.dyn_ref, seq_name, SeqState { current_val, step, is_called })
+                        eng.branches.insert(branch_id, move b)
+                    }
+                }
+                _ => (),
+            }
             apply_dyn_wal_op(mut eng.dyn_store, mut ov.dyn_ref, op, mut dummy_ts)
             ov.wal_buf.push(WalRecord { lsn: 0u64, branch_id, op: move op })
         }
@@ -1151,8 +1283,7 @@ pub fn engine_apply_dyn_ops(
         return
     }
 
-    // Autocommit: verify no active writer tx holds this branch, write WAL FIRST, then apply IN PLACE!
-    check_branch_unlocked_for(eng, branch_id, 0u64)?
+    // Autocommit: write WAL FIRST, then apply IN PLACE!
     if ops.len() == 1u64 {
         let lsn: u64 = eng.next_lsn
         let op0: WalOp = ops.pop() catch { NotFound => .DropBranch }
@@ -1285,6 +1416,51 @@ pub fn engine_insert_batch(
     base_lsn + rows.len - 1u64
 }
 
+/// Creates a fresh empty database (`CREATE DATABASE <name>` without `TEMPLATE`).
+pub fn engine_create_empty_branch(
+    mut eng: VeinEngine,
+    name: str,
+) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, EngineError } {
+    if eng.name_to_id.contains(name) {
+        fail .BranchExists { name: name.clone() }
+    }
+    let lsn: u64 = eng.next_lsn
+    let new_id: u32 = eng.next_branch_id
+    let rec = WalRecord {
+        lsn,
+        branch_id: new_id,
+        op: .CreateBranch { parent_id: 0xFFFF_FFFFu32, fork_lsn: 0u64, name: name.clone() },
+    }
+    wal_append(mut eng.wal, rec, eng.durability) catch {
+        WalError.WriterPoisoned => fail .WalFailure { err: .WriterPoisoned },
+        WalError.PayloadTooLarge => fail .WalFailure { err: .PayloadTooLarge },
+        WalError.CorruptHeader => fail .WalFailure { err: .CorruptHeader },
+        WalError.CorruptRecord => fail .WalFailure { err: .CorruptRecord },
+        WalError.InvalidUtf8 => fail .WalFailure { err: .InvalidUtf8 },
+        _ => ?,
+    }
+    eng.next_lsn += 1u64
+    eng.next_branch_id += 1u32
+    let empty_dyn: CatalogRef = dyn_store_new_empty_catalog(mut eng.dyn_store)
+    eng.branches.insert(new_id, Branch {
+        id: new_id,
+        name: name.clone(),
+        parent_id: 0u32,
+        fork_lsn: 0u64,
+        head_lsn: lsn,
+        alive: true,
+        row_count: 0u64,
+        page_root: page_root_empty(),
+        idx_root: index_root_empty(),
+        ivm_root: ivm_root_empty(),
+        pending_deltas: [],
+        dyn_ref: empty_dyn,
+    })
+    eng.name_to_id.insert(name.clone(), new_id)
+    eng.branches_created += 1u64
+    new_id
+}
+
 /// True O(1) zero-copy CoW branch creation (sees ONLY committed parent root!).
 pub fn engine_create_branch(
     mut eng: VeinEngine,
@@ -1373,6 +1549,43 @@ pub fn engine_drop_branch(
     }
     let _ = eng.name_to_id.remove(name)
     let _ = eng.branch_write_lock.remove(bid_u32)
+}
+
+pub const ACL_USAGE: u8 = 1u8
+pub const ACL_SELECT: u8 = 2u8
+pub const ACL_WRITE: u8 = 4u8
+pub const ACL_DDL: u8 = 8u8
+
+pub fn engine_apply_grant_revoke(
+    mut eng: VeinEngine,
+    is_grant: bool,
+    priv_bits: u8,
+    schema: str,
+    roles: [str],
+) {
+    let sch_lo: str = std.text.ascii_lower_str(schema)
+    for i in 0..roles.len {
+        let role_lo: str = std.text.ascii_lower_str(roles[i])
+        let key: str = "${role_lo}:${sch_lo}"
+        let cur: u8 = eng.role_schema_grants.lookup(key) ?? 0u8
+        let next: u8 = if is_grant { cur | priv_bits } else { cur & (255u8 ^ priv_bits) }
+        eng.role_schema_grants.insert(key, next)
+    }
+}
+
+pub fn engine_role_has_schema_priv(
+    eng: VeinEngine,
+    role: str,
+    schema: str,
+    need_bit: u8,
+) -> bool {
+    let role_lo: str = std.text.ascii_lower_str(role)
+    if role_lo == "postgres" || role_lo.len() == 0u64 { return true }
+    let sch_lo: str = std.text.ascii_lower_str(schema)
+    if sch_lo == "pg_catalog" || sch_lo == "information_schema" { return true }
+    let cur: u8 = eng.role_schema_grants.lookup("${role_lo}:${sch_lo}") ?? 0u8
+    let pub_cur: u8 = eng.role_schema_grants.lookup("public:${sch_lo}") ?? 0u8
+    ((cur | pub_cur) & need_bit) != 0u8
 }
 
 /// Ensures branch DBSP materialized view is causally caught up to `branch.head_lsn`.

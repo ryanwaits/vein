@@ -604,10 +604,12 @@ fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
         else if name == "int2" || name == "smallint" || name == "smallserial" { 21u32 }
         else if name == "int4" || name == "int" || name == "integer" || name == "serial" { 23u32 }
         else if name == "oid" || name == "regclass" { 26u32 }
+        else if name == "regnamespace" { 4089u32 }
         else if name == "float8" || name == "double precision" || name == "real" || name == "float4" { 701u32 }
         else if name == "varchar" || name == "character varying" || name == "char" || name == "character" { 1043u32 }
         else if name == "timestamp" || name == "timestamp without time zone" { 1114u32 }
         else if name == "timestamptz" || name == "timestamp with time zone" { 1184u32 }
+        else if name == "interval" { 1186u32 }
         else if name == "numeric" || name == "decimal" { 1700u32 }
         else if name == "uuid" { 2950u32 }
         else if name == "jsonb" || name == "json" { 3802u32 }
@@ -622,6 +624,7 @@ fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
     if base == 20u32 { return 1016u32 }
     if base == 1114u32 { return 1115u32 }
     if base == 1184u32 { return 1185u32 }
+    if base == 1186u32 { return 1187u32 }
     if base == 1700u32 { return 1231u32 }
     if base == 2950u32 { return 2951u32 }
     if base == 3802u32 { return 3807u32 }
@@ -987,10 +990,18 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
         return expr_arena_push(mut arena, .Bool(false))
     }
 
-    // CURRENT_TIMESTAMP -> zero-arg FuncCall("current_timestamp")
+    // Zero-arg SQL standard niladic functions (no parentheses)
     if tok_is_kw(p.sql, tk, "current_timestamp") {
         p.pos += 1u64
         return expr_arena_push(mut arena, .FuncCall { name: "current_timestamp", args: [], star: false, distinct: false })
+    }
+    if tok_is_kw(p.sql, tk, "current_date") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .FuncCall { name: "current_date", args: [], star: false, distinct: false })
+    }
+    if tok_is_kw(p.sql, tk, "current_user") || tok_is_kw(p.sql, tk, "session_user") {
+        p.pos += 1u64
+        return expr_arena_push(mut arena, .FuncCall { name: "current_user", args: [], star: false, distinct: false })
     }
 
     // ARRAY[e1, e2, ...]
@@ -1046,8 +1057,11 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
         p.pos += 1u64
         let raw: str = tok_raw(p.sql, tk)
         let v_opt: Option<i64> = try std.num.parse_i64(raw)
-        let .Some(v) = v_opt else { fail syn_err("integer literal out of range: $raw") }
-        return expr_arena_push(mut arena, .Int(v))
+        if v_opt is .Some(v) {
+            return expr_arena_push(mut arena, .Int(v))
+        }
+        // In PostgreSQL, integer literals overflowing int8 are promoted to NUMERIC!
+        return expr_arena_push(mut arena, .Float(raw))
     }
     if tk.kind == .FloatLit {
         p.pos += 1u64
@@ -1436,7 +1450,15 @@ fn p_parse_table_constraint(mut p: Parser, table_name: str) -> Option<AstTableCo
             p_expect_kw(mut p, "distinct")?
         }
         let cols: Vec<str> = p_parse_ident_list_parens(mut p)?
-        let nm: str = if cname.len() > 0u64 { cname } else { "${table_name}_unique" }
+        let nm: str = if cname.len() > 0u64 {
+            cname
+        } else if cols.len() > 0u64 {
+            let joined: str = std.text.join(cols, "_")
+            let full: str = "${table_name}_${joined}_key"
+            if full.len() > 63u64 { full[0u64..63u64].clone() } else { full }
+        } else {
+            "${table_name}_unique"
+        }
         return .Some(.Unique { name: nm, cols, nulls_not_distinct })
     }
     if p_eat_kw(mut p, "check") {
@@ -1732,13 +1754,60 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .DoBlock { body }
     }
 
-    if p_eat_kw(mut p, "grant") {
+    if p_eat_kw(mut p, "grant") || p_eat_kw(mut p, "revoke") {
+        let is_grant: bool = std.text.ascii_lower_str(tok_raw(p.sql, p.toks[p.pos - 1u64])) == "grant"
+        let priv_bits: u8 = 0u8
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof && !p_is_kw(p, "on") {
+            let kw: str = std.text.ascii_lower_str(tok_raw(p.sql, p_bump(mut p)))
+            if kw == "all" { priv_bits |= 15u8 }
+            else if kw == "usage" { priv_bits |= 1u8 }
+            else if kw == "select" { priv_bits |= 2u8 }
+            else if kw == "insert" || kw == "update" || kw == "delete" || kw == "truncate" { priv_bits |= 4u8 }
+            else if kw == "create" { priv_bits |= 8u8 }
+        }
+        let target_schema: str = "public"
+        if p_eat_kw(mut p, "on") {
+            if p_eat_kw(mut p, "all") {
+                let _ = p_eat_kw(mut p, "tables") || p_eat_kw(mut p, "sequences") || p_eat_kw(mut p, "functions")
+                let _ = p_eat_kw(mut p, "in")
+                if p_eat_kw(mut p, "schema") {
+                    target_schema = p_expect_ident(mut p) catch { _ => "public" }
+                }
+            } else if p_eat_kw(mut p, "schema") {
+                target_schema = p_expect_ident(mut p) catch { _ => "public" }
+            } else {
+                let _ = p_eat_kw(mut p, "table")
+                if p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent {
+                    let first: str = p_expect_ident(mut p) catch { _ => "public" }
+                    if p_eat_kind(mut p, .Dot) {
+                        target_schema = first
+                        let _ = p_expect_ident(mut p) catch { _ => "" }
+                    }
+                }
+            }
+        }
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof && !p_is_kw(p, "to") && !p_is_kw(p, "from") {
+            p.pos += 1u64
+        }
+        let roles: Vec<str> = []
+        if p_eat_kw(mut p, "to") || p_eat_kw(mut p, "from") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
+                if p_is_kw(p, "with") || p_is_kw(p, "cascade") || p_is_kw(p, "restrict") { break }
+                if p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent {
+                    if (try p_expect_ident(mut p)) is .Ok(r) {
+                        roles.push(r)
+                    }
+                } else {
+                    p.pos += 1u64
+                }
+            }
+        }
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-        return .NoOpDcl { tag: "GRANT" }
+        return .GrantRevoke { is_grant, priv_bits, schema: target_schema, roles }
     }
-    if p_eat_kw(mut p, "revoke") {
+    if p_eat_kw(mut p, "lock") {
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-        return .NoOpDcl { tag: "REVOKE" }
+        return .LockTable
     }
 
     // CREATE ...
@@ -1824,12 +1893,23 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
             p_expect_kw(mut p, "on")?
             let (schema, table) = p_parse_table_name(mut p)?
-            let for_each_row: bool = true
+            let for_each_row: bool = false
+            let new_table: str = ""
+            let old_table: str = ""
             let when_sql: str = ""
             let func_schema: str = "public"
             let func_name: str = ""
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
-                if p_eat_kw(mut p, "for") {
+                if p_eat_kw(mut p, "referencing") {
+                    while p_is_kw(p, "new") || p_is_kw(p, "old") {
+                        let is_new: bool = p_eat_kw(mut p, "new")
+                        if !is_new { let _ = p_eat_kw(mut p, "old") }
+                        let _ = p_eat_kw(mut p, "table")
+                        let _ = p_eat_kw(mut p, "as")
+                        let alias_nm: str = p_expect_ident(mut p)?
+                        if is_new { new_table = alias_nm } else { old_table = alias_nm }
+                    }
+                } else if p_eat_kw(mut p, "for") {
                     let _ = p_eat_kw(mut p, "each")
                     if p_eat_kw(mut p, "statement") { for_each_row = false }
                     else { let _ = p_eat_kw(mut p, "row"); for_each_row = true }
@@ -1875,6 +1955,8 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 schema,
                 table,
                 for_each_row,
+                new_table,
+                old_table,
                 when_sql,
                 func_schema,
                 func_name,
@@ -1989,6 +2071,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             let cols: Vec<AstColDef> = []
             let constraints: Vec<AstTableConstraint> = []
             let as_select: Option<u32> = .None
+            let on_commit_drop: bool = false
             if p_peek(p).kind == .LParen {
                 p.pos += 1u64
                 while !p_eat_kind(mut p, .RParen) {
@@ -2012,7 +2095,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 if p_eat_kw(mut p, "on") {
                     let _ = p_eat_kw(mut p, "commit")
                     if p_eat_kw(mut p, "drop") {
-                        // accepted
+                        on_commit_drop = true
                     } else if p_eat_kw(mut p, "preserve") || p_eat_kw(mut p, "delete") {
                         let _ = p_eat_kw(mut p, "rows")
                     }
@@ -2028,7 +2111,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                     break
                 }
             }
-            return .CreateTable { if_not_exists, schema, name, cols, constraints, as_select }
+            return .CreateTable { if_not_exists, schema, name, cols, constraints, as_select, on_commit_drop }
         }
         // CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON tbl (cols...) [WHERE pred]
         let is_unique_idx: bool = p_eat_kw(mut p, "unique")
@@ -2516,6 +2599,10 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                 }
             }
         }
+        if p_eat_kw(mut p, "overriding") {
+            let _ = p_eat_kw(mut p, "system") || p_eat_kw(mut p, "user")
+            p_expect_kw(mut p, "value")?
+        }
         let rows: Vec<Vec<ExprId>> = []
         let select_subq: Option<u32> = .None
         if p_is_kw(p, "select") {
@@ -2694,12 +2781,19 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Delete { schema, table, alias, where_expr, returning, using_schema, using_table, using_alias, using_subquery, using_col_aliases }
     }
 
-    // EXPLAIN [FORMAT JSON] SELECT ...
+    // EXPLAIN [FORMAT JSON] [ANALYZE ...] <stmt>
     if p_eat_kw(mut p, "explain") {
-        while p_peek(p).kind != .Eof && !p_is_kw(p, "select") {
+        while p_peek(p).kind != .Eof
+            && !p_is_kw(p, "select")
+            && !p_is_kw(p, "with")
+            && !p_is_kw(p, "insert")
+            && !p_is_kw(p, "update")
+            && !p_is_kw(p, "delete")
+            && !p_is_kw(p, "values")
+        {
             p.pos += 1u64
         }
-        if p_is_kw(p, "select") {
+        if p_peek(p).kind != .Eof && p_peek(p).kind != .Semi {
             let sub: Stmt = p_parse_stmt(mut p, mut arena)?
             match sub {
                 .Select { from_schema, from_table, where_expr, .. } => {

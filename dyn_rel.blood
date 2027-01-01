@@ -379,6 +379,7 @@ pub fn stage_delete_with_fks(
     parent_row_id: u64,
     mut ops: Vec<WalOp>,
     depth: u64,
+    mut cascaded: Vec<(u32, Vec<DynVal>)>,
 ) fails { SqlError } {
     if depth > 16u64 {
         fail SqlError { sqlstate: "54001", message: "foreign key cascade depth limit exceeded", hint: "" }
@@ -397,6 +398,11 @@ pub fn stage_delete_with_fks(
     }
 
     // Delete parent row in scratch first so self-referential FKs don't loop
+    if depth > 0u64 && ds.schemas[p_sid].triggers.len() > 0u64 {
+        let cp_vals: Vec<DynVal> = Vec.with_capacity(p_vals.len())
+        for c in 0..p_vals.len() { cp_vals.push(dyn_val_clone(p_vals[c])) }
+        cascaded.push((parent_oid, move cp_vals))
+    }
     let _ = dyn_store_delete_row(mut ds, mut scratch_ref, parent_oid, parent_row_id)
     ops.push(.DynDelete { table_oid: parent_oid, row_id: parent_row_id })
 
@@ -450,7 +456,7 @@ pub fn stage_delete_with_fks(
 
             if fk.on_delete == FK_CASCADE {
                 for cr in 0..child_rids.len() {
-                    stage_delete_with_fks(mut ds, mut scratch_ref, c_oid, child_rids[cr], mut ops, depth + 1u64)?
+                    stage_delete_with_fks(mut ds, mut scratch_ref, c_oid, child_rids[cr], mut ops, depth + 1u64, mut cascaded)?
                 }
             } else if fk.on_delete == FK_SET_NULL {
                 for cr in 0..child_rids.len() {
@@ -517,6 +523,10 @@ pub struct EvalSessionInfo {
     pub branch_name: str
     pub current_schema: str
     pub deadline_ns: u64
+    pub current_user: str = "postgres"
+    pub statement_timeout: str = "0"
+    pub lock_timeout: str = "0"
+    pub tx_id: i64 = 1i64
 }
 
 pub fn eval_session_info_default() -> EvalSessionInfo {
@@ -540,6 +550,10 @@ pub struct EvalRowCtx {
     pub branch_name: str = "main"
     pub current_schema: str = "public"
     pub deadline_ns: u64 = 0u64
+    pub current_user: str = "postgres"
+    pub statement_timeout: str = "0"
+    pub lock_timeout: str = "0"
+    pub tx_id: i64 = 1i64
     pub window_vals: Map<u32, DynVal> = Map.new()
 }
 
@@ -563,6 +577,10 @@ fn eval_ctx_with_session(
         branch_name: si.branch_name.clone(),
         current_schema: si.current_schema.clone(),
         deadline_ns: si.deadline_ns,
+        current_user: si.current_user.clone(),
+        statement_timeout: si.statement_timeout.clone(),
+        lock_timeout: si.lock_timeout.clone(),
+        tx_id: si.tx_id,
     }
 }
 
@@ -819,6 +837,23 @@ fn eval_expr_ctx_vt(
         }
         .Cast { expr, target } => {
             let v: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            if target.oid == 4089u32 {
+                if v is .Null { return .Null }
+                if v is .Int(_) { return v }
+                let raw: str = std.text.ascii_lower_str(dyn_val_to_cell(v).text.trim())
+                let s: str = if raw.len() >= 2u64 && raw.byte(0u64) == '"' && raw.byte(raw.len() - 1u64) == '"' {
+                    raw[1u64..(raw.len() - 1u64)].clone()
+                } else { raw }
+                if s == "public" { return .Int(2200i64) }
+                if s == "pg_catalog" { return .Int(11i64) }
+                if s == "information_schema" { return .Int(13000i64) }
+                return .Int(2201i64)
+            }
+            if target.oid == 1186u32 {
+                if v is .Int(_) { return v }
+                let us: i64 = sql_parse_interval_us(dyn_val_to_cell(v).text)?
+                return .Int(us)
+            }
             if target.oid == 26u32 {
                 if v is .Null { return .Null }
                 if v is .Int(_) { return v }
@@ -1376,7 +1411,61 @@ fn eval_expr_ctx_vt(
             if name == "pg_backend_pid" { return .Int(ctx.pid.to_i64()) }
             if name == "current_database" || name == "current_branch" { return .Text(ctx.branch_name.clone()) }
             if name == "current_schema" { return .Text(ctx.current_schema.clone()) }
-            if name == "current_user" || name == "session_user" { return .Text("postgres") }
+            if name == "current_user" { return .Text(ctx.current_user.clone()) }
+            if name == "session_user" { return .Text("postgres") }
+            if name == "txid_current" || name == "pg_current_xact_id" { return .Int(ctx.tx_id) }
+            if name == "pg_sleep" && args.len() == 1u64 {
+                let _ = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                return .Null
+            }
+            if name == "current_setting" && (args.len() == 1u64 || args.len() == 2u64) {
+                let k_v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if k_v is .Null { return .Null }
+                let missing_ok: bool = if args.len() == 2u64 {
+                    let mv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    tri_is_true(dyn_val_to_tribool(mv))
+                } else { false }
+                let k: str = std.text.ascii_lower_str(dyn_val_to_cell(k_v).text.trim())
+                if k == "search_path" { return .Text(ctx.current_schema.clone()) }
+                if k == "statement_timeout" { return .Text(ctx.statement_timeout.clone()) }
+                if k == "lock_timeout" { return .Text(ctx.lock_timeout.clone()) }
+                if k == "role" { return .Text(ctx.current_user.clone()) }
+                if k == "server_version" { return .Text("18.0") }
+                if k == "server_version_num" { return .Text("180000") }
+                if k == "standard_conforming_strings" { return .Text("on") }
+                if k == "timezone" || k == "time zone" { return .Text("UTC") }
+                if k == "client_encoding" || k == "server_encoding" { return .Text("UTF8") }
+                if k == "transaction_isolation" || k == "default_transaction_isolation" { return .Text("read committed") }
+                if k == "is_superuser" { return .Text("on") }
+                if missing_ok { return .Null }
+                return .Text("")
+            }
+            if name == "chr" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let code: i64 = dyn_val_as_i64(a) ?? 0i64
+                if code <= 0i64 {
+                    fail SqlError { sqlstate: "22021", message: "null character not permitted", hint: "" }
+                }
+                if code < 128i64 {
+                    let bs: Vec<u8> = [code.to_u8()]
+                    return .Text(std.text.from_utf8(bs) catch { _ => "" })
+                }
+                if code < 2048i64 {
+                    let b0: u8 = (0xC0i64 | (code >> 6i64)).to_u8()
+                    let b1: u8 = (0x80i64 | (code & 0x3Fi64)).to_u8()
+                    let bs: Vec<u8> = [b0, b1]
+                    return .Text(std.text.from_utf8(bs) catch { _ => "" })
+                }
+                if code < 65536i64 {
+                    let b0: u8 = (0xE0i64 | (code >> 12i64)).to_u8()
+                    let b1: u8 = (0x80i64 | ((code >> 6i64) & 0x3Fi64)).to_u8()
+                    let b2: u8 = (0x80i64 | (code & 0x3Fi64)).to_u8()
+                    let bs: Vec<u8> = [b0, b1, b2]
+                    return .Text(std.text.from_utf8(bs) catch { _ => "" })
+                }
+                return .Text("")
+            }
             if name == "pg_is_in_recovery" { return .Bool(false) }
             if name == "version" { return .Text("PostgreSQL 18.0 (vein $VEIN_VERSION, Blood v0.0.28)") }
             if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
@@ -3042,7 +3131,11 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             .Add | .Sub | .Mul | .Div | .Mod => {
                 let lo: u32 = infer_multi_expr_oid_vt(arena, left, ds, bindings, vtables)
                 let ro: u32 = infer_multi_expr_oid_vt(arena, right, ds, bindings, vtables)
-                if lo == 1700u32 || ro == 1700u32 { 1700u32 } else if lo == 701u32 || ro == 701u32 { 701u32 } else { 0u32 }
+                if lo == 1700u32 || ro == 1700u32 { 1700u32 }
+                else if lo == 701u32 || ro == 701u32 { 701u32 }
+                else if lo == 20u32 || ro == 20u32 { 20u32 }
+                else if lo == 23u32 || ro == 23u32 { 23u32 }
+                else { 0u32 }
             }
             _ => 0u32,
         },
@@ -3724,11 +3817,12 @@ pub fn exec_subquery_plan(
     mut uuid_nonce: u64,
     params: Vec<DynVal>,
     sess_info: EvalSessionInfo,
+    outer_vtables: [VirtualTable] = [],
 ) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     let dummy_locks: LockManager = lock_manager_new()
     exec_subquery_plan_locked(
         ds, vis_ref, plan, arena, has_outer, outer_bindings, outer_slots,
-        now_us, mut uuid_nonce, params, sess_info, mut dummy_locks, 0u32, 0u32, false, false,
+        now_us, mut uuid_nonce, params, sess_info, mut dummy_locks, 0u32, 0u32, false, false, outer_vtables,
     )?
 }
 
@@ -3749,6 +3843,7 @@ pub fn exec_subquery_plan_locked(
     conn_idx: u32,
     in_tx: bool,
     allow_retry_park: bool,
+    outer_vtables: [VirtualTable] = [],
 ) -> QueryResult needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
     // 0a. Set-operation subquery: `FROM (SELECT ... UNION [ALL] SELECT ...) AS t`
     if plan.set_op_left is .Some(left_id) {
@@ -3863,15 +3958,20 @@ pub fn exec_subquery_plan_locked(
             let it: SelectItem = plan.items[i]
             if it.expr is .Some(eid) {
                 let v: DynVal = eval_expr_ctx_vt(arena, eid, ds, vis_ref, ctx, [], empty_cache, now_us, mut uuid_nonce, params)?
-                let oid: i32 = match v {
-                    .Bool(_) => OID_BOOL,
-                    .Int(_) => OID_INT8,
-                    .TimestampUs(_) => OID_TIMESTAMPTZ,
-                    .Uuid(_, _) => OID_UUID,
-                    .Bytes(_) => OID_BYTEA,
-                    .Jsonb(_) => OID_JSONB,
-                    .Array(_) => 1009i32,
-                    _ => OID_TEXT,
+                let inf_oid: u32 = infer_multi_expr_oid_vt(arena, eid, ds, [], [])
+                let oid: i32 = if inf_oid != 0u32 {
+                    inf_oid.to_i32()
+                } else {
+                    match v {
+                        .Bool(_) => OID_BOOL,
+                        .Int(_) => OID_INT8,
+                        .TimestampUs(_) => OID_TIMESTAMPTZ,
+                        .Uuid(_, _) => OID_UUID,
+                        .Bytes(_) => OID_BYTEA,
+                        .Jsonb(_) => OID_JSONB,
+                        .Array(_) => 1009i32,
+                        _ => OID_TEXT,
+                    }
                 }
                 let lbl: str = match it.alias { .Some(a) => a.clone(), .None => "?column?" }
                 cols.push(QueryColumn { name: lbl, type_oid: oid })
@@ -3882,7 +3982,18 @@ pub fn exec_subquery_plan_locked(
     }
 
     // 2. Resolve FROM + JOIN table bindings (real tables, derived subqueries, table-valued funcs)
-    let vtables: Vec<VirtualTable> = []
+    let vtables: Vec<VirtualTable> = Vec.with_capacity(outer_vtables.len)
+    for ov in 0..outer_vtables.len {
+        let vc: Vec<DynColDef> = Vec.with_capacity(outer_vtables[ov].cols.len())
+        for c in 0..outer_vtables[ov].cols.len() { vc.push(outer_vtables[ov].cols[c].clone()) }
+        let vr: Vec<Vec<DynVal>> = Vec.with_capacity(outer_vtables[ov].rows.len())
+        for r in 0..outer_vtables[ov].rows.len() {
+            let row_c: Vec<DynVal> = Vec.with_capacity(outer_vtables[ov].rows[r].len())
+            for c in 0..outer_vtables[ov].rows[r].len() { row_c.push(dyn_val_clone(outer_vtables[ov].rows[r][c])) }
+            vr.push(move row_c)
+        }
+        vtables.push(VirtualTable { cols: vc, col_by_name: outer_vtables[ov].col_by_name.clone(), rows: vr })
+    }
     let bindings: Vec<JoinBinding> = []
 
     if plan.from_subquery is .Some(subq_id) {
@@ -3931,19 +4042,45 @@ pub fn exec_subquery_plan_locked(
         })
     } else if plan.from_table is .Some(from_tbl) {
         let from_sch: str = plan.from_schema ?? "public"
-        let .Some(base_oid) = dyn_store_find_table(ds, vis_ref, from_sch, from_tbl) else {
-            fail SqlError { sqlstate: "42P01", message: "relation \"$from_tbl\" does not exist", hint: "" }
+        match dyn_store_find_table(ds, vis_ref, from_sch, from_tbl) {
+            .Some(base_oid) => {
+                let .Some(base_ts) = dyn_store_table_state(ds, vis_ref, base_oid) else {
+                    fail SqlError { sqlstate: "42P01", message: "relation \"$from_tbl\" does not exist", hint: "" }
+                }
+                bindings.push(JoinBinding {
+                    alias: match plan.from_alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(from_tbl) },
+                    table_name: std.text.ascii_lower_str(from_tbl),
+                    schema_id: base_ts.schema_id,
+                    table_oid: base_oid,
+                    ts: base_ts,
+                })
+            }
+            .None => {
+                let seq_q: str = if plan.from_schema.is_some() { "$from_sch.$from_tbl" } else { from_tbl.clone() }
+                let .Some(st) = dyn_store_seq_get(ds, vis_ref, seq_q) else {
+                    fail SqlError { sqlstate: "42P01", message: "relation \"$from_tbl\" does not exist", hint: "" }
+                }
+                let s_cols: Vec<DynColDef> = [
+                    DynColDef { attnum: 1u16, name: "last_value", type_oid: 20u32, not_null: true, is_pk: false, default_kind: DEF_NONE, default_lit: "", missing_val: .Null },
+                    DynColDef { attnum: 2u16, name: "log_cnt", type_oid: 20u32, not_null: true, is_pk: false, default_kind: DEF_NONE, default_lit: "", missing_val: .Null },
+                    DynColDef { attnum: 3u16, name: "is_called", type_oid: 16u32, not_null: true, is_pk: false, default_kind: DEF_NONE, default_lit: "", missing_val: .Null },
+                ]
+                let s_map: Map<str, u16> = Map.new()
+                s_map.insert("last_value", 0u16)
+                s_map.insert("log_cnt", 1u16)
+                s_map.insert("is_called", 2u16)
+                let vidx_s: u32 = vtables.len().to_u32()
+                vtables.push(VirtualTable { cols: s_cols, col_by_name: s_map, rows: [[.Int(st.current_val), .Int(0i64), .Bool(st.is_called)]] })
+                bindings.push(JoinBinding {
+                    alias: match plan.from_alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(from_tbl) },
+                    table_name: std.text.ascii_lower_str(from_tbl),
+                    schema_id: 0u32,
+                    table_oid: 0u32,
+                    ts: empty_table_state(),
+                    virtual_idx: .Some(vidx_s),
+                })
+            }
         }
-        let .Some(base_ts) = dyn_store_table_state(ds, vis_ref, base_oid) else {
-            fail SqlError { sqlstate: "42P01", message: "relation \"$from_tbl\" does not exist", hint: "" }
-        }
-        bindings.push(JoinBinding {
-            alias: match plan.from_alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(from_tbl) },
-            table_name: std.text.ascii_lower_str(from_tbl),
-            schema_id: base_ts.schema_id,
-            table_oid: base_oid,
-            ts: base_ts,
-        })
     }
 
     for j in 0..plan.joins.len() {
@@ -4043,7 +4180,7 @@ pub fn exec_subquery_plan_locked(
         } else {
             let assigned: bool = false
             for j in 0..plan.joins.len() {
-                if plan.joins[j].kind == .Inner && plan.joins[j].func_expr.is_none() && mask == (1u64 << (j + 1u64)) {
+                if plan.joins[j].kind == .Inner && plan.joins[j].func_expr.is_none() && !plan.joins[j].is_lateral && mask == (1u64 << (j + 1u64)) {
                     pushed_join[j].push(ce)
                     assigned = true
                     break
@@ -4166,7 +4303,7 @@ pub fn exec_subquery_plan_locked(
                     let sub_res: QueryResult = exec_subquery_plan(
                         ds, vis_ref, arena.subqueries[subq_id.to_u64()], arena,
                         true, left_bindings.view_of(), joined[li].slots.view_of(),
-                        now_us, mut uuid_nonce, params, sess_info,
+                        now_us, mut uuid_nonce, params, sess_info, vtables.view_of(),
                     )?
                     if vtables[vi_r].cols.len() == 0u64 && sub_res.columns.len() > 0u64 {
                         let tmp_vt: VirtualTable = vtable_from_query_result(
@@ -4215,7 +4352,7 @@ pub fn exec_subquery_plan_locked(
                     if (try exec_subquery_plan(
                         ds, vis_ref, arena.subqueries[subq_id.to_u64()], arena,
                         true, left_bindings.view_of(), empty_slots.view_of(),
-                        now_us, mut uuid_nonce, params, sess_info,
+                        now_us, mut uuid_nonce, params, sess_info, vtables.view_of(),
                     )) is .Ok(probe_res) && probe_res.columns.len() > 0u64 {
                         let tmp_vt: VirtualTable = vtable_from_query_result(
                             QueryResult { tag: "", columns: probe_res.columns, rows: [] },

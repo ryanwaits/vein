@@ -63,6 +63,8 @@ pub struct SessionState {
     pub staged_listen_ops: Vec<ListenOp>
     pub staged_notifies: Vec<PendingNotify>
     pub trigger_depth: u8 = 0u8
+    pub on_commit_drop_oids: Vec<u32> = []
+    pub current_user: str = "postgres"
 }
 
 pub struct ExecRuntime {
@@ -221,6 +223,7 @@ pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
     if lo == "application_name" { return sess.application_name.clone() }
     if lo == "search_path" { return sess.search_path.clone() }
     if lo == "timezone" || lo == "time zone" { return sess.timezone.clone() }
+    if lo == "role" { return sess.current_user.clone() }
     if lo == "server_version" { return "18.0 (vein 0.5.7-beta)" }
     if lo == "standard_conforming_strings" { return "on" }
     if lo == "client_encoding" || lo == "server_encoding" { return "UTF8" }
@@ -262,6 +265,16 @@ pub fn session_set_guc(mut sess: SessionState, local: bool, raw_name: str, val: 
         sess.current_schema = extract_first_schema_from_search_path(eff)
     } else if lo == "timezone" || lo == "time zone" {
         sess.timezone = if std.text.ascii_lower_str(val.trim()) == "default" { "UTC" } else { val.clone() }
+    } else if lo == "role" {
+        let trimmed: str = val.trim().clone()
+        let lo_v: str = std.text.ascii_lower_str(trimmed)
+        if lo_v == "none" || lo_v == "default" || lo_v.len() == 0u64 {
+            sess.current_user = "postgres"
+        } else {
+            sess.current_user = if trimmed.len() >= 2u64 && trimmed.byte(0u64) == '"' && trimmed.byte(trimmed.len() - 1u64) == '"' {
+                trimmed[1u64..(trimmed.len() - 1u64)].clone()
+            } else { trimmed }
+        }
     }
 }
 
@@ -541,27 +554,30 @@ pub fn sql_describe_stmt(
             let cte_vts: Vec<VirtualTable> = []
             for ci in 0..ctes.len() {
                 let cdef: CteDef = ctes[ci]
-                if (try parse_sql(cdef.body_sql)) is .Ok(cps) && cps.stmts.len() > 0u64 {
-                    let c_cols: Vec<QueryColumn> = match dyn_describe_stmt_with_vtables(
+                let desc_sql: str = match cte_split_top_union(cdef.body_sql) {
+                    .Some((base_sql, _, _)) => base_sql,
+                    .None => cdef.body_sql.clone(),
+                }
+                if (try parse_sql(desc_sql)) is .Ok(cps) && cps.stmts.len() > 0u64 {
+                    let c_cols: Vec<QueryColumn> = dyn_describe_stmt_with_vtables(
                         eng, sess, cps.stmts[0u64], cps.arena, mut param_oids,
                         cte_names.view_of(), cte_vts.view_of(),
-                    ) {
-                        .Some(cs) => cs,
-                        .None => [],
-                    }
-                    let vcols: Vec<DynColDef> = Vec.with_capacity(c_cols.len())
+                    ) ?? []
+                    let n_cols: u64 = if cdef.col_aliases.len() > c_cols.len() { cdef.col_aliases.len() } else { c_cols.len() }
+                    let vcols: Vec<DynColDef> = Vec.with_capacity(n_cols)
                     let vmap: Map<str, u16> = Map.new()
-                    for k in 0..c_cols.len() {
+                    for k in 0..n_cols {
                         let cname: str = if k < cdef.col_aliases.len() {
                             cdef.col_aliases[k].clone()
                         } else {
                             c_cols[k].name.clone()
                         }
+                        let c_oid: u32 = if k < c_cols.len() { c_cols[k].type_oid.to_u32() } else { 25u32 }
                         vmap.insert(std.text.ascii_lower_str(cname), k.to_u16())
                         vcols.push(DynColDef {
                             attnum: (k + 1u64).to_u16(),
                             name: cname,
-                            type_oid: c_cols[k].type_oid.to_u32(),
+                            type_oid: c_oid,
                             not_null: false,
                             is_pk: false,
                             default_kind: DEF_NONE,
@@ -709,6 +725,10 @@ fn exec_constant_select(
         branch_name: sess.branch_name.clone(),
         current_schema: sess.current_schema.clone(),
         deadline_ns: sess.query_deadline_ns,
+        current_user: sess.current_user.clone(),
+        statement_timeout: format_pg_timeout_ms(sess.statement_timeout_ms),
+        lock_timeout: format_pg_timeout_ms(sess.lock_timeout_ms),
+        tx_id: match sess.active_tx_id { .Some(t) => t.to_i64(), .None => eng.next_tx_id.to_i64() },
     }
     let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
 
@@ -895,7 +915,7 @@ fn exec_constant_select(
         if handled { continue }
 
         let dv: DynVal = eval_expr_ctx(arena, eid, eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
-        let inf_oid: u32 = infer_expr_type_oid(arena, eid, eng.dyn_store, .None)
+        let inf_oid: u32 = infer_multi_expr_oid_vt(arena, eid, eng.dyn_store, [], [])
         let oid: i32 = if inf_oid != 0u32 && !(dv is .Null) {
             inf_oid.to_i32()
         } else {
@@ -980,6 +1000,44 @@ fn exec_single_stmt_raw(
         }
     }
 
+    // PostgreSQL role ACL enforcement when running as a non-superuser role (`SET [LOCAL] ROLE`).
+    // Default `postgres` superuser bypasses this in O(1) with zero overhead.
+    if sess.current_user != "postgres" {
+        match stmt {
+            .Select { from_schema, from_table, .. } => {
+                if from_table is .Some(_) {
+                    let eff_sch: str = from_schema ?? sess.current_schema.clone()
+                    if !engine_role_has_schema_priv(eng, sess.current_user, eff_sch, ACL_SELECT) {
+                        fail SqlError { sqlstate: "42501", message: "permission denied for schema \"$eff_sch\"", hint: "" }
+                    }
+                }
+            }
+            .Insert { schema, .. } | .Update { schema, .. } | .Delete { schema, .. } => {
+                let eff_sch: str = if schema.len() > 0u64 { schema.clone() } else { sess.current_schema.clone() }
+                if !engine_role_has_schema_priv(eng, sess.current_user, eff_sch, ACL_WRITE) {
+                    fail SqlError { sqlstate: "42501", message: "permission denied for schema \"$eff_sch\"", hint: "" }
+                }
+            }
+            .CreateTable { schema, .. } | .DropTable { schema, .. } | .AlterTable { schema, .. } => {
+                let eff_sch: str = if schema.len() > 0u64 { schema.clone() } else { sess.current_schema.clone() }
+                if !engine_role_has_schema_priv(eng, sess.current_user, eff_sch, ACL_DDL) {
+                    fail SqlError { sqlstate: "42501", message: "permission denied for schema \"$eff_sch\"", hint: "" }
+                }
+            }
+            .Truncate { .. } => {
+                if !engine_role_has_schema_priv(eng, sess.current_user, sess.current_schema, ACL_DDL) {
+                    fail SqlError { sqlstate: "42501", message: "permission denied for schema \"${sess.current_schema}\"", hint: "" }
+                }
+            }
+            .CreateSchema { name, .. } | .DropSchema { name, .. } => {
+                if !engine_role_has_schema_priv(eng, sess.current_user, name, ACL_DDL) {
+                    fail SqlError { sqlstate: "42501", message: "permission denied for schema \"$name\"", hint: "" }
+                }
+            }
+            _ => (),
+        }
+    }
+
     // PostgreSQL default READ COMMITTED: refresh read snapshot at start of every statement
     if sess.tx_status == .Active {
         if sess.active_tx_id is .Some(tid) {
@@ -1060,17 +1118,28 @@ fn exec_single_stmt_raw(
         }
         .Commit => {
             if sess.active_tx_id is .Some(tid) {
+                // Drop any `CREATE TEMP TABLE ... ON COMMIT DROP` tables before committing!
+                if sess.on_commit_drop_oids.len() > 0u64 {
+                    let drop_ops: Vec<WalOp> = Vec.with_capacity(sess.on_commit_drop_oids.len())
+                    for di in 0..sess.on_commit_drop_oids.len() {
+                        drop_ops.push(.DropTable { table_oid: sess.on_commit_drop_oids[di] })
+                    }
+                    sess.on_commit_drop_oids.clear()
+                    let _: Option<()> = try engine_apply_dyn_ops(mut eng, sess.branch_id, .Some(tid), move drop_ops)
+                }
                 sess.tx_status = .Idle
                 sess.active_tx_id = .None
                 engine_tx_commit(mut eng, tid)?
                 tx_finish_commit_side_effects(mut sess, mut locks, mut rt)
             } else {
+                sess.on_commit_drop_oids.clear()
                 sess.tx_status = .Idle
                 tx_finish_commit_side_effects(mut sess, mut locks, mut rt)
             }
             return QueryResult { tag: "COMMIT", columns: [], rows: [] }
         }
         .Rollback => {
+            sess.on_commit_drop_oids.clear()
             if sess.active_tx_id is .Some(tid) {
                 engine_tx_rollback(mut eng, tid)
             }
@@ -1090,6 +1159,7 @@ fn exec_single_stmt_raw(
                 session_set_guc(mut sess, false, "idle_in_transaction_session_timeout", "default")?
                 session_set_guc(mut sess, false, "search_path", "default")?
                 session_set_guc(mut sess, false, "timezone", "default")?
+                session_set_guc(mut sess, false, "role", "none")?
             } else {
                 session_set_guc(mut sess, false, name, "default")?
             }
@@ -1146,12 +1216,18 @@ fn exec_single_stmt_raw(
             return QueryResult { tag: "NOTIFY", columns: [], rows: [] }
         }
         .CreateSchema { if_not_exists, name } => {
+            engine_tx_mark_schema_mutated(mut eng, sess.active_tx_id)
             if !engine_create_schema(mut eng, name, if_not_exists) {
                 fail SqlError { sqlstate: "42P06", message: "schema \"$name\" already exists", hint: "" }
             }
             return QueryResult { tag: "CREATE SCHEMA", columns: [], rows: [] }
         }
         .NoOpDcl { tag } => return QueryResult { tag: tag.clone(), columns: [], rows: [] },
+        .GrantRevoke { is_grant, priv_bits, schema, roles } => {
+            engine_apply_grant_revoke(mut eng, is_grant, priv_bits, schema, roles.view_of())
+            return QueryResult { tag: if is_grant { "GRANT" } else { "REVOKE" }, columns: [], rows: [] }
+        }
+        .LockTable => return QueryResult { tag: "LOCK TABLE", columns: [], rows: [] },
         .CreateTypeEnum { .. } => return QueryResult { tag: "CREATE TYPE", columns: [], rows: [] },
         .AlterTypeAddValue { .. } => return QueryResult { tag: "ALTER TYPE", columns: [], rows: [] },
         .DropType { .. } => return QueryResult { tag: "DROP TYPE", columns: [], rows: [] },
@@ -1160,6 +1236,7 @@ fn exec_single_stmt_raw(
         .DropSchema { if_exists, name } => {
             // Transactionally drop all tables & sequences in the schema via WAL ops so ROLLBACK restores them!
             ensure_session_branch(eng, mut sess)?
+            engine_tx_mark_schema_mutated(mut eng, sess.active_tx_id)
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             let lo_sch: str = std.text.ascii_lower_str(name)
             let cidx: u64 = vis_ref.catalog_id.to_u64()
@@ -1395,6 +1472,10 @@ fn exec_single_stmt_raw(
                     branch_name: sess.branch_name.clone(),
                     current_schema: sess.current_schema.clone(),
                     deadline_ns: sess.query_deadline_ns,
+                    current_user: sess.current_user.clone(),
+                    statement_timeout: format_pg_timeout_ms(sess.statement_timeout_ms),
+                    lock_timeout: format_pg_timeout_ms(sess.lock_timeout_ms),
+                    tx_id: match sess.active_tx_id { .Some(t) => t.to_i64(), .None => eng.next_tx_id.to_i64() },
                 }
                 return exec_subquery_plan(
                     scratch_ds,
@@ -1496,7 +1577,7 @@ fn exec_single_stmt_raw(
     }
 }
 
-fn cte_put_ephemeral_table(
+pub fn cte_put_ephemeral_table(
     mut eng: VeinEngine,
     branch_id: u32,
     active_tx: Option<u64>,
@@ -1559,7 +1640,7 @@ fn cte_put_ephemeral_table(
     .None
 }
 
-fn cte_drop_ephemeral_tables(
+pub fn cte_drop_ephemeral_tables(
     mut eng: VeinEngine,
     branch_id: u32,
     active_tx: Option<u64>,

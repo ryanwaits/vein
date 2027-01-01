@@ -815,6 +815,7 @@ pub fn fire_row_triggers(
     let matching_trigs: Vec<DynTriggerDef> = []
     for i in 0..eng.dyn_store.schemas[sid].triggers.len() {
         let tr: DynTriggerDef = eng.dyn_store.schemas[sid].triggers[i]
+        if !tr.for_each_row { continue }
         if tr.timing != timing || (tr.events & event_bit) == 0u8 { continue }
         if event_bit == TRIG_UPDATE && tr.update_cols.len() > 0u64 {
             let any_hit: bool = for ui in 0..tr.update_cols.len() {
@@ -826,14 +827,7 @@ pub fn fire_row_triggers(
             } else { false }
             if !any_hit { continue }
         }
-        matching_trigs.push(DynTriggerDef {
-            name: tr.name.clone(),
-            timing: tr.timing,
-            events: tr.events,
-            update_cols: [],
-            when_sql: tr.when_sql.clone(),
-            func_name: tr.func_name.clone(),
-        })
+        matching_trigs.push(clone_trigger_def(tr))
     }
     if matching_trigs.len() == 0u64 {
         return TriggerFireOutcome { skip_row: false, new_row }
@@ -882,4 +876,109 @@ pub fn fire_row_triggers(
     }
 
     TriggerFireOutcome { skip_row: false, new_row: move tctx.new_vals }
+}
+
+fn stmt_rows_to_qr(col_names: [str], col_oids: [u32], rows: [Vec<DynVal>]) -> QueryResult {
+    let cols: Vec<QueryColumn> = Vec.with_capacity(col_names.len)
+    for c in 0..col_names.len {
+        cols.push(QueryColumn { name: col_names[c].clone(), type_oid: col_oids[c].to_i32() })
+    }
+    let out_rows: Vec<Vec<DynVal>> = Vec.with_capacity(rows.len)
+    for r in 0..rows.len {
+        let row: Vec<DynVal> = Vec.with_capacity(rows[r].len())
+        for c in 0..rows[r].len() {
+            row.push(dyn_val_clone(rows[r][c]))
+        }
+        out_rows.push(move row)
+    }
+    QueryResult { tag: "", columns: move cols, rows: move out_rows }
+}
+
+/// Fires `FOR EACH STATEMENT` triggers with optional `REFERENCING NEW/OLD TABLE AS <name>`
+/// transition relations bound as WAL-free ephemeral tables for the duration of the trigger body.
+pub fn fire_stmt_triggers(
+    mut eng: VeinEngine,
+    mut sess: SessionState,
+    mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
+    table_oid: u32,
+    timing: u8,
+    event_bit: u8,
+    updated_cols: [str],
+    new_rows: [Vec<DynVal>],
+    old_rows: [Vec<DynVal>],
+    mut rt: ExecRuntime,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, SqlError } {
+    let vis_opt: Option<CatalogRef> = (try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)).ok()
+    let .Some(vis_ref) = vis_opt else { return }
+    let .Some(ts) = dyn_store_table_state(eng.dyn_store, vis_ref, table_oid) else { return }
+    let sid: u64 = ts.schema_id.to_u64()
+    if eng.dyn_store.schemas[sid].triggers.len() == 0u64 { return }
+    if sess.trigger_depth >= PL_MAX_TRIGGER_DEPTH {
+        fail SqlError { sqlstate: "54001", message: "trigger recursion depth limit exceeded", hint: "" }
+    }
+
+    let matching_trigs: Vec<DynTriggerDef> = []
+    for i in 0..eng.dyn_store.schemas[sid].triggers.len() {
+        let tr: DynTriggerDef = eng.dyn_store.schemas[sid].triggers[i]
+        if tr.for_each_row { continue }
+        if tr.timing != timing || (tr.events & event_bit) == 0u8 { continue }
+        if event_bit == TRIG_UPDATE && tr.update_cols.len() > 0u64 {
+            let any_hit: bool = for ui in 0..tr.update_cols.len() {
+                let want: str = std.text.ascii_lower_str(tr.update_cols[ui])
+                let hit: bool = for ci in 0..updated_cols.len {
+                    if std.text.ascii_lower_str(updated_cols[ci]) == want { break true }
+                } else { false }
+                if hit { break true }
+            } else { false }
+            if !any_hit { continue }
+        }
+        matching_trigs.push(clone_trigger_def(tr))
+    }
+    if matching_trigs.len() == 0u64 { return }
+
+    let col_names: Vec<str> = Vec.with_capacity(eng.dyn_store.schemas[sid].cols.len())
+    let col_oids: Vec<u32> = Vec.with_capacity(eng.dyn_store.schemas[sid].cols.len())
+    for c in 0..eng.dyn_store.schemas[sid].cols.len() {
+        col_names.push(eng.dyn_store.schemas[sid].cols[c].name.clone())
+        col_oids.push(eng.dyn_store.schemas[sid].cols[c].type_oid)
+    }
+
+    let tg_op: str = if event_bit == TRIG_INSERT { "INSERT" } else if event_bit == TRIG_UPDATE { "UPDATE" } else { "DELETE" }
+    sess.trigger_depth += 1u8
+    defer { sess.trigger_depth -= 1u8 }
+
+    for ti in 0..matching_trigs.len() {
+        let tr: DynTriggerDef = matching_trigs[ti]
+        let cur_vis_opt: Option<CatalogRef> = (try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)).ok()
+        let .Some(cur_vis) = cur_vis_opt else { continue }
+        let .Some(fdef) = dyn_store_get_function(eng.dyn_store, cur_vis, "public", tr.func_name) else {
+            fail SqlError { sqlstate: "42883", message: "trigger function \"${tr.func_name}\" does not exist", hint: "" }
+        }
+        let eph_oids: Vec<u32> = []
+        if tr.new_table.len() > 0u64 {
+            let nqr: QueryResult = stmt_rows_to_qr(col_names.view_of(), col_oids.view_of(), new_rows)
+            if cte_put_ephemeral_table(mut eng, sess.branch_id, sess.active_tx_id, sess.current_schema, tr.new_table, [], nqr) is .Some(oid) {
+                eph_oids.push(oid)
+            }
+        }
+        if tr.old_table.len() > 0u64 {
+            let oqr: QueryResult = stmt_rows_to_qr(col_names.view_of(), col_oids.view_of(), old_rows)
+            if cte_put_ephemeral_table(mut eng, sess.branch_id, sess.active_tx_id, sess.current_schema, tr.old_table, [], oqr) is .Some(oid) {
+                eph_oids.push(oid)
+            }
+        }
+        let tctx = PlTriggerRowCtx {
+            has_trigger: true,
+            tg_op: tg_op.clone(),
+            has_new: false,
+            has_old: false,
+            col_names: [],
+            col_oids: [],
+            new_vals: [],
+            old_vals: [],
+        }
+        defer { cte_drop_ephemeral_tables(mut eng, sess.branch_id, sess.active_tx_id, eph_oids.view_of()) }
+        let _ = exec_plpgsql_body(mut eng, mut sess, mut locks, sessions, fdef.body, mut tctx, mut rt)?
+    }
 }

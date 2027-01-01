@@ -574,6 +574,9 @@ pub struct DynTriggerDef {
     pub update_cols: Vec<str>
     pub when_sql: str
     pub func_name: str
+    pub for_each_row: bool = true
+    pub new_table: str = ""
+    pub old_table: str = ""
 }
 
 pub struct PlFunctionDef {
@@ -670,6 +673,31 @@ pub fn dyn_store_initial_catalog() -> CatalogRef {
         catalog_id: 0u32,
         owner_token: 1u64,
     }
+}
+
+/// Allocates a fresh empty catalog (refs = 1) for `CREATE DATABASE <name>` without `TEMPLATE`.
+pub fn dyn_store_new_empty_catalog(mut ds: DynStore) -> CatalogRef {
+    let empty_cat = CatalogNode {
+        refs: 1u32,
+        owner_token: ds.next_owner_token,
+        tables: [],
+        name_to_slot: Map.new(),
+        oid_to_slot: Map.new(),
+        sequences: Map.new(),
+        functions: Map.new(),
+    }
+    let tok: u64 = ds.next_owner_token
+    ds.next_owner_token += 1u64
+    let new_cid: u32 = if ds.free_catalogs.len() > 0u64 {
+        let reused: u32 = ds.free_catalogs.pop() catch { NotFound => 0u32 }
+        ds.catalogs[reused.to_u64()] = move empty_cat
+        reused
+    } else {
+        let fresh: u32 = ds.catalogs.len().to_u32()
+        ds.catalogs.push(move empty_cat)
+        fresh
+    }
+    CatalogRef { catalog_id: new_cid, owner_token: tok }
 }
 
 /// True O(1) zero-allocation CoW fork of an entire multi-table database catalog.
@@ -786,6 +814,9 @@ fn clone_trigger_def(t: DynTriggerDef) -> DynTriggerDef {
         update_cols: ucs,
         when_sql: t.when_sql.clone(),
         func_name: t.func_name.clone(),
+        for_each_row: t.for_each_row,
+        new_table: t.new_table.clone(),
+        old_table: t.old_table.clone(),
     }
 }
 
@@ -2546,6 +2577,8 @@ pub fn dyn_val_from_cell(cell: DynCell, type_oid: u32) -> DynVal {
         } else if norm.ends_with("+00:00") {
             let pfx: str = norm[0u64..(norm.len() - 6u64)].clone()
             "${pfx}Z"
+        } else if norm.len() >= 19u64 && !norm.ends_with("Z") && !norm.ends_with("z") && !norm[10u64..norm.len()].contains("+") && !norm[10u64..norm.len()].contains("-") {
+            "${norm}Z"
         } else {
             norm
         }

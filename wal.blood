@@ -150,6 +150,9 @@ pub struct WalTriggerSpec {
     pub update_cols: Vec<str>
     pub when_sql: str
     pub func_name: str
+    pub for_each_row: bool = true
+    pub new_table: str = ""
+    pub old_table: str = ""
 }
 
 pub struct WalCheckSpec {
@@ -603,6 +606,9 @@ pub fn encode_trigger_spec(tr: WalTriggerSpec, mut out: std.bytes.Bytes) {
     }
     push_len_str(mut out, tr.when_sql)
     push_len_str(mut out, tr.func_name)
+    out.push_byte(if tr.for_each_row { 1u8 } else { 0u8 })
+    push_len_str(mut out, tr.new_table)
+    push_len_str(mut out, tr.old_table)
 }
 
 pub fn decode_trigger_spec(data: [u8], pos: u64, end: u64) -> (WalTriggerSpec, u64) fails { WalError } {
@@ -621,7 +627,13 @@ pub fn decode_trigger_spec(data: [u8], pos: u64, end: u64) -> (WalTriggerSpec, u
     }
     let (when_sql, p3) = read_len_str(data, cur, end)?
     let (func_name, p4) = read_len_str(data, p3, end)?
-    (WalTriggerSpec { name, timing, events, update_cols, when_sql, func_name }, p4)
+    if p4 >= end {
+        return (WalTriggerSpec { name, timing, events, update_cols, when_sql, func_name }, p4)
+    }
+    let for_each_row: bool = data[p4] != 0u8
+    let (new_table, p5) = read_len_str(data, p4 + 1u64, end)?
+    let (old_table, p6) = read_len_str(data, p5, end)?
+    (WalTriggerSpec { name, timing, events, update_cols, when_sql, func_name, for_each_row, new_table, old_table }, p6)
 }
 
 pub fn encode_function_spec(f: WalFunctionSpec, mut out: std.bytes.Bytes) {
