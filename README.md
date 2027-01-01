@@ -22,10 +22,15 @@ Stop waiting for Docker containers to boot, or running database tests one-by-one
 
 ## Why Use Vein?
 
-- **Zero Docker, zero setup:** Start a fresh database with `./vein serve --memory` in milliseconds. No VM, no background daemon, no leftover volumes.
-- **Instant database branching for parallel tests & agents:** Run your migrations once on `main`, then give every test file or AI agent its own isolated writable database with `CREATE DATABASE test_1 TEMPLATE main`. Vein shares unchanged pages in memory instead of copying files on disk — **63× faster** than Postgres 18 on real schemas.
-- **Real Postgres semantics, not a fake stub:** Enforces real `PRIMARY KEY`, `FOREIGN KEY`, `UNIQUE`, `CHECK`, and `EXCLUDE` constraints, transactions (`READ COMMITTED`, `REPEATABLE READ`, `SAVEPOINT`), `FOR UPDATE SKIP LOCKED`, triggers, `PL/pgSQL` `DO` blocks, `JSONB`, arrays, exact `NUMERIC`, `COPY FROM STDIN`, `LISTEN/NOTIFY`, advisory locks, plus built-in pure-Blood **`pgvector`** (`<->`, `<=>`, `<#>`) and **Full-Text Search** (`@@`, `ts_rank`).
-- **Built for reliability:** Written with zero `unsafe` code and crash-tested under Blood's deterministic simulation (`SimFs` 512-byte torn-write power-loss sweeps and CRC-chained WAL recovery).
+<p align="center">
+  <img alt="Vein 0.5.8-beta vs PostgreSQL 18 live side-by-side terminal benchmark" src="docs/brand/vein-vs-pg18.gif" width="840">
+</p>
+
+- **True local Copy-on-Write branching (no cloud, no Docker, no ZFS):** Standard local Postgres copies every file on disk for `CREATE DATABASE ... TEMPLATE` (~250 ms/fork), and true CoW branching previously required cloud-only hosted engines or OS filesystem hacks. Vein builds CoW page trees right into a **2.1 MB native binary** — offline, `$0`, and **< 1 ms per branch** in `--memory` mode (4 ms with full `fsync`).
+- **Parallel AI agent sandboxes & worktrees:** Spin up 10 coding agents or git worktrees at once; each forks your migrated `main` database in milliseconds and can run destructive refactors, migrations, or edge-case seeds without touching `main` or colliding with other agents.
+- **Pre-merge migration & upgrade-path simulation:** Fork `main` in < 1 ms to test competing PR migrations (`A then B`, `B then A`) or upgrade-from-older-revision schema parity before merging — workflows that used to be too slow to run on every PR.
+- **Massively parallel local & CI tests:** Run 12+ packages or 50+ test files simultaneously against a single process with zero Docker pull/boot tax.
+- **Real Postgres semantics, built for reliability:** Enforces real `PK`, `FK` cascades, `UNIQUE`, `CHECK`, and `EXCLUDE` constraints, `READ COMMITTED` / `REPEATABLE READ` / `SAVEPOINT`, `FOR UPDATE SKIP LOCKED`, row & statement triggers, `PL/pgSQL` `DO` blocks, `JSONB`, arrays, exact `NUMERIC`, `COPY FROM STDIN`, `LISTEN/NOTIFY`, advisory locks, schema role ACLs (`42501`), plus pure-Blood **`pgvector`** and **Full-Text Search** — all with **zero `unsafe` code** and crash-tested under deterministic simulation (`SimFs` 512-byte torn-write sweeps).
 
 ---
 
