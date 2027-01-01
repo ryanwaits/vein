@@ -6,7 +6,7 @@
 
 **Fast, zero-Docker PostgreSQL for local development, parallel CI, and AI agent sandboxes.**
 
-[Install](#1-install-19-mb-native-binary) · [Test helpers](#2-drop-in-parallel-test-helpers-zero-docker) · [Benchmarks](#measured-benchmarks-vs-native-postgresql-18) · [Status](#honest-status-what-vein-is--and-isnt-yet)
+[Install](#1-install-21-mb-native-binary) · [Test helpers](#2-drop-in-parallel-test-helpers-zero-docker) · [Benchmarks](#measured-benchmarks-vs-native-postgresql-18) · [Status](#honest-status-what-vein-is--and-isnt-yet)
 
 </div>
 
@@ -31,8 +31,14 @@ Stop waiting for Docker containers to boot, or running database tests one-by-one
 
 ## Quick Start
 
-### 1. Install (1.9 MB Native Binary)
+### 1. Install (2.1 MB Native Binary)
 
+**Homebrew (macOS Apple Silicon & Linux x86_64):**
+```sh
+brew install ryanwaits/tap/vein
+```
+
+**Install script (curl + SHA256 verification):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ryanwaits/vein/main/scripts/install.sh | sh
 ```
@@ -69,8 +75,8 @@ Copy the single-file helper for your stack from [`helpers/`](helpers/):
 
 **GitHub Actions (Zero Docker Pull):**
 ```yaml
-- run: curl -fsSL https://raw.githubusercontent.com/ryanwaits/vein/main/scripts/install.sh | sh
-- run: ~/.local/bin/vein serve --memory --port 5433 --quiet &
+- uses: ryanwaits/vein@main
+- run: vein serve --memory --port 5433 --quiet &
 ```
 
 ### 3. Connect With Any Standard Postgres Driver
@@ -113,7 +119,8 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 | **247-file migration chain** (89 tables, 6 triggers) | 844 ms | **271 ms** (`batch`) / **318 ms** (`sync`) | **2.6× – 3.1× faster** |
 | **16× `CREATE DATABASE ... TEMPLATE main`** (89 tables, full `fsync`) | 4,308 ms (269 ms/fork) | **68.4 ms** (4.27 ms/fork) | **63× faster** |
 | **16× Fork + `DROP DATABASE ... WITH (FORCE)`** | 6,176 ms | **150.0 ms** | **41× faster** |
-| **Binary footprint** | Full PG server install / Docker image | **1.9 MB** single binary | Zero dependencies |
+| **Binary footprint** | Full PG server install / Docker image | **2.1 MB** single binary | Zero dependencies |
+| **Full 12-package monorepo suite** (249 migrations, 12 parallel CoW DBs) | Docker Postgres + serial/heavy setup | **5,194 / 5,194 behavioral tests (100%) in 30s** | Zero Docker (`10` PG `EXPLAIN` planner-text tests gated via `isVein()`) |
 
 ### CI, Agent & Infrastructure Economics
 

@@ -1,0 +1,30 @@
+name: Setup Vein
+description: Install the vein zero-Docker PostgreSQL-wire binary and add it to PATH
+branding:
+  icon: database
+  color: red
+
+inputs:
+  version:
+    description: "Vein release tag to install (e.g. v0.5.8-beta) or 'latest'"
+    required: false
+    default: latest
+
+outputs:
+  bin:
+    description: "Absolute path to the installed vein binary"
+    value: ${{ steps.install.outputs.bin }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        VEIN_VERSION: ${{ inputs.version }}
+        VEIN_INSTALL_DIR: ${{ runner.temp }}/vein-bin
+      run: |
+        set -euo pipefail
+        sh "${{ github.action_path }}/scripts/install.sh"
+        echo "${VEIN_INSTALL_DIR}" >> "${GITHUB_PATH}"
+        echo "bin=${VEIN_INSTALL_DIR}/vein" >> "${GITHUB_OUTPUT}"
