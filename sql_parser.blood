@@ -1670,6 +1670,16 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
         return .Discard
     }
+    if p_eat_kw(mut p, "reset") {
+        if p_eat_kw(mut p, "all") {
+            return .ResetGuc { name: "all" }
+        }
+        if p_eat_kw(mut p, "time") && p_eat_kw(mut p, "zone") {
+            return .ResetGuc { name: "timezone" }
+        }
+        let gname: str = p_expect_ident(mut p)?
+        return .ResetGuc { name: gname }
+    }
     if p_eat_kw(mut p, "checkpoint") {
         return .Checkpoint
     }
@@ -2650,6 +2660,24 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
     if p_is_kw(p, "select") || p_is_kw(p, "values") {
         let plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
         let contract: PlanContract = p_parse_plan_contract(mut p)?
+        if plan.set_op_left.is_some() {
+            let subq_id: u32 = expr_arena_push_subquery(mut arena, move plan)
+            return .Select {
+                items: [SelectItem { is_star: true, star_table: .None, expr: .None, alias: .None }],
+                from_schema: .None,
+                from_table: .None,
+                from_alias: .None,
+                joins: [],
+                where_expr: .None,
+                group_by: [],
+                having: .None,
+                order_by: [],
+                limit: .None,
+                offset: .None,
+                contract,
+                from_subquery: .Some(subq_id),
+            }
+        }
         return .Select {
             items: plan.items,
             from_schema: plan.from_schema,
@@ -2838,11 +2866,16 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
                 let _ = p_eat_kw(mut p, "outer")
                 p_expect_kw(mut p, "join")?
                 .Left
+            } else if p_eat_kw(mut p, "right") {
+                let _ = p_eat_kw(mut p, "outer")
+                p_expect_kw(mut p, "join")?
+                .Right
+            } else if p_eat_kw(mut p, "full") {
+                let _ = p_eat_kw(mut p, "outer")
+                p_expect_kw(mut p, "join")?
+                .Full
             } else {
                 let _ = p_eat_kw(mut p, "inner") || p_eat_kw(mut p, "cross")
-                if p_eat_kw(mut p, "right") || p_eat_kw(mut p, "full") {
-                    fail SqlError { sqlstate: "0A000", message: "RIGHT/FULL JOIN is not supported yet", hint: "" }
-                }
                 p_expect_kw(mut p, "join")?
                 .Inner
             }

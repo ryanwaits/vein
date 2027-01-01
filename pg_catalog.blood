@@ -657,6 +657,9 @@ fn collect_pg_catalog_tables(plan: SubqueryPlan, arena: ExprArena) -> Vec<str> {
             }
         }
     }
+    if out.len() > 0u64 && !seen.contains("pg_class") {
+        out.push("pg_class")
+    }
     out
 }
 
@@ -1419,6 +1422,10 @@ pub fn build_pg_catalog_scratch(
                 vcol(12u16, "numeric_scale", 23u32),
                 vcol(13u16, "datetime_precision", 23u32),
                 vcol(14u16, "is_identity", 25u32),
+                vcol(15u16, "identity_generation", 25u32),
+                vcol(16u16, "is_generated", 25u32),
+                vcol(17u16, "generation_expression", 25u32),
+                vcol(18u16, "collation_name", 25u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1429,6 +1436,8 @@ pub fn build_pg_catalog_scratch(
                         if col.is_dropped { continue }
                         let def_v: DynVal = if col.default_kind != DEF_NONE { .Text(col_default_expr_text(col)) } else { .Null }
                         let (dt, udt) = pg_type_oid_to_info_names(col.type_oid)
+                        let has_id: bool = col.identity_seq.len() > 0u64
+                        let has_gen: bool = col.generated_expr.len() > 0u64
                         vrow_push(mut scratch, mut sref, toid, [
                             .Text("main"),
                             .Text(sch.schema_name.clone()),
@@ -1443,7 +1452,11 @@ pub fn build_pg_catalog_scratch(
                             .Null,
                             .Null,
                             .Null,
-                            .Text(if col.identity_seq.len() > 0u64 { "YES" } else { "NO" }),
+                            .Text(if has_id { "YES" } else { "NO" }),
+                            if has_id { .Text("BY DEFAULT") } else { .Null },
+                            .Text(if has_gen { "ALWAYS" } else { "NEVER" }),
+                            if has_gen { .Text(col.generated_expr.clone()) } else { .Null },
+                            .Null,
                         ])
                     }
                 }

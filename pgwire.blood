@@ -841,6 +841,15 @@ fn reactor_wake_conn(mut r: PgReactor, conn_idx: u32) needs { std.sys.Fs, std.sy
             write_command_complete(mut c.tx_buf, "SELECT 1")
         }
         c.phase = .Ready
+        // Drain any already-buffered frames (e.g. Extended Query `Sync`) so ReadyForQuery is emitted immediately!
+        while c.phase is .Ready {
+            if !process_ready_frame(mut r, mut c) { break }
+        }
+        compact_rx_buf(mut c)
+        if c.phase is .Closing {
+            reactor_cleanup_conn(mut r, move c)
+            return
+        }
         sync_idle_tx_timer(mut r.timers, c)
         sync_conn_poll_interest(mut r.poller, mut c)
         reactor_put_slot(mut r, idx, .Some(move c))

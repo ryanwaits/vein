@@ -347,6 +347,39 @@ def main():
                     FROM pg_constraint
                     WHERE conname = 'fk_p_pkey'
                 """),
+
+                # 14. Top-level UNION ALL, CTE UNION ALL, RESET <guc>, RIGHT/FULL JOIN, ::regclass index, info_schema identity/collation
+                ("setop.top_union_all", """
+                    SELECT id FROM users WHERE id = 2
+                    UNION ALL
+                    SELECT id FROM users WHERE id = 3
+                """),
+                ("cte.union_all_in_subq", """
+                    WITH a AS (SELECT id FROM users WHERE id = 2),
+                         b AS (SELECT id FROM users WHERE id = 3),
+                         c AS (SELECT * FROM a UNION ALL SELECT * FROM b)
+                    SELECT u.id, o.id AS oid
+                    FROM users u INNER JOIN orders o ON o.user_id = u.id
+                    WHERE u.id IN (SELECT DISTINCT id FROM c)
+                    ORDER BY u.id, o.id
+                """),
+                ("guc.reset_lock_timeout", "SET lock_timeout = '5s'; RESET lock_timeout; SHOW lock_timeout"),
+                ("join.right_and_full", """
+                    WITH l(k, lv) AS (VALUES (1, 'a'), (2, 'b')),
+                         r(k, rv) AS (VALUES (2, 'x'), (3, 'y'))
+                    SELECT l.k AS lk, r.k AS rk, l.lv, r.rv
+                    FROM l FULL OUTER JOIN r ON l.k = r.k
+                    ORDER BY COALESCE(l.k, r.k)
+                """),
+                ("cat.regclass_index", """
+                    SELECT relname FROM pg_class WHERE oid = 'public.fk_p_pkey'::regclass
+                """),
+                ("cat.info_schema_identity_collation", """
+                    SELECT column_name, identity_generation, is_generated, collation_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'fk_p'
+                    ORDER BY ordinal_position
+                """),
             ]
 
             for item in cases:

@@ -831,8 +831,28 @@ fn eval_expr_ctx_vt(
                     sch_q = raw[0u64..di].trim()
                     tbl_q = raw[(di + 1u64)..raw.len()].trim()
                 }
+                if sch_q.len() >= 2u64 && sch_q.byte(0u64) == '"' && sch_q.byte(sch_q.len() - 1u64) == '"' {
+                    sch_q = sch_q[1u64..(sch_q.len() - 1u64)].clone()
+                }
+                if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
+                    tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
+                }
                 if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
                     return .Int(toid.to_i64())
+                }
+                // Also resolve user index OIDs (matching pg_class / pg_index.indexrelid)
+                let lo_t_rc: str = std.text.ascii_lower_str(tbl_q)
+                let lo_s_rc: str = std.text.ascii_lower_str(sch_q)
+                let rc_cid: u64 = vis_ref.catalog_id.to_u64()
+                for t in 0..ds.catalogs[rc_cid].tables.len() {
+                    let ts_rc: TableState = ds.catalogs[rc_cid].tables[t]
+                    let sch_rc: TableSchema = ds.schemas[ts_rc.schema_id.to_u64()]
+                    if std.text.ascii_lower_str(sch_rc.schema_name) != lo_s_rc { continue }
+                    for ix in 0..sch_rc.indexes.len() {
+                        if std.text.ascii_lower_str(sch_rc.indexes[ix].name) == lo_t_rc {
+                            return .Int(100000i64 + ts_rc.table_oid.to_i64() * 100i64 + ix.to_i64())
+                        }
+                    }
                 }
                 if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
                     if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
@@ -1432,6 +1452,12 @@ fn eval_expr_ctx_vt(
                     sch_q = raw[0u64..di].trim()
                     tbl_q = raw[(di + 1u64)..raw.len()].trim()
                 }
+                if sch_q.len() >= 2u64 && sch_q.byte(0u64) == '"' && sch_q.byte(sch_q.len() - 1u64) == '"' {
+                    sch_q = sch_q[1u64..(sch_q.len() - 1u64)].clone()
+                }
+                if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
+                    tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
+                }
                 if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
                     if dyn_store_table_state(ds, vis_ref, toid) is .Some(ts) {
                         return .Int((ts.live_rows * 128u64).to_i64())
@@ -1485,8 +1511,27 @@ fn eval_expr_ctx_vt(
                 if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
                     tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
                 }
+                if sch_q.len() >= 2u64 && sch_q.byte(0u64) == '"' && sch_q.byte(sch_q.len() - 1u64) == '"' {
+                    sch_q = sch_q[1u64..(sch_q.len() - 1u64)].clone()
+                }
+                if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
+                    tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
+                }
                 if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
                     return .Int(toid.to_i64())
+                }
+                let lo_t_tr: str = std.text.ascii_lower_str(tbl_q)
+                let lo_s_tr: str = std.text.ascii_lower_str(sch_q)
+                let tr_cid: u64 = vis_ref.catalog_id.to_u64()
+                for t in 0..ds.catalogs[tr_cid].tables.len() {
+                    let ts_tr: TableState = ds.catalogs[tr_cid].tables[t]
+                    let sch_tr: TableSchema = ds.schemas[ts_tr.schema_id.to_u64()]
+                    if std.text.ascii_lower_str(sch_tr.schema_name) != lo_s_tr { continue }
+                    for ix in 0..sch_tr.indexes.len() {
+                        if std.text.ascii_lower_str(sch_tr.indexes[ix].name) == lo_t_tr {
+                            return .Int(100000i64 + ts_tr.table_oid.to_i64() * 100i64 + ix.to_i64())
+                        }
+                    }
                 }
                 // Check pg_class scratch table if running inside pg_catalog query!
                 if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
@@ -3664,10 +3709,14 @@ pub fn exec_subquery_plan_locked(
     let pushed_join: Vec<Vec<ExprId>> = []
     for _ in 0..plan.joins.len() { pushed_join.push([]) }
 
+    let has_right_or_full: bool = for j in 0..plan.joins.len() {
+        if plan.joins[j].kind == .Right || plan.joins[j].kind == .Full { break true }
+    } else { false }
+
     for ci in 0..all_conj.len() {
         let ce: ExprId = all_conj[ci]
         let mask: u64 = expr_table_mask_vt(arena, ce, ds, bindings.view_of(), vtables.view_of())
-        if mask == 1u64 || mask == 0u64 {
+        if !has_right_or_full && (mask == 1u64 || mask == 0u64) {
             pushed_t0.push(ce)
         } else {
             let assigned: bool = false
@@ -3999,8 +4048,10 @@ pub fn exec_subquery_plan_locked(
         }
 
         let next_joined: Vec<JoinedRow> = []
+        let r_matched: Vec<bool> = Vec.with_capacity(r_slots.len())
+        for _ in 0..r_slots.len() { r_matched.push(false) }
         if eq_left.len() > 0u64 {
-            let hash_tbl: std.SecureMap<str, Vec<u32>> = std.SecureMap.new() catch {
+            let hash_tbl: std.SecureMap<str, Vec<u64>> = std.SecureMap.new() catch {
                 std.sys.IoError { .. } => fail SqlError { sqlstate: "58030", message: "hash join seed error", hint: "" },
             }
             for ri in 0..r_slots.len() {
@@ -4023,7 +4074,7 @@ pub fn exec_subquery_plan_locked(
                 if any_null { continue }
                 let hk: str = vals_hash_key(kvals.view_of())
                 let slot_i: u64 = hash_tbl.ensure_str(hk, [])
-                hash_tbl.push_at(slot_i, rslot)
+                hash_tbl.push_at(slot_i, ri)
             }
 
             for li in 0..joined.len() {
@@ -4047,8 +4098,9 @@ pub fn exec_subquery_plan_locked(
                     let hk: str = vals_hash_key(kvals.view_of())
                     if hash_tbl.get_view(hk) is .Some(bucket) {
                         for bi in 0..bucket.len() {
+                            let ri_m: u64 = bucket[bi]
                             let cand_slots: Vec<u32> = joined[li].slots.slice(0u64, joined[li].slots.len())
-                            cand_slots.push(bucket[bi])
+                            cand_slots.push(r_slots[ri_m])
                             let ok_res: bool = true
                             if res_on.len() > 0u64 {
                                 let actx: EvalRowCtx = eval_ctx_with_session(
@@ -4066,12 +4118,13 @@ pub fn exec_subquery_plan_locked(
                             }
                             if ok_res {
                                 matched_any = true
+                                r_matched[ri_m] = true
                                 next_joined.push(JoinedRow { slots: move cand_slots })
                             }
                         }
                     }
                 }
-                if !matched_any && jc.kind == .Left {
+                if !matched_any && (jc.kind == .Left || jc.kind == .Full) {
                     let pad_slots: Vec<u32> = joined[li].slots.slice(0u64, joined[li].slots.len())
                     pad_slots.push(DYN_NO_NODE)
                     next_joined.push(JoinedRow { slots: move pad_slots })
@@ -4100,12 +4153,23 @@ pub fn exec_subquery_plan_locked(
                     }
                     if ok_res {
                         matched_any = true
+                        r_matched[ri] = true
                         next_joined.push(JoinedRow { slots: move cand_slots })
                     }
                 }
-                if !matched_any && jc.kind == .Left {
+                if !matched_any && (jc.kind == .Left || jc.kind == .Full) {
                     let pad_slots: Vec<u32> = joined[li].slots.slice(0u64, joined[li].slots.len())
                     pad_slots.push(DYN_NO_NODE)
+                    next_joined.push(JoinedRow { slots: move pad_slots })
+                }
+            }
+        }
+        if jc.kind == .Right || jc.kind == .Full {
+            for ri in 0..r_slots.len() {
+                if !r_matched[ri] {
+                    let pad_slots: Vec<u32> = Vec.with_capacity(r_bind_idx + 1u64)
+                    for _ in 0..r_bind_idx { pad_slots.push(DYN_NO_NODE) }
+                    pad_slots.push(r_slots[ri])
                     next_joined.push(JoinedRow { slots: move pad_slots })
                 }
             }

@@ -1062,6 +1062,18 @@ fn exec_single_stmt_raw(
             session_set_guc(mut sess, local, name, val)?
             return QueryResult { tag: "SET", columns: [], rows: [] }
         }
+        .ResetGuc { name } => {
+            if std.text.ascii_lower_str(name) == "all" {
+                session_set_guc(mut sess, false, "lock_timeout", "default")?
+                session_set_guc(mut sess, false, "statement_timeout", "default")?
+                session_set_guc(mut sess, false, "idle_in_transaction_session_timeout", "default")?
+                session_set_guc(mut sess, false, "search_path", "default")?
+                session_set_guc(mut sess, false, "timezone", "default")?
+            } else {
+                session_set_guc(mut sess, false, name, "default")?
+            }
+            return QueryResult { tag: "RESET", columns: [], rows: [] }
+        }
         .ShowGuc { name } => {
             let v: str = session_get_guc(sess, name)
             return QueryResult {
