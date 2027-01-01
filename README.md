@@ -163,6 +163,20 @@ describe.skipIf(isVein())("postgres index plan contracts", () => {
 
 ---
 
+## Architecture & Verification
+
+Vein is written from scratch in [Blood](https://blood-lang.org) (`v0.0.28`) with **zero `unsafe` blocks** and **zero external runtime dependencies**:
+
+- **Copy-on-Write Storage (`dyn_cow.blood`, `dyn_index.blood`):** Tables store row pointers in a persistent CoW radix/page tree backed by an append-only row store with reference-counted page GC. `CREATE DATABASE ... TEMPLATE` forks the catalog root in O(tables) with zero row copies; writes copy only mutated leaf pages.
+- **WAL v2 & Crash Recovery (`wal.blood`, `engine.blood`):** Binary, CRC-chained WAL records keyed by stable `(table_oid, attnum)` with strict header validation, torn-tail truncation, and writer poisoning (`58030`) on sync/write failure. Checkpoints use atomic manifest publication (`write_atomic` + directory sync).
+- **Concurrent MVCC & Locking (`engine.blood`, `locks_notify.blood`):** Dynamic-table transactions run concurrently on private CoW overlays with commit-time rebase, non-transactional `nextval()`, per-row exclusive/shared locks on `UPDATE`/`DELETE`/`SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]`, wait-for-graph deadlock detection (`40P01`), and `READ COMMITTED` statement snapshot refresh.
+- **Non-Blocking PG Wire v3 Reactor (`pgwire.blood`):** Single-owner non-blocking `Poll` event loop with `TimerHeap` for `lock_timeout` / `statement_timeout`, transactional `LISTEN`/`NOTIFY`, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), and streaming `CopyIn` (`COPY ... FROM STDIN`).
+- **Verification (`dst_tests.blood`, `scripts/diff_pg18.py`):**
+  - **29 guarded Blood tests** including deterministic simulation (`SimFs` 512-byte torn-write power-loss sweeps across multi-branch workloads, `SimNet` reactor lock/deadlock/timeout simulation) and SQL lexer/parser fuzzing.
+  - **90/90 live differential oracle** (`scripts/diff_pg18.py`) asserting 0-diff results and SQLSTATEs against native PostgreSQL 18 on every release.
+
+---
+
 ## CLI Reference
 
 ```text
@@ -201,6 +215,6 @@ uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 
 ## Where Vein Is Headed
 
-1. **v0.5 Beta (Now):** Zero-Docker, ~2 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`) with sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, built-in pure-Blood `pgvector` & FTS, and 42/42 0-diff differential parity against PostgreSQL 18.
-2. **Next:** `linux-arm64` release builds, Homebrew tap (`brew install`), `COPY ... TO STDOUT`, and broader real-world app & ORM test coverage.
+1. **v0.5 Beta (Now):** Zero-Docker, ~2.1 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`), Homebrew tap (`brew install ryanwaits/tap/vein`), composite GitHub Action (`uses: ryanwaits/vein@main`), sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, pure-Blood `pgvector` & FTS, schema role ACLs, and **90/90** 0-diff differential parity against PostgreSQL 18.
+2. **Next:** `linux-arm64` release builds, `COPY ... TO STDOUT`, and dogfooding against broader OSS suites (`drizzle-orm`, `riverqueue/river`, FastAPI + SQLAlchemy/Alembic).
 3. **Long-Term:** The default instant-branching Postgres runtime for parallel CI pipelines and AI coding agent sandboxes.
