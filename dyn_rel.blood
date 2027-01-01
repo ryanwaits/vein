@@ -1146,6 +1146,11 @@ fn eval_expr_ctx_vt(
                 fail SqlError { sqlstate: "21000", message: "more than one row returned by a subquery used as an expression", hint: "" }
             }
             if res.rows[0u64].len() == 0u64 { return .Null }
+            if res.rows[0u64].len() > 1u64 {
+                let row_tup: Vec<DynVal> = Vec.with_capacity(res.rows[0u64].len())
+                for c in 0..res.rows[0u64].len() { row_tup.push(dyn_val_clone(res.rows[0u64][c])) }
+                return .Array(move row_tup)
+            }
             dyn_val_clone(res.rows[0u64][0u64])
         }
         .ExistsSubquery { subq_id, negated } => {
@@ -1235,7 +1240,101 @@ fn eval_expr_ctx_vt(
             if name == "pg_backend_pid" { return .Int(ctx.pid.to_i64()) }
             if name == "current_database" || name == "current_branch" { return .Text(ctx.branch_name.clone()) }
             if name == "current_schema" { return .Text(ctx.current_schema.clone()) }
-            if name == "version" { return .Text("PostgreSQL 18.0 (vein 0.4.0, Blood v0.0.28)") }
+            if name == "current_user" || name == "session_user" { return .Text("postgres") }
+            if name == "pg_is_in_recovery" { return .Bool(false) }
+            if name == "version" { return .Text("PostgreSQL 18.0 (vein $VEIN_VERSION, Blood v0.0.28)") }
+            if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let target_oid: i64 = match dyn_val_as_i64(a) {
+                    .Some(oid_i) => oid_i,
+                    .None => {
+                        let raw: str = dyn_val_to_cell(a).text.trim()
+                        let sch_q: str = ctx.current_schema.clone()
+                        let tbl_q: str = raw.clone()
+                        if (try raw.find(".")) is .Ok(di) {
+                            sch_q = raw[0u64..di].trim()
+                            tbl_q = raw[(di + 1u64)..raw.len()].trim()
+                        }
+                        match dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) {
+                            .Some(toid) => toid.to_i64(),
+                            .None => 0i64,
+                        }
+                    }
+                }
+                if target_oid > 0i64 {
+                    if dyn_store_table_state(ds, vis_ref, target_oid.to_u32()) is .Some(ts) {
+                        return .Int(ts.live_rows.to_i64() * 128i64 + 8192i64)
+                    }
+                    if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
+                        if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
+                            for rid in 0..pc_ts.next_row_id {
+                                let rslot: u32 = dyn_tree_get_slot(ds.pages, pc_ts.data_root, pc_ts.data_height, rid)
+                                if rslot == DYN_NO_NODE { continue }
+                                if dyn_val_as_i64(dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 0u64)) == .Some(target_oid) {
+                                    let tups: i64 = dyn_val_as_i64(dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 4u64)) ?? 0i64
+                                    return .Int(tups * 128i64 + 8192i64)
+                                }
+                            }
+                        }
+                    }
+                }
+                return .Int(8192i64)
+            }
+            if name == "format_type" && (args.len() == 1u64 || args.len() == 2u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let oid_i: i64 = dyn_val_as_i64(a) ?? 25i64
+                if oid_i == 16i64 { return .Text("boolean") }
+                if oid_i == 17i64 { return .Text("bytea") }
+                if oid_i == 20i64 { return .Text("bigint") }
+                if oid_i == 21i64 { return .Text("smallint") }
+                if oid_i == 23i64 { return .Text("integer") }
+                if oid_i == 25i64 { return .Text("text") }
+                if oid_i == 26i64 { return .Text("oid") }
+                if oid_i == 114i64 { return .Text("json") }
+                if oid_i == 700i64 { return .Text("real") }
+                if oid_i == 701i64 { return .Text("double precision") }
+                if oid_i == 1009i64 { return .Text("text[]") }
+                if oid_i == 1016i64 { return .Text("bigint[]") }
+                if oid_i == 1043i64 { return .Text("character varying") }
+                if oid_i == 1082i64 { return .Text("date") }
+                if oid_i == 1114i64 { return .Text("timestamp without time zone") }
+                if oid_i == 1184i64 { return .Text("timestamp with time zone") }
+                if oid_i == 1700i64 { return .Text("numeric") }
+                if oid_i == 2950i64 { return .Text("uuid") }
+                if oid_i == 3802i64 { return .Text("jsonb") }
+                return .Text("text")
+            }
+            if name == "pg_get_function_identity_arguments" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                return .Text("")
+            }
+            if (name == "pg_get_constraintdef" || name == "pg_get_indexdef" || name == "pg_get_triggerdef" || name == "pg_get_functiondef") && (args.len() == 1u64 || args.len() == 2u64) {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let want_oid: i64 = dyn_val_as_i64(a) ?? 0i64
+                let want_kind: str = if name == "pg_get_constraintdef" { "c" }
+                    else if name == "pg_get_indexdef" { "i" }
+                    else if name == "pg_get_triggerdef" { "t" }
+                    else { "f" }
+                if dyn_store_find_table(ds, vis_ref, "pg_catalog", "__vein_defs") is .Some(d_oid) {
+                    if dyn_store_table_state(ds, vis_ref, d_oid) is .Some(d_ts) {
+                        for rid in 0..d_ts.next_row_id {
+                            let rslot: u32 = dyn_tree_get_slot(ds.pages, d_ts.data_root, d_ts.data_height, rid)
+                            if rslot == DYN_NO_NODE { continue }
+                            if dyn_val_as_i64(dyn_row_cell_val(ds, d_ts.schema_id, rslot, 0u64)) == .Some(want_oid) {
+                                let k_str: str = dyn_val_to_cell(dyn_row_cell_val(ds, d_ts.schema_id, rslot, 1u64)).text
+                                if k_str == want_kind {
+                                    return dyn_row_cell_val(ds, d_ts.schema_id, rslot, 2u64)
+                                }
+                            }
+                        }
+                    }
+                }
+                return .Null
+            }
             if name == "starts_with" && args.len() == 2u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 let b: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -2120,6 +2219,8 @@ fn try_index_ordered_scan_rids(
 fn is_agg_func_name(name: str) -> bool {
     name == "count" || name == "min" || name == "max" || name == "sum" || name == "avg"
         || name == "array_agg" || name == "jsonb_agg" || name == "string_agg"
+        || name == "percentile_cont" || name == "percentile_disc"
+        || name == "bool_and" || name == "every" || name == "bool_or"
 }
 
 fn expr_contains_agg(arena: ExprArena, eid: ExprId) -> bool {
@@ -2425,6 +2526,87 @@ fn eval_agg_expr_on_group(
                     }
                     return .Jsonb(json_serialize(.Arr(xs)))
                 }
+                if (name == "percentile_cont" || name == "percentile_disc") && args.len() == 1u64 && order_by.len() >= 1u64 {
+                    if eff.len() == 0u64 { return .Null }
+                    let ctx0: EvalRowCtx = eval_ctx_with_session(
+                        clone_bindings(bindings),
+                        rows[eff[0u64]].slots.slice(0u64, rows[eff[0u64]].slots.len()),
+                        has_outer,
+                        clone_bindings(outer_bindings),
+                        outer_slots.to_vec(),
+                        sess_info,
+                    )
+                    let frac_v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx0, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if frac_v is .Null { return .Null }
+                    let frac: f64 = (try std.num.parse_f64(dyn_val_to_cell(frac_v).text)).ok() ?? 0.5
+                    let vals_f: Vec<f64> = []
+                    for gi in 0..eff.len() {
+                        let r_idx: u64 = eff[gi]
+                        let ctx: EvalRowCtx = eval_ctx_with_session(
+                            clone_bindings(bindings),
+                            rows[r_idx].slots.slice(0u64, rows[r_idx].slots.len()),
+                            has_outer,
+                            clone_bindings(outer_bindings),
+                            outer_slots.to_vec(),
+                            sess_info,
+                        )
+                        let v: DynVal = eval_expr_ctx_vt(arena, order_by[0u64].expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        if v is .Null { continue }
+                        if (try std.num.parse_f64(dyn_val_to_cell(v).text)) is .Ok(fv) {
+                            vals_f.push(fv)
+                        }
+                    }
+                    if vals_f.len() == 0u64 { return .Null }
+                    // Insertion sort (groups are small/medium; O(N log N) not needed for typical percentile groups)
+                    for i in 1..vals_f.len() {
+                        let key: f64 = vals_f[i]
+                        let j: u64 = i
+                        while j > 0u64 && ((order_by[0u64].desc && vals_f[j - 1u64] < key) || (!order_by[0u64].desc && vals_f[j - 1u64] > key)) {
+                            vals_f[j] = vals_f[j - 1u64]
+                            j -= 1u64
+                        }
+                        vals_f[j] = key
+                    }
+                    let n_f: f64 = vals_f.len().to_f64()
+                    if name == "percentile_disc" {
+                        let idx_f: f64 = frac * n_f
+                        let idx_u: u64 = if idx_f <= 1.0 { 0u64 } else {
+                            let c_i: u64 = idx_f.to_u64()
+                            let r_i: u64 = if c_i.to_f64() < idx_f { c_i } else { c_i - 1u64 }
+                            if r_i >= vals_f.len() { vals_f.len() - 1u64 } else { r_i }
+                        }
+                        return .FloatBits(vals_f[idx_u].to_bits())
+                    }
+                    let pos: f64 = frac * (n_f - 1.0)
+                    let lo_i: u64 = pos.to_u64()
+                    let hi_i: u64 = if lo_i + 1u64 < vals_f.len() { lo_i + 1u64 } else { lo_i }
+                    let t_w: f64 = pos - lo_i.to_f64()
+                    let interp: f64 = vals_f[lo_i] * (1.0 - t_w) + vals_f[hi_i] * t_w
+                    return .FloatBits(interp.to_bits())
+                }
+                if (name == "bool_and" || name == "every" || name == "bool_or") && args.len() == 1u64 {
+                    let is_and: bool = name != "bool_or"
+                    let saw: bool = false
+                    let acc: bool = is_and
+                    for gi in 0..eff.len() {
+                        let r_idx: u64 = eff[gi]
+                        let ctx: EvalRowCtx = eval_ctx_with_session(
+                            clone_bindings(bindings),
+                            rows[r_idx].slots.slice(0u64, rows[r_idx].slots.len()),
+                            has_outer,
+                            clone_bindings(outer_bindings),
+                            outer_slots.to_vec(),
+                            sess_info,
+                        )
+                        let v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        if v is .Null { continue }
+                        saw = true
+                        let b: bool = tri_is_true(dyn_val_to_tribool(v))
+                        if is_and { acc = acc && b } else { acc = acc || b }
+                    }
+                    if !saw { return .Null }
+                    return .Bool(acc)
+                }
                 if name == "string_agg" && args.len() == 2u64 {
                     let parts: Vec<str> = []
                     let delim: str = ""
@@ -2671,10 +2853,11 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             if (name == "least" || name == "greatest" || name == "coalesce" || name == "nullif") && args.len() > 0u64 {
                 return infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
             }
-            if name == "vector_dims" { return 20u32 }
-            if name == "l2_distance" || name == "cosine_distance" || name == "inner_product" || name == "vector_norm" || name == "ts_rank" {
+            if name == "vector_dims" || name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size" { return 20u32 }
+            if name == "l2_distance" || name == "cosine_distance" || name == "inner_product" || name == "vector_norm" || name == "ts_rank" || name == "percentile_cont" || name == "percentile_disc" {
                 return 701u32
             }
+            if name == "bool_and" || name == "every" || name == "bool_or" || name == "pg_is_in_recovery" { return 16u32 }
             if name == "pg_backend_pid" { return 23u32 }
             if name == "to_regclass" || name == "to_regtype" { return 26u32 }
             if name == "decode" { return 17u32 }
@@ -3884,6 +4067,23 @@ pub fn exec_subquery_plan_locked(
                         let null_slots: Vec<u32> = joined[li].slots.slice(0u64, joined[li].slots.len())
                         null_slots.push(DYN_NO_NODE)
                         next_joined.push(JoinedRow { slots: move null_slots })
+                    }
+                }
+                if vtables[vi_r].cols.len() == 0u64 {
+                    // Populate schema even when joined.len() == 0 so downstream SELECT/JOINs resolve columns!
+                    let empty_slots: Vec<u32> = Vec.with_capacity(left_bindings.len())
+                    for _ in 0..left_bindings.len() { empty_slots.push(DYN_NO_NODE) }
+                    if (try exec_subquery_plan(
+                        ds, vis_ref, arena.subqueries[subq_id.to_u64()], arena,
+                        true, left_bindings.view_of(), empty_slots.view_of(),
+                        now_us, mut uuid_nonce, params, sess_info,
+                    )) is .Ok(probe_res) && probe_res.columns.len() > 0u64 {
+                        let tmp_vt: VirtualTable = vtable_from_query_result(
+                            QueryResult { tag: "", columns: probe_res.columns, rows: [] },
+                            jc.col_aliases.view_of(),
+                        )
+                        vtables[vi_r].cols = move tmp_vt.cols
+                        vtables[vi_r].col_by_name = move tmp_vt.col_by_name
                     }
                 }
                 joined = move next_joined

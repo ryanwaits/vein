@@ -380,6 +380,43 @@ def main():
                     WHERE table_schema = 'public' AND table_name = 'fk_p'
                     ORDER BY ordinal_position
                 """),
+
+                # 15. v0.5.6-beta: CHECK BETWEEN LEAST/GREATEST, parenthesized UNION ALL, percentile_cont, row-value subq, bool_and/or, multi DROP TABLE
+                ("ddl.check_between_least_greatest", """
+                    CREATE TABLE v56_chk (
+                        id int PRIMARY KEY,
+                        price int NOT NULL,
+                        taken int NOT NULL,
+                        CONSTRAINT v56_taken_chk CHECK (taken BETWEEN LEAST(0, price) AND GREATEST(0, price))
+                    );
+                    INSERT INTO v56_chk VALUES (1, 100, 50);
+                """),
+                ("err.check_between_23514", "UPDATE v56_chk SET taken = 101 WHERE id = 1", True),
+                ("setop.paren_union_all_limit", """
+                    SELECT * FROM (
+                        (SELECT id FROM users ORDER BY id ASC LIMIT 1)
+                        UNION ALL
+                        (SELECT id FROM users ORDER BY id DESC LIMIT 1)
+                    ) u ORDER BY id ASC
+                """),
+                ("agg.percentile_and_bool", """
+                    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS med,
+                           bool_and(x > 0) AS all_pos,
+                           bool_or(x = 30) AS has_30
+                    FROM (VALUES (10), (20), (30), (40)) AS t(x)
+                """),
+                ("subq.row_value_eq", """
+                    SELECT id FROM orders
+                    WHERE (id, user_id) = (SELECT id, user_id FROM orders WHERE id = 102)
+                """),
+                ("ddl.multi_drop_table", """
+                    CREATE TABLE v56_a (id int);
+                    CREATE TABLE v56_b (id int);
+                    DROP TABLE IF EXISTS v56_a, v56_b CASCADE;
+                """),
+                ("cat.pg_extension_and_format_type", """
+                    SELECT format_type(20, -1), pg_is_in_recovery()
+                """),
             ]
 
             for item in cases:

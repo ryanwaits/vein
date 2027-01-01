@@ -546,8 +546,8 @@ pub fn lock_release_branch_write(mut lm: LockManager, branch_id: u32, pid: u32) 
 /// and returns every woken `conn_idx`.
 pub fn lock_release_all_for_pid(mut lm: LockManager, pid: u32) -> Vec<u32> {
     lock_cancel_waiter(mut lm, pid)
+    let woken: Vec<u32> = lock_release_xact(mut lm, pid)
     let keys: Vec<AdvisoryLockKey> = lm.locks.keys_view().to_vec()
-    let woken: Vec<u32> = []
     for i in 0..keys.len() {
         let k: AdvisoryLockKey = keys[i]
         let .Some(entry) = lm.locks.remove(k) else { continue }

@@ -582,6 +582,10 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_am"
         || lo == "pg_sequences"
         || lo == "pg_roles"
+        || lo == "pg_proc"
+        || lo == "pg_extension"
+        || lo == "pg_views"
+        || lo == "pg_tables"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -1371,6 +1375,82 @@ pub fn build_pg_catalog_scratch(
                     .Int(-1i64),
                 ])
             }
+        } else if tname == "pg_proc" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1255u32, "pg_proc", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "proname", 25u32),
+                vcol(3u16, "pronamespace", 26u32),
+                vcol(4u16, "prokind", 25u32),
+                vcol(5u16, "prorettype", 26u32),
+                vcol(6u16, "prosrc", 25u32),
+                vcol(7u16, "prolang", 26u32),
+            ])
+            if populate_rows {
+                let fkeys: Vec<str> = user_ds.catalogs[ucid].functions.keys_view().to_vec()
+                for fi in 0..fkeys.len() {
+                    if user_ds.catalogs[ucid].functions.get_view(fkeys[fi]) is .Some(fn_def) {
+                        let nsp_oid: i64 = pg_catalog_schema_oid(user_schemas, fn_def.schema_name).to_i64()
+                        let fn_oid: i64 = 80000i64 + fi.to_i64()
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Int(fn_oid),
+                            .Text(fn_def.name.clone()),
+                            .Int(nsp_oid),
+                            .Text("f"),
+                            .Int(if fn_def.returns_trigger { 2279i64 } else { 2278i64 }),
+                            .Text(fn_def.body.clone()),
+                            .Int(13558i64),
+                        ])
+                    }
+                }
+            }
+        } else if tname == "pg_extension" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 3079u32, "pg_extension", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "extname", 25u32),
+                vcol(3u16, "extnamespace", 26u32),
+                vcol(4u16, "extversion", 25u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(13559i64), .Text("plpgsql"), .Int(11i64), .Text("1.0")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13560i64), .Text("pgcrypto"), .Int(2200i64), .Text("1.3")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13561i64), .Text("uuid-ossp"), .Int(2200i64), .Text("1.1")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13562i64), .Text("vector"), .Int(2200i64), .Text("0.7.4")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13563i64), .Text("btree_gist"), .Int(2200i64), .Text("1.7")])
+            }
+        } else if tname == "pg_views" {
+            let _ = register_virtual_table(mut scratch, mut sref, 12112u32, "pg_views", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "viewname", 25u32),
+                vcol(3u16, "viewowner", 25u32),
+                vcol(4u16, "definition", 25u32),
+            ])
+        } else if tname == "pg_tables" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12113u32, "pg_tables", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "tablename", 25u32),
+                vcol(3u16, "tableowner", 25u32),
+                vcol(4u16, "tablespace", 25u32),
+                vcol(5u16, "hasindexes", 16u32),
+                vcol(6u16, "hasrules", 16u32),
+                vcol(7u16, "hastriggers", 16u32),
+                vcol(8u16, "rowsecurity", 16u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    vrow_push(mut scratch, mut sref, toid, [
+                        .Text(sch.schema_name.clone()),
+                        .Text(sch.table_name.clone()),
+                        .Text("postgres"),
+                        .Null,
+                        .Bool(sch.indexes.len() > 0u64),
+                        .Bool(false),
+                        .Bool(sch.triggers.len() > 0u64),
+                        .Bool(false),
+                    ])
+                }
+            }
         } else if tname == "schemata" {
             let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12104u32, "schemata", [
                 vcol(1u16, "catalog_name", 25u32),
@@ -1546,6 +1626,83 @@ pub fn build_pg_catalog_scratch(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Internal scratch definition table for pg_get_constraintdef / pg_get_indexdef / pg_get_triggerdef / pg_get_functiondef
+    if populate_rows {
+        let def_oid: u32 = register_virtual_table(mut scratch, mut sref, 12199u32, "__vein_defs", [
+            vcol(1u16, "oid", 26u32),
+            vcol(2u16, "kind", 25u32),
+            vcol(3u16, "def", 25u32),
+        ])
+        let con_oid: i64 = 60000i64
+        let tg_oid: i64 = 70000i64
+        for t in 0..utables_len {
+            let ts: TableState = user_ds.catalogs[ucid].tables[t]
+            let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+            for ix in 0..sch.indexes.len() {
+                let idf: DynIndexDef = sch.indexes[ix]
+                let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(idx_oid), .Text("i"), .Text(build_index_def_sql(sch, idf))])
+                if idf.is_pk || idf.is_unique {
+                    let cnames: Vec<str> = []
+                    for a in 0..idf.col_attnums.len() {
+                        if dyn_col_idx_by_attnum(sch, idf.col_attnums[a]) is .Some(ci) {
+                            cnames.push(sch.cols[ci].name.clone())
+                        }
+                    }
+                    let cols_s: str = std.text.join(cnames, ", ")
+                    let cdef: str = if idf.is_pk { "PRIMARY KEY ($cols_s)" } else { "UNIQUE ($cols_s)" }
+                    vrow_push(mut scratch, mut sref, def_oid, [.Int(con_oid), .Text("c"), .Text(cdef)])
+                    con_oid += 1i64
+                }
+            }
+            for ck in 0..sch.checks.len() {
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(con_oid), .Text("c"), .Text("CHECK (${sch.checks[ck].expr_sql})")])
+                con_oid += 1i64
+            }
+            for fk_i in 0..sch.fks.len() {
+                let fk: DynFkDef = sch.fks[fk_i]
+                let cnames: Vec<str> = []
+                for a in 0..fk.col_attnums.len() {
+                    if dyn_col_idx_by_attnum(sch, fk.col_attnums[a]) is .Some(ci) {
+                        cnames.push(sch.cols[ci].name.clone())
+                    }
+                }
+                let cols_s: str = std.text.join(cnames, ", ")
+                let rcols_s: str = std.text.join(fk.ref_cols, ", ")
+                let del_s: str = if fk.on_delete == FK_CASCADE { " ON DELETE CASCADE" }
+                    else if fk.on_delete == FK_SET_NULL { " ON DELETE SET NULL" }
+                    else { "" }
+                let fdef: str = "FOREIGN KEY ($cols_s) REFERENCES ${fk.ref_table}($rcols_s)$del_s"
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(con_oid), .Text("c"), .Text(fdef)])
+                con_oid += 1i64
+            }
+            for ex_i in 0..sch.excludes.len() {
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(con_oid), .Text("c"), .Text("EXCLUDE USING gist (${sch.excludes[ex_i].name})")])
+                con_oid += 1i64
+            }
+            for tri in 0..sch.triggers.len() {
+                let tr: DynTriggerDef = sch.triggers[tri]
+                let tm: str = if tr.timing == TRIG_BEFORE { "BEFORE" } else { "AFTER" }
+                let evs: Vec<str> = []
+                if (tr.events & TRIG_INSERT) != 0u8 { evs.push("INSERT") }
+                if (tr.events & TRIG_DELETE) != 0u8 { evs.push("DELETE") }
+                if (tr.events & TRIG_UPDATE) != 0u8 { evs.push("UPDATE") }
+                let ev_s: str = std.text.join(evs, " OR ")
+                let tdef: str = "CREATE TRIGGER ${tr.name} $tm $ev_s ON ${sch.schema_name}.${sch.table_name} FOR EACH ROW EXECUTE FUNCTION ${tr.func_name}()"
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(tg_oid), .Text("t"), .Text(tdef)])
+                tg_oid += 1i64
+            }
+        }
+        let fkeys: Vec<str> = user_ds.catalogs[ucid].functions.keys_view().to_vec()
+        for fi in 0..fkeys.len() {
+            if user_ds.catalogs[ucid].functions.get_view(fkeys[fi]) is .Some(fn_def) {
+                let fn_oid: i64 = 80000i64 + fi.to_i64()
+                let fdef: str = "CREATE OR REPLACE FUNCTION ${fn_def.schema_name}.${fn_def.name}() RETURNS trigger LANGUAGE plpgsql AS $$${fn_def.body}$$"
+                vrow_push(mut scratch, mut sref, def_oid, [.Int(fn_oid), .Text("f"), .Text(fdef)])
             }
         }
     }

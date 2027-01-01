@@ -1145,6 +1145,25 @@ pub fn eval_pure_expr_on_vals(arena: ExprArena, eid: ExprId, sch: TableSchema, v
                     return .Text(s)
                 }
             }
+            if name == "least" || name == "greatest" {
+                let want_min: bool = name == "least"
+                let best: Option<DynVal> = .None
+                for i in 0..args.len() {
+                    let av: DynVal = eval_pure_expr_on_vals(arena, args[i], sch, vals)
+                    if av is .Null { continue }
+                    match best {
+                        .None => best = .Some(av),
+                        .Some(cur) => {
+                            if dyn_val_cmp(av, cur) is .Some(c) {
+                                if (want_min && c < 0i32) || (!want_min && c > 0i32) {
+                                    best = .Some(av)
+                                }
+                            }
+                        }
+                    }
+                }
+                return best ?? .Null
+            }
             .Null
         }
         _ => .Null,
@@ -2327,7 +2346,10 @@ pub fn dyn_val_to_cell(v: DynVal) -> DynCell {
         .Null => cell_null(),
         .Bool(b) => cell_val(if b { "t" } else { "f" }),
         .Int(n) => cell_val("$n"),
-        .FloatBits(bits) => cell_val("$bits"),
+        .FloatBits(bits) => {
+            let f: f64 = f64.from_bits(bits)
+            cell_val("$f")
+        }
         .TimestampUs(us) => cell_val(format_pg_timestamp_us(us)),
         .Uuid(hi, lo) => cell_val(format_uuid_u64s(hi, lo)),
         .Text(s) => cell_val(s),

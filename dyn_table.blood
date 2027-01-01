@@ -928,7 +928,10 @@ pub fn infer_expr_type_oid(arena: ExprArena, eid: ExprId, ds: DynStore, schema_i
             if name == "jsonb_build_object" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
                 return 3802u32
             }
-            if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" || name == "pg_advisory_unlock" {
+            if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock"
+                || name == "pg_advisory_unlock" || name == "pg_is_in_recovery" || name == "pg_terminate_backend"
+                || name == "bool_and" || name == "every" || name == "bool_or"
+            {
                 return 16u32
             }
             if (name == "least" || name == "greatest" || name == "coalesce" || name == "nullif") && args.len() > 0u64 {
@@ -2495,17 +2498,24 @@ pub fn dyn_exec_stmt(
             engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
             return .Some(QueryResult { tag: "CREATE TABLE", columns: [], rows: [] })
         }
-        .DropTable { if_exists, schema, name } => {
+        .DropTable { if_exists, schema, name, extra_tables } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
-            match dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) {
-                .Some(table_oid) => {
-                    engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move [.DropTable { table_oid }])?
-                }
-                .None => {
-                    if !if_exists {
-                        fail SqlError { sqlstate: "42P01", message: "table '$name' does not exist", hint: "" }
+            let all_targets: Vec<(str, str)> = [(schema.clone(), name.clone())]
+            for i in 0..extra_tables.len() { all_targets.push((extra_tables[i].0.clone(), extra_tables[i].1.clone())) }
+            let ops: Vec<WalOp> = []
+            for i in 0..all_targets.len() {
+                let (t_sch, t_nm) = all_targets[i]
+                match dyn_store_find_table(eng.dyn_store, vis_ref, t_sch, t_nm) {
+                    .Some(table_oid) => ops.push(.DropTable { table_oid }),
+                    .None => {
+                        if !if_exists {
+                            fail SqlError { sqlstate: "42P01", message: "table '$t_nm' does not exist", hint: "" }
+                        }
                     }
                 }
+            }
+            if ops.len() > 0u64 {
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
             }
             return .Some(QueryResult { tag: "DROP TABLE", columns: [], rows: [] })
         }

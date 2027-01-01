@@ -1116,6 +1116,15 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
                     p_expect_kind(mut p, .RParen, "')'")?
                 }
             }
+            // Optional ordered-set aggregate WITHIN GROUP (ORDER BY ...)
+            if p_is_kw(p, "within") && p_is_kw_at(p, 1u64, "group") {
+                p.pos += 2u64
+                p_expect_kind(mut p, .LParen, "'(' after WITHIN GROUP")?
+                p_expect_kw(mut p, "order")?
+                p_expect_kw(mut p, "by")?
+                fn_order = p_parse_order_items(mut p, mut arena)?
+                p_expect_kind(mut p, .RParen, "')' closing WITHIN GROUP")?
+            }
             // Optional aggregate FILTER (WHERE pred)
             let filter_expr: Option<ExprId> = .None
             if p_is_kw(p, "filter") && p_peek_at(p, 1u64).kind == .LParen {
@@ -1723,10 +1732,28 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .DoBlock { body }
     }
 
+    if p_eat_kw(mut p, "grant") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .NoOpDcl { tag: "GRANT" }
+    }
+    if p_eat_kw(mut p, "revoke") {
+        while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+        return .NoOpDcl { tag: "REVOKE" }
+    }
+
     // CREATE ...
     if p_eat_kw(mut p, "create") {
         let or_replace: bool = p_is_kw(p, "or") && p_is_kw_at(p, 1u64, "replace")
         if or_replace { p.pos += 2u64 }
+
+        if p_eat_kw(mut p, "role") || p_eat_kw(mut p, "user") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "CREATE ROLE" }
+        }
+        if p_eat_kw(mut p, "policy") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "CREATE POLICY" }
+        }
 
         if p_eat_kw(mut p, "function") {
             let (schema, name) = p_parse_table_name(mut p)?
@@ -2127,12 +2154,25 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
             }
             return .DropDatabase { name, if_exists, force }
         }
+        if p_eat_kw(mut p, "role") || p_eat_kw(mut p, "user") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "DROP ROLE" }
+        }
+        if p_eat_kw(mut p, "policy") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "DROP POLICY" }
+        }
         if p_eat_kw(mut p, "table") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
             let (schema, name) = p_parse_table_name(mut p)?
+            let extra_tables: Vec<(str, str)> = []
+            while p_eat_kind(mut p, .Comma) {
+                let (es, en) = p_parse_table_name(mut p)?
+                extra_tables.push((es, en))
+            }
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
-            return .DropTable { if_exists, schema, name }
+            return .DropTable { if_exists, schema, name, extra_tables }
         }
         if p_eat_kw(mut p, "index") {
             let _ = p_eat_kw(mut p, "concurrently")
@@ -2174,8 +2214,16 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         return .Truncate { tables, restart_identity, cascade }
     }
 
-    // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER SEQUENCE / ALTER TABLE (multi-action!)
+    // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER SEQUENCE / ALTER ROLE / ALTER DEFAULT PRIVILEGES / ALTER TABLE
     if p_eat_kw(mut p, "alter") {
+        if p_eat_kw(mut p, "default") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "ALTER DEFAULT PRIVILEGES" }
+        }
+        if p_eat_kw(mut p, "role") || p_eat_kw(mut p, "user") {
+            while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
+            return .NoOpDcl { tag: "ALTER ROLE" }
+        }
         if p_eat_kw(mut p, "sequence") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
@@ -2657,7 +2705,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
     }
 
     // SELECT / VALUES ...
-    if p_is_kw(p, "select") || p_is_kw(p, "values") {
+    if p_is_kw(p, "select") || p_is_kw(p, "values") || p_peek(p).kind == .LParen {
         let plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
         let contract: PlanContract = p_parse_plan_contract(mut p)?
         if plan.set_op_left.is_some() {
@@ -2770,6 +2818,45 @@ fn p_parse_from_alias_and_cols(mut p: Parser) -> (Option<str>, Vec<str>) fails {
 }
 
 fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fails { SqlError } {
+    if p_eat_kind(mut p, .LParen) {
+        let inner: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+        p_expect_kind(mut p, .RParen, "')' closing parenthesized query")?
+        if p_is_kw(p, "union") || p_is_kw(p, "intersect") || p_is_kw(p, "except") {
+            let left_id: u32 = expr_arena_push_subquery(mut arena, move inner)
+            let branches: Vec<(u8, u32)> = []
+            while p_is_kw(p, "union") || p_is_kw(p, "intersect") || p_is_kw(p, "except") {
+                let op_k: u8 = if p_eat_kw(mut p, "union") {
+                    if p_eat_kw(mut p, "all") { 1u8 } else { let _ = p_eat_kw(mut p, "distinct"); 0u8 }
+                } else if p_eat_kw(mut p, "intersect") {
+                    let _ = p_eat_kw(mut p, "all")
+                    2u8
+                } else {
+                    p.pos += 1u64
+                    let _ = p_eat_kw(mut p, "all")
+                    3u8
+                }
+                let rhs_plan: SubqueryPlan = p_parse_subquery_plan(mut p, mut arena)?
+                let rhs_id: u32 = expr_arena_push_subquery(mut arena, move rhs_plan)
+                branches.push((op_k, rhs_id))
+            }
+            return SubqueryPlan {
+                items: [],
+                from_schema: .None,
+                from_table: .None,
+                from_alias: .None,
+                joins: [],
+                where_expr: .None,
+                group_by: [],
+                having: .None,
+                order_by: [],
+                limit: .None,
+                offset: .None,
+                set_op_left: .Some(left_id),
+                set_op_branches: move branches,
+            }
+        }
+        return inner
+    }
     if p_eat_kw(mut p, "values") {
         let vrows: Vec<Vec<ExprId>> = []
         while true {

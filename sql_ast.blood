@@ -453,6 +453,7 @@ pub enum Stmt {
     },
     AlterSchemaRename { old_name: str, new_name: str },
     CommentOn,
+    NoOpDcl { tag: str },
     Analyze,
     CreateBranch { name: str, parent: Option<str> },
     UseBranch { name: str },
@@ -473,6 +474,7 @@ pub enum Stmt {
         if_exists: bool,
         schema: str,
         name: str,
+        extra_tables: Vec<(str, str)> = [],
     },
     AlterTable {
         schema: str,

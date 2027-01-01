@@ -75,6 +75,7 @@ pub struct ExecRuntime {
     pub emitted_notifies: Vec<PendingNotify>
     pub applied_listen_ops: Vec<ListenOp>
     pub force_drop_branch: Option<u32> = .None
+    pub terminate_pids: Vec<u32> = []
 }
 
 pub fn exec_runtime_new() -> ExecRuntime {
@@ -684,6 +685,7 @@ fn exec_constant_select(
     mut eng: VeinEngine,
     mut sess: SessionState,
     mut locks: LockManager,
+    sessions: [ActiveSessionSnap],
     items: Vec<SelectItem>,
     arena: ExprArena,
     params: Vec<DynVal>,
@@ -728,6 +730,25 @@ fn exec_constant_select(
                 if lo == "pg_backend_pid" {
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_INT4 })
                     row_vals.push(.Int(sess.pid.to_i64()))
+                    handled = true
+                } else if lo == "pg_terminate_backend" && args.len() == 1u64 {
+                    let pv: DynVal = eval_expr_ctx(arena, args[0u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    let killed: bool = if dyn_val_as_i64(pv) is .Some(tpid_i) && tpid_i > 0i64 {
+                        let tpid: u32 = tpid_i.to_u32()
+                        let exists: bool = for si in 0..sessions.len {
+                            if sessions[si].pid == tpid { break true }
+                        } else { false }
+                        if exists {
+                            rt.terminate_pids.push(tpid)
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    out_cols.push(QueryColumn { name: cname, type_oid: OID_BOOL })
+                    row_vals.push(.Bool(killed))
                     handled = true
                 } else if lo == "pg_try_advisory_lock" || lo == "pg_try_advisory_xact_lock" {
                     let is_xact: bool = lo == "pg_try_advisory_xact_lock"
@@ -1130,7 +1151,31 @@ fn exec_single_stmt_raw(
             }
             return QueryResult { tag: "CREATE SCHEMA", columns: [], rows: [] }
         }
+        .NoOpDcl { tag } => return QueryResult { tag: tag.clone(), columns: [], rows: [] },
         .DropSchema { if_exists, name } => {
+            // Transactionally drop all tables & sequences in the schema via WAL ops so ROLLBACK restores them!
+            ensure_session_branch(eng, mut sess)?
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let lo_sch: str = std.text.ascii_lower_str(name)
+            let cidx: u64 = vis_ref.catalog_id.to_u64()
+            let drop_ops: Vec<WalOp> = []
+            for ti in 0..eng.dyn_store.catalogs[cidx].tables.len() {
+                let ts: TableState = eng.dyn_store.catalogs[cidx].tables[ti]
+                let sch: TableSchema = eng.dyn_store.schemas[ts.schema_id.to_u64()]
+                if std.text.ascii_lower_str(sch.schema_name) == lo_sch {
+                    drop_ops.push(.DropTable { table_oid: ts.table_oid })
+                }
+            }
+            let seq_prefix: str = "$lo_sch."
+            let seq_keys: Vec<str> = eng.dyn_store.catalogs[cidx].sequences.keys_view().to_vec()
+            for si in 0..seq_keys.len() {
+                if seq_keys[si].starts_with(seq_prefix) {
+                    drop_ops.push(.SeqSet { seq_name: seq_keys[si].clone(), current_val: 0i64, is_called: false, step: 1i64, is_drop: true })
+                }
+            }
+            if drop_ops.len() > 0u64 {
+                engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move drop_ops)?
+            }
             if !engine_drop_schema(mut eng, name, if_exists) {
                 fail SqlError { sqlstate: "3F000", message: "schema \"$name\" does not exist", hint: "" }
             }
@@ -1361,7 +1406,7 @@ fn exec_single_stmt_raw(
                 )?
             }
             if from_table.is_none() && from_subquery.is_none() && from_func.is_none() {
-                return exec_constant_select(mut eng, mut sess, mut locks, plan.items, arena, params, mut rt)?
+                return exec_constant_select(mut eng, mut sess, mut locks, sessions, plan.items, arena, params, mut rt)?
             }
             let tbl: str = from_table ?? ""
 
@@ -1701,7 +1746,9 @@ fn exec_single_stmt(
         EngineError.PlanContractViolation { reason, remediation } => fail map_engine_err(.PlanContractViolation { reason, remediation }),
         SqlError { sqlstate, message, hint, detail, table, column, constraint } => {
             if sqlstate == "__PARK__" && rt.allow_retry_park {
-                rt.parked_for_retry = true
+                if !rt.parked_on_lock {
+                    rt.parked_for_retry = true
+                }
                 return QueryResult { tag: "", columns: [], rows: [] }
             }
             if sqlstate == "55P03" && rt.allow_retry_park && eng.branch_write_lock.contains(sess.branch_id) {
