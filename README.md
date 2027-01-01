@@ -14,9 +14,7 @@
 > **Vein is early beta (`v0.5.8-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
 > CLI flags and WAL format may change before `1.0`. Targets [Blood](https://blood-lang.org) `v0.0.28`.
 
-Stop waiting for Docker containers to boot, or running database tests one-by-one so they don't clobber each other.
-
-**`vein`** is a lightweight, standalone database engine written from scratch in [Blood](https://blood-lang.org) that speaks the real PostgreSQL network protocol. Point your existing Postgres client, ORM, or test suite at it — no code rewrites, no mocks, no containers — and fork isolated copies of your migrated database in milliseconds.
+**`vein`** is a 2.1 MB standalone PostgreSQL-wire database written in [Blood](https://blood-lang.org). Point your existing Postgres driver, ORM, or test suite at it — no Docker, no mocks, no code changes — and fork isolated copies of your migrated database in under a millisecond.
 
 ---
 
@@ -26,11 +24,10 @@ Stop waiting for Docker containers to boot, or running database tests one-by-one
   <img alt="Vein 0.5.8-beta vs PostgreSQL 18 live side-by-side terminal benchmark" src="docs/brand/vein-vs-pg18.gif" width="840">
 </p>
 
-- **True local Copy-on-Write branching (no cloud, no Docker, no ZFS):** Standard local Postgres copies every file on disk for `CREATE DATABASE ... TEMPLATE` (~250 ms/fork), and true CoW branching previously required cloud-only hosted engines or OS filesystem hacks. Vein builds CoW page trees right into a **2.1 MB native binary** — offline, `$0`, and **< 1 ms per branch** in `--memory` mode (4 ms with full `fsync`).
-- **Parallel AI agent sandboxes & worktrees:** Spin up 10 coding agents or git worktrees at once; each forks your migrated `main` database in milliseconds and can run destructive refactors, migrations, or edge-case seeds without touching `main` or colliding with other agents.
-- **Pre-merge migration & upgrade-path simulation:** Fork `main` in < 1 ms to test competing PR migrations (`A then B`, `B then A`) or upgrade-from-older-revision schema parity before merging — workflows that used to be too slow to run on every PR.
-- **Massively parallel local & CI tests:** Run 12+ packages or 50+ test files simultaneously against a single process with zero Docker pull/boot tax.
-- **Real Postgres semantics, built for reliability:** Enforces real `PK`, `FK` cascades, `UNIQUE`, `CHECK`, and `EXCLUDE` constraints, `READ COMMITTED` / `REPEATABLE READ` / `SAVEPOINT`, `FOR UPDATE SKIP LOCKED`, row & statement triggers, `PL/pgSQL` `DO` blocks, `JSONB`, arrays, exact `NUMERIC`, `COPY FROM STDIN`, `LISTEN/NOTIFY`, advisory locks, schema role ACLs (`42501`), plus pure-Blood **`pgvector`** and **Full-Text Search** — all with **zero `unsafe` code** and crash-tested under deterministic simulation (`SimFs` 512-byte torn-write sweeps).
+- **Drop Docker & cut CI bills:** Boots in ~15 ms instead of waiting 15–25s on container pulls/healthchecks, and shares unchanged pages in RAM so 8–16 parallel test workers fit on a cheap 2-core runner.
+- **Local database branching for `$0`:** Standard local Postgres copies every file on disk (~250 ms/fork), and true branching usually requires paid cloud services. Vein's Copy-on-Write engine forks your migrated DB in **< 1 ms** locally and offline.
+- **Conflict-free AI agents & migration testing:** Give every coding agent, git worktree, or PR its own isolated Postgres — test destructive refactors, competing PR migrations (`A then B`), or upgrade paths without touching `main` or colliding.
+- **Real Postgres, not a stub:** Speaks PG Wire v3 with real constraints, transactions, row locks, triggers, `JSONB`, `NUMERIC`, `COPY`, role ACLs, `pgvector`, and FTS — written with **0 `unsafe` code** and crash-tested under deterministic simulation.
 
 ---
 
@@ -127,14 +124,7 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 | **Binary footprint** | Full PG server install / Docker image | **2.1 MB** single binary | Zero dependencies |
 | **Full 12-package monorepo suite** (249 migrations, 12 parallel CoW DBs) | Docker Postgres + serial/heavy setup | **5,194 / 5,194 behavioral tests (100%) in 30s** | Zero Docker (`10` PG `EXPLAIN` planner-text tests gated via `isVein()`) |
 
-### CI, Agent & Infrastructure Economics
-
-Vein does not speed up JS bundling or application CPU, so total CI savings depend on how much of your suite is database-bound. Where it directly cuts cost and latency:
-
-- **$0 ephemeral test & agent branches:** Replaces hosted branching databases used solely for PR test suites or coding-agent sandboxes with a local 2 MB binary.
-- **Zero Docker pull/boot tax:** Drops container startup + healthcheck overhead (~10–25s per CI job) to ~15 ms (`vein serve --memory --port 0`).
-- **Higher parallelism on standard runners:** CoW branches share ~98% of unchanged pages in RAM, letting 8–16 parallel test workers run on a 2-core CI runner instead of upgrading to larger paid runners.
-- **Faster agent iteration loops:** Each worktree or agent gets a conflict-free, migrated Postgres on an OS-assigned port in ~300 ms, reducing flaky shared-DB retries and wasted LLM turns.
+*Note: Vein accelerates database-bound work (boot, migrations, branching, and parallel test isolation), not application CPU or JS bundling.*
 
 ---
 
