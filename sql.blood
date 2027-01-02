@@ -227,7 +227,7 @@ pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
     if lo == "search_path" { return sess.search_path.clone() }
     if lo == "timezone" || lo == "time zone" { return sess.timezone.clone() }
     if lo == "role" { return sess.current_user.clone() }
-    if lo == "server_version" { return "18.0 (vein 0.5.9-beta)" }
+    if lo == "server_version" { return "18.0 (vein $VEIN_VERSION)" }
     if lo == "standard_conforming_strings" { return "on" }
     if lo == "client_encoding" || lo == "server_encoding" { return "UTF8" }
     if lo == "transaction_isolation" || lo == "default_transaction_isolation" { return "read committed" }
@@ -377,6 +377,8 @@ fn describe_pg_catalog_select(
     plan: SubqueryPlan,
     arena: ExprArena,
     mut param_oids: Vec<u32>,
+    cte_names: [str] = [],
+    cte_vtables: [VirtualTable] = [],
 ) -> Option<Vec<QueryColumn>> {
     if !plan_uses_pg_catalog(plan, arena) { return .None }
     let vis_opt: Option<CatalogRef> = try engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)
@@ -431,7 +433,7 @@ fn describe_pg_catalog_select(
     }
     describe_subquery_params(scratch_ds, scratch_ref, plan, arena, mut param_oids)
     let sub_vt: VirtualTable = describe_subq_plan_to_vtable(
-        scratch_ds, scratch_ref, plan, arena, [], [], [], "pg_catalog",
+        scratch_ds, scratch_ref, plan, arena, cte_names, cte_vtables, [], "pg_catalog",
     )
     let out_cols: Vec<QueryColumn> = Vec.with_capacity(sub_vt.cols.len())
     for k in 0..sub_vt.cols.len() {
@@ -582,10 +584,27 @@ pub fn sql_describe_stmt(
                     .None => cdef.body_sql.clone(),
                 }
                 if (try parse_sql(desc_sql)) is .Ok(cps) && cps.stmts.len() > 0u64 {
-                    let c_cols: Vec<QueryColumn> = dyn_describe_stmt_with_vtables(
-                        eng, sess, cps.stmts[0u64], cps.arena, mut param_oids,
-                        cte_names.view_of(), cte_vts.view_of(),
-                    ) ?? []
+                    let pg_c_cols: Option<Vec<QueryColumn>> = if cps.stmts[0u64] is .Select {
+                        items, from_schema, from_table, from_alias, joins,
+                        where_expr, group_by, having, order_by, limit, offset,
+                        distinct, distinct_on, from_subquery, from_func,
+                        from_with_ordinality, from_col_aliases, ..
+                    } {
+                        let c_plan: SubqueryPlan = make_subquery_plan_full(
+                            items.view_of(), from_schema, from_table, from_alias, joins.view_of(),
+                            where_expr, group_by.view_of(), having, order_by.view_of(), limit, offset,
+                            distinct, distinct_on.view_of(), from_subquery, from_func,
+                            from_with_ordinality, from_col_aliases.view_of(),
+                        )
+                        describe_pg_catalog_select(eng, sess, c_plan, cps.arena, mut param_oids, cte_names.view_of(), cte_vts.view_of())
+                    } else { .None }
+                    let c_cols: Vec<QueryColumn> = match pg_c_cols {
+                        .Some(cols) => cols,
+                        .None => dyn_describe_stmt_with_vtables(
+                            eng, sess, cps.stmts[0u64], cps.arena, mut param_oids,
+                            cte_names.view_of(), cte_vts.view_of(),
+                        ) ?? [],
+                    }
                     let n_cols: u64 = if cdef.col_aliases.len() > c_cols.len() { cdef.col_aliases.len() } else { c_cols.len() }
                     let vcols: Vec<DynColDef> = Vec.with_capacity(n_cols)
                     let vmap: Map<str, u16> = Map.new()
@@ -613,6 +632,22 @@ pub fn sql_describe_stmt(
                 }
             }
             if (try parse_sql(main_sql)) is .Ok(ps) && ps.stmts.len() > 0u64 {
+                if ps.stmts[0u64] is .Select {
+                    items, from_schema, from_table, from_alias, joins,
+                    where_expr, group_by, having, order_by, limit, offset,
+                    distinct, distinct_on, from_subquery, from_func,
+                    from_with_ordinality, from_col_aliases, ..
+                } {
+                    let m_plan: SubqueryPlan = make_subquery_plan_full(
+                        items.view_of(), from_schema, from_table, from_alias, joins.view_of(),
+                        where_expr, group_by.view_of(), having, order_by.view_of(), limit, offset,
+                        distinct, distinct_on.view_of(), from_subquery, from_func,
+                        from_with_ordinality, from_col_aliases.view_of(),
+                    )
+                    if describe_pg_catalog_select(eng, sess, m_plan, ps.arena, mut param_oids, cte_names.view_of(), cte_vts.view_of()) is .Some(m_cols) {
+                        return (param_oids, m_cols)
+                    }
+                }
                 if dyn_describe_stmt_with_vtables(
                     eng, sess, ps.stmts[0u64], ps.arena, mut param_oids,
                     cte_names.view_of(), cte_vts.view_of(),
@@ -1302,9 +1337,6 @@ fn exec_single_stmt_raw(
             return QueryResult { tag: if is_grant { "GRANT" } else { "REVOKE" }, columns: [], rows: [] }
         }
         .LockTable => return QueryResult { tag: "LOCK TABLE", columns: [], rows: [] },
-        .CreateTypeEnum { .. } => return QueryResult { tag: "CREATE TYPE", columns: [], rows: [] },
-        .AlterTypeAddValue { .. } => return QueryResult { tag: "ALTER TYPE", columns: [], rows: [] },
-        .DropType { .. } => return QueryResult { tag: "DROP TYPE", columns: [], rows: [] },
         .CreateView { .. } => return QueryResult { tag: "CREATE VIEW", columns: [], rows: [] },
         .DropView { .. } => return QueryResult { tag: "DROP VIEW", columns: [], rows: [] },
         .DropSchema { if_exists, name } => {
@@ -1327,6 +1359,14 @@ fn exec_single_stmt_raw(
             for si in 0..seq_keys.len() {
                 if seq_keys[si].starts_with(seq_prefix) {
                     drop_ops.push(.SeqSet { seq_name: seq_keys[si].clone(), current_val: 0i64, is_called: false, step: 1i64, is_drop: true })
+                }
+            }
+            let enum_keys: Vec<str> = eng.dyn_store.catalogs[cidx].enums.keys_view().to_vec()
+            for ei in 0..enum_keys.len() {
+                if eng.dyn_store.catalogs[cidx].enums.get_view(enum_keys[ei]) is .Some(ed) {
+                    if std.text.ascii_lower_str(ed.schema_name) == lo_sch {
+                        drop_ops.push(.DropEnum { schema_name: ed.schema_name.clone(), name: ed.name.clone() })
+                    }
                 }
             }
             if drop_ops.len() > 0u64 {

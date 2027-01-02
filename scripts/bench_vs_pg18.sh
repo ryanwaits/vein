@@ -83,7 +83,7 @@ T5=$(python3 -c 'import time; print(time.perf_counter_ns())')
 PG_GROUPBY_AVG_US=$(( (T5 - T4) / 1000 / 20 ))
 
 echo ""
-echo "=== Summary (Apple Silicon, local PG 18 vs vein 0.1.0) ==="
+echo "=== Summary (Apple Silicon, local PG 18 vs vein) ==="
 echo "PG 18: $BRANCHES branches total = ${PG_BRANCH_US} us (avg ${PG_BRANCH_AVG_US} us / branch; 100-branch est = $((PG_BRANCH_AVG_US * 100 / 1000)) ms)"
 echo "PG 18: REFRESH MATERIALIZED VIEW CONCURRENTLY avg = ${PG_REFRESH_AVG_US} us"
 echo "PG 18: Indexed GROUP BY query avg (via psql)      = ${PG_GROUPBY_AVG_US} us"

@@ -54,6 +54,9 @@ pub const OP_DROP_FUNCTION: u8 = 26u8
 pub const OP_CREATE_TRIGGER: u8 = 27u8
 pub const OP_DROP_TRIGGER: u8 = 28u8
 pub const OP_RENAME_TRIGGER: u8 = 29u8
+pub const OP_CREATE_ENUM: u8 = 30u8
+pub const OP_ALTER_ENUM_ADD: u8 = 31u8
+pub const OP_DROP_ENUM: u8 = 32u8
 
 pub const TRIG_BEFORE: u8 = 1u8
 pub const TRIG_AFTER: u8 = 2u8
@@ -143,6 +146,14 @@ pub struct WalFunctionSpec {
     pub body: str
 }
 
+pub struct WalEnumSpec {
+    pub oid: u32
+    pub array_oid: u32
+    pub schema_name: str
+    pub name: str
+    pub labels: Vec<str>
+}
+
 pub struct WalTriggerSpec {
     pub name: str
     pub timing: u8
@@ -222,6 +233,9 @@ pub enum WalOp {
     CreateTrigger { table_oid: u32, trig: WalTriggerSpec },
     DropTrigger { table_oid: u32, name: str },
     RenameTrigger { table_oid: u32, old_name: str, new_name: str },
+    CreateEnum { enum_def: WalEnumSpec },
+    AlterEnumAdd { schema_name: str, name: str, label: str, before_label: str, after_label: str },
+    DropEnum { schema_name: str, name: str },
 }
 
 pub struct WalRecord {
@@ -583,6 +597,23 @@ pub fn encode_op_v2(
             push_len_str(mut out, old_name)
             push_len_str(mut out, new_name)
         }
+        .CreateEnum { enum_def } => {
+            out.push_byte(OP_CREATE_ENUM)
+            encode_enum_spec(enum_def, mut out)
+        }
+        .AlterEnumAdd { schema_name, name, label, before_label, after_label } => {
+            out.push_byte(OP_ALTER_ENUM_ADD)
+            push_len_str(mut out, schema_name)
+            push_len_str(mut out, name)
+            push_len_str(mut out, label)
+            push_len_str(mut out, before_label)
+            push_len_str(mut out, after_label)
+        }
+        .DropEnum { schema_name, name } => {
+            out.push_byte(OP_DROP_ENUM)
+            push_len_str(mut out, schema_name)
+            push_len_str(mut out, name)
+        }
     }
 
     let body_end: u64 = out.len()
@@ -650,6 +681,34 @@ pub fn decode_function_spec(data: [u8], pos: u64, end: u64) -> (WalFunctionSpec,
     let returns_trigger: bool = data[p2] != 0u8
     let (body, p3) = read_len_str(data, p2 + 1u64, end)?
     (WalFunctionSpec { schema_name, name, returns_trigger, body }, p3)
+}
+
+pub fn encode_enum_spec(e: WalEnumSpec, mut out: std.bytes.Bytes) {
+    out.push_u32_le(e.oid)
+    out.push_u32_le(e.array_oid)
+    push_len_str(mut out, e.schema_name)
+    push_len_str(mut out, e.name)
+    out.push_u32_le(e.labels.len().to_u32())
+    for i in 0..e.labels.len() {
+        push_len_str(mut out, e.labels[i])
+    }
+}
+
+pub fn decode_enum_spec(data: [u8], pos: u64, end: u64) -> (WalEnumSpec, u64) fails { WalError } {
+    let (oid, p1) = read_u32_le(data, pos, end)?
+    let (array_oid, p2) = read_u32_le(data, p1, end)?
+    let (schema_name, p3) = read_len_str(data, p2, end)?
+    let (name, p4) = read_len_str(data, p3, end)?
+    let (nl_u, p5) = read_u32_le(data, p4, end)?
+    let nl: u64 = nl_u.to_u64()
+    let labels: Vec<str> = Vec.with_capacity(nl)
+    let cur: u64 = p5
+    for _ in 0..nl {
+        let (lbl, np) = read_len_str(data, cur, end)?
+        labels.push(lbl)
+        cur = np
+    }
+    (WalEnumSpec { oid, array_oid, schema_name, name, labels }, cur)
 }
 
 pub fn encode_record_v2(
@@ -1146,6 +1205,26 @@ fn decode_op_payload(op_tag: u8, data: [u8], p: u64, body_end: u64) -> WalOp fai
         let (new_name, p3) = read_len_str(data, p2, body_end)?
         if p3 != body_end { fail .CorruptRecord }
         return .RenameTrigger { table_oid, old_name, new_name }
+    }
+    if op_tag == OP_CREATE_ENUM {
+        let (enum_def, p1) = decode_enum_spec(data, p, body_end)?
+        if p1 != body_end { fail .CorruptRecord }
+        return .CreateEnum { enum_def }
+    }
+    if op_tag == OP_ALTER_ENUM_ADD {
+        let (schema_name, p1) = read_len_str(data, p, body_end)?
+        let (name, p2) = read_len_str(data, p1, body_end)?
+        let (label, p3) = read_len_str(data, p2, body_end)?
+        let (before_label, p4) = read_len_str(data, p3, body_end)?
+        let (after_label, p5) = read_len_str(data, p4, body_end)?
+        if p5 != body_end { fail .CorruptRecord }
+        return .AlterEnumAdd { schema_name, name, label, before_label, after_label }
+    }
+    if op_tag == OP_DROP_ENUM {
+        let (schema_name, p1) = read_len_str(data, p, body_end)?
+        let (name, p2) = read_len_str(data, p1, body_end)?
+        if p2 != body_end { fail .CorruptRecord }
+        return .DropEnum { schema_name, name }
     }
     fail .CorruptRecord
 }

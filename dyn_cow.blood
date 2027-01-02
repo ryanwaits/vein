@@ -586,6 +586,14 @@ pub struct PlFunctionDef {
     pub body: str
 }
 
+pub struct DynEnumDef {
+    pub oid: u32
+    pub array_oid: u32
+    pub schema_name: str
+    pub name: str
+    pub labels: Vec<str>
+}
+
 @derive(Copy, std.Eq)
 pub struct SeqState {
     pub current_val: i64
@@ -626,6 +634,7 @@ pub struct CatalogNode {
     pub oid_to_slot: Map<u32, u32>
     pub sequences: Map<str, SeqState>
     pub functions: Map<str, PlFunctionDef> = Map.new()
+    pub enums: Map<str, DynEnumDef> = Map.new()
 }
 
 @derive(Copy, std.Eq)
@@ -643,6 +652,7 @@ pub struct DynStore {
     pub free_catalogs: Vec<u32>
     pub next_owner_token: u64
     pub next_table_oid: u32
+    pub next_enum_oid: u32 = 40000u32
     pub cow_catalog_copies: u64
 }
 
@@ -654,6 +664,8 @@ pub fn dyn_store_new() -> DynStore {
         name_to_slot: Map.new(),
         oid_to_slot: Map.new(),
         sequences: Map.new(),
+        functions: Map.new(),
+        enums: Map.new(),
     }
     DynStore {
         pages: dyn_page_store_new(),
@@ -664,6 +676,7 @@ pub fn dyn_store_new() -> DynStore {
         free_catalogs: [],
         next_owner_token: 2u64,
         next_table_oid: 16384u32, // PG user OID start
+        next_enum_oid: 40000u32,  // Custom enum scalar/array OID pairs (even/odd)
         cow_catalog_copies: 0u64,
     }
 }
@@ -685,6 +698,7 @@ pub fn dyn_store_new_empty_catalog(mut ds: DynStore) -> CatalogRef {
         oid_to_slot: Map.new(),
         sequences: Map.new(),
         functions: Map.new(),
+        enums: Map.new(),
     }
     let tok: u64 = ds.next_owner_token
     ds.next_owner_token += 1u64
@@ -718,6 +732,44 @@ pub fn dyn_catalog_fork(mut ds: DynStore, mut parent: CatalogRef) -> CatalogRef 
 
 /// Releases a CatalogRef (branch drop, tx rollback, savepoint release, checkpoint release).
 /// Stops immediately at shared nodes; reclaims only dirty nodes whose refcount reaches 0.
+fn dyn_tree_page_stats(ps: DynPageStore, node: u32, height: u8, cat_shared: bool) -> (u64, u64) {
+    if node == DYN_NO_NODE { return (0u64, 0u64) }
+    if height == 0u8 {
+        let dirty: u64 = if !cat_shared && ps.leaf_refs[node.to_u64()] == 1u32 { 1u64 } else { 0u64 }
+        return (1u64, dirty)
+    }
+    let total: u64 = 0u64
+    let dirty: u64 = 0u64
+    let base: u64 = node.to_u64() * DYN_FANOUT
+    let child_shared: bool = cat_shared || ps.int_refs[node.to_u64()] > 1u32
+    for i in 0..DYN_FANOUT {
+        let child: u32 = ps.int_slots[base + i]
+        if child != DYN_NO_NODE {
+            let (ct, cd) = dyn_tree_page_stats(ps, child, height - 1u8, child_shared)
+            total += ct
+            dirty += cd
+        }
+    }
+    (total, dirty)
+}
+
+pub fn dyn_catalog_branch_stats(ds: DynStore, cref: CatalogRef) -> (u64, u64, u64) {
+    let cidx: u64 = cref.catalog_id.to_u64()
+    if cidx >= ds.catalogs.len() { return (0u64, 0u64, 0u64) }
+    let cat_shared: bool = ds.catalogs[cidx].refs > 1u32
+    let total_rows: u64 = 0u64
+    let total_pages: u64 = 0u64
+    let dirty_pages: u64 = 0u64
+    for i in 0..ds.catalogs[cidx].tables.len() {
+        let ts: TableState = ds.catalogs[cidx].tables[i]
+        total_rows += ts.live_rows
+        let (tp, dp) = dyn_tree_page_stats(ds.pages, ts.data_root, ts.data_height, cat_shared)
+        total_pages += tp
+        dirty_pages += dp
+    }
+    (total_rows, total_pages, dirty_pages)
+}
+
 pub fn dyn_catalog_release(mut ds: DynStore, cref: CatalogRef) {
     let cid: u32 = cref.catalog_id
     let idx: u64 = cid.to_u64()
@@ -743,6 +795,7 @@ pub fn dyn_catalog_release(mut ds: DynStore, cref: CatalogRef) {
         ds.catalogs[idx].oid_to_slot = Map.new()
         ds.catalogs[idx].sequences = Map.new()
         ds.catalogs[idx].functions = Map.new()
+        ds.catalogs[idx].enums = Map.new()
         ds.free_catalogs.push(cid)
     }
 }
@@ -771,7 +824,7 @@ fn clone_u32_u32_map(src: Map<u32, u32>) -> Map<u32, u32> {
     out
 }
 
-fn clone_seq_map(src: Map<str, SeqState>) -> Map<str, SeqState> {
+pub fn clone_seq_map(src: Map<str, SeqState>) -> Map<str, SeqState> {
     let out: Map<str, SeqState> = Map.new()
     let keys = src.keys_view()
     for i in 0..keys.len {
@@ -799,6 +852,30 @@ fn clone_func_map(src: Map<str, PlFunctionDef>) -> Map<str, PlFunctionDef> {
         let k: str = keys[i].clone()
         if src.get_view(k) is .Some(v) {
             out.insert(k, clone_func_def(v))
+        }
+    }
+    out
+}
+
+pub fn clone_enum_def(e: DynEnumDef) -> DynEnumDef {
+    let ls: Vec<str> = Vec.with_capacity(e.labels.len())
+    for i in 0..e.labels.len() { ls.push(e.labels[i].clone()) }
+    DynEnumDef {
+        oid: e.oid,
+        array_oid: e.array_oid,
+        schema_name: e.schema_name.clone(),
+        name: e.name.clone(),
+        labels: ls,
+    }
+}
+
+pub fn clone_enum_map(src: Map<str, DynEnumDef>) -> Map<str, DynEnumDef> {
+    let out: Map<str, DynEnumDef> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len {
+        let k: str = keys[i].clone()
+        if src.get_view(k) is .Some(v) {
+            out.insert(k, clone_enum_def(v))
         }
     }
     out
@@ -844,6 +921,7 @@ pub fn dyn_ensure_writable_catalog(mut ds: DynStore, mut cref: CatalogRef) -> u3
         oid_to_slot: clone_u32_u32_map(ds.catalogs[idx].oid_to_slot),
         sequences: clone_seq_map(ds.catalogs[idx].sequences),
         functions: clone_func_map(ds.catalogs[idx].functions),
+        enums: clone_enum_map(ds.catalogs[idx].enums),
     }
     ds.catalogs[idx].refs -= 1u32
     ds.cow_catalog_copies += 1u64
@@ -1336,7 +1414,7 @@ pub fn dyn_store_create_table_with_oid(
     ds.schemas.push(TableSchema {
         table_oid,
         schema_name: std.text.ascii_lower_str(schema_name),
-        table_name: std.text.ascii_lower_str(table_name),
+        table_name: table_name.clone(),
         cols: move cols,
         col_by_name,
         next_attnum: max_att + 1u16,
@@ -1620,7 +1698,7 @@ pub fn dyn_store_rename_table(mut ds: DynStore, mut cref: CatalogRef, table_oid:
     let old_q: str = dyn_qual_key(old_sch, old_lo)
     let new_lo: str = std.text.ascii_lower_str(new_name)
     let new_q: str = dyn_qual_key(old_sch, new_lo)
-    next_sch.table_name = new_lo.clone()
+    next_sch.table_name = new_name.clone()
     let new_sid: u32 = ds.schemas.len().to_u32()
     ds.schemas.push(move next_sch)
     let _ = ds.catalogs[cidx].name_to_slot.remove(old_q)
@@ -1924,6 +2002,128 @@ pub fn dyn_store_drop_function(mut ds: DynStore, mut cref: CatalogRef, schema_na
     let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
     let k: str = dyn_func_key(schema_name, name)
     ds.catalogs[cid.to_u64()].functions.remove(k).is_some()
+}
+
+pub fn dyn_enum_key(schema_name: str, name: str) -> str {
+    let s: str = if schema_name.len() == 0u64 { "public" } else { std.text.ascii_lower_str(schema_name) }
+    "$s.${std.text.ascii_lower_str(name)}"
+}
+
+pub fn dyn_enum_has_label(ed: DynEnumDef, label: str) -> bool {
+    for i in 0..ed.labels.len() {
+        if ed.labels[i] == label { return true }
+    }
+    false
+}
+
+pub fn dyn_store_put_enum(mut ds: DynStore, mut cref: CatalogRef, move e: DynEnumDef) {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let k: str = dyn_enum_key(e.schema_name, e.name)
+    if e.oid + 2u32 > ds.next_enum_oid {
+        ds.next_enum_oid = e.oid + 2u32
+    }
+    ds.catalogs[cid.to_u64()].enums.insert(k, move e)
+}
+
+pub fn dyn_store_get_enum(ds: DynStore, cref: CatalogRef, schema_name: str, name: str) -> Option<DynEnumDef> {
+    let cidx: u64 = cref.catalog_id.to_u64()
+    if cidx >= ds.catalogs.len() { return .None }
+    let k: str = dyn_enum_key(schema_name, name)
+    match ds.catalogs[cidx].enums.get_view(k) {
+        .Some(e) => .Some(clone_enum_def(e)),
+        .None => .None,
+    }
+}
+
+pub fn dyn_store_get_enum_path(ds: DynStore, cref: CatalogRef, schema_opt: Option<str>, name: str, current_schema: str) -> Option<DynEnumDef> {
+    match schema_opt {
+        .Some(sch) => dyn_store_get_enum(ds, cref, sch, name),
+        .None => {
+            if dyn_store_get_enum(ds, cref, current_schema, name) is .Some(e) {
+                return .Some(e)
+            }
+            if std.text.ascii_lower_str(current_schema) != "public" {
+                return dyn_store_get_enum(ds, cref, "public", name)
+            }
+            .None
+        }
+    }
+}
+
+pub fn dyn_store_find_enum_by_oid(ds: DynStore, cref: CatalogRef, oid: u32) -> Option<DynEnumDef> {
+    if oid < 40000u32 { return .None }
+    let cidx: u64 = cref.catalog_id.to_u64()
+    if cidx >= ds.catalogs.len() { return .None }
+    let scalar_oid: u32 = if (oid % 2u32) == 1u32 { oid - 1u32 } else { oid }
+    let keys = ds.catalogs[cidx].enums.keys_view()
+    for i in 0..keys.len {
+        if ds.catalogs[cidx].enums.get_view(keys[i]) is .Some(e) {
+            if e.oid == scalar_oid {
+                return .Some(clone_enum_def(e))
+            }
+        }
+    }
+    .None
+}
+
+pub fn dyn_store_add_enum_label(
+    mut ds: DynStore,
+    mut cref: CatalogRef,
+    schema_name: str,
+    name: str,
+    label: str,
+    before_label: str,
+    after_label: str,
+) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let cidx: u64 = cid.to_u64()
+    let k: str = dyn_enum_key(schema_name, name)
+    let cur_opt: Option<DynEnumDef> = match ds.catalogs[cidx].enums.get_view(k) {
+        .Some(e) => .Some(clone_enum_def(e)),
+        .None => .None,
+    }
+    let .Some(ed) = cur_opt else { return false }
+    if dyn_enum_has_label(ed, label) { return false }
+    let new_labels: Vec<str> = Vec.with_capacity(ed.labels.len() + 1u64)
+    let inserted: bool = false
+    if before_label.len() > 0u64 {
+        for i in 0..ed.labels.len() {
+            if !inserted && ed.labels[i] == before_label {
+                new_labels.push(label.clone())
+                inserted = true
+            }
+            new_labels.push(ed.labels[i].clone())
+        }
+    } else if after_label.len() > 0u64 {
+        for i in 0..ed.labels.len() {
+            new_labels.push(ed.labels[i].clone())
+            if !inserted && ed.labels[i] == after_label {
+                new_labels.push(label.clone())
+                inserted = true
+            }
+        }
+    } else {
+        for i in 0..ed.labels.len() {
+            new_labels.push(ed.labels[i].clone())
+        }
+    }
+    if !inserted {
+        new_labels.push(label.clone())
+    }
+    ds.catalogs[cidx].enums.insert(k, DynEnumDef {
+        oid: ed.oid,
+        array_oid: ed.array_oid,
+        schema_name: ed.schema_name,
+        name: ed.name,
+        labels: new_labels,
+    })
+    true
+}
+
+pub fn dyn_store_drop_enum(mut ds: DynStore, mut cref: CatalogRef, schema_name: str, name: str) -> bool {
+    let cid: u32 = dyn_ensure_writable_catalog(mut ds, mut cref)
+    let k: str = dyn_enum_key(schema_name, name)
+    ds.catalogs[cid.to_u64()].enums.remove(k).is_some()
 }
 
 pub fn dyn_store_add_trigger(mut ds: DynStore, mut cref: CatalogRef, table_oid: u32, move tr: DynTriggerDef) -> bool {
@@ -2514,6 +2714,7 @@ pub fn parse_uuid_u64s(s: str) -> Option<(u64, u64)> {
 }
 
 pub fn scalar_to_array_oid(oid: u32) -> u32 {
+    if oid >= 40000u32 && (oid % 2u32) == 0u32 { return oid + 1u32 }
     if oid == 16u32 { return 1000u32 }
     if oid == 17u32 { return 1001u32 }
     if oid == 21u32 { return 1005u32 }
@@ -2526,12 +2727,14 @@ pub fn scalar_to_array_oid(oid: u32) -> u32 {
     if oid == 1114u32 { return 1115u32 }
     if oid == 1184u32 { return 1185u32 }
     if oid == 1700u32 { return 1231u32 }
+    if oid == 2206u32 { return 2211u32 }
     if oid == 2950u32 { return 2951u32 }
     if oid == 3802u32 { return 3807u32 }
     1009u32
 }
 
 pub fn array_to_scalar_oid(oid: u32) -> u32 {
+    if oid >= 40001u32 && (oid % 2u32) == 1u32 { return oid - 1u32 }
     if oid == 1000u32 { return 16u32 }
     if oid == 1001u32 { return 17u32 }
     if oid == 1005u32 { return 21u32 }
@@ -2544,16 +2747,18 @@ pub fn array_to_scalar_oid(oid: u32) -> u32 {
     if oid == 1115u32 { return 1114u32 }
     if oid == 1185u32 { return 1184u32 }
     if oid == 1231u32 { return 1700u32 }
+    if oid == 2211u32 { return 2206u32 }
     if oid == 2951u32 { return 2950u32 }
     if oid == 3807u32 { return 3802u32 }
     25u32
 }
 
 pub fn is_array_oid(oid: u32) -> bool {
-    oid == 1000u32 || oid == 1001u32 || oid == 1005u32 || oid == 1007u32
+    (oid >= 40001u32 && (oid % 2u32) == 1u32)
+        || oid == 1000u32 || oid == 1001u32 || oid == 1005u32 || oid == 1007u32
         || oid == 1009u32 || oid == 1015u32 || oid == 1016u32 || oid == 1022u32
         || oid == 1028u32 || oid == 1115u32 || oid == 1185u32 || oid == 1231u32
-        || oid == 2951u32 || oid == 3807u32
+        || oid == 2211u32 || oid == 2951u32 || oid == 3807u32
 }
 
 pub fn parse_hex_bytea(s: str) -> Vec<u8> {

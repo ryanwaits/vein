@@ -134,6 +134,8 @@ pub enum BinOp {
     FtsMatch,     // @@
     IsDistinctFrom,
     IsNotDistinctFrom,
+    BitAnd,
+    BitOr,
 }
 
 @derive(Copy, std.Eq)
@@ -156,6 +158,7 @@ pub struct JoinClause {
     pub with_ordinality: bool = false
     pub col_aliases: Vec<str> = []
     pub subq_id: Option<u32> = .None
+    pub using_cols: Vec<str> = []
 }
 
 @derive(std.Eq)
@@ -491,19 +494,21 @@ pub enum Stmt {
         on_commit_drop: bool = false,
     },
     CreateTypeEnum {
-        schema: str,
+        schema: Option<str>,
         name: str,
         labels: Vec<str>,
     },
     AlterTypeAddValue {
-        schema: str,
+        schema: Option<str>,
         name: str,
         label: str,
         if_not_exists: bool,
+        before_label: str = "",
+        after_label: str = "",
     },
     DropType {
         if_exists: bool,
-        schema: str,
+        schema: Option<str>,
         name: str,
     },
     CreateView {

@@ -6,15 +6,15 @@
 
 **Fast, zero-Docker PostgreSQL for local development, parallel CI, and AI agent sandboxes.**
 
-[Install](#1-install-21-mb-native-binary) · [Test helpers](#2-drop-in-parallel-test-helpers-zero-docker) · [Benchmarks](#measured-benchmarks-vs-native-postgresql-18) · [Status](#honest-status-what-vein-is--and-isnt-yet)
+[Install](#1-install-24-mb-native-binary) · [Test helpers](#2-drop-in-parallel-test-helpers-zero-docker) · [Benchmarks](#measured-benchmarks-vs-native-postgresql-18) · [Status](#honest-status-what-vein-is--and-isnt-yet)
 
 </div>
 
 > [!WARNING]
-> **Vein is early beta (`v0.5.9-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
+> **Vein is early beta (`v0.6.0-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
 > CLI flags and WAL format may change before `1.0`. Targets [Blood](https://blood-lang.org) `v0.0.28`.
 
-**`vein`** is a 2.1 MB standalone PostgreSQL-wire database written in [Blood](https://blood-lang.org). Point your existing Postgres driver, ORM, or test suite at it — no Docker, no mocks, no code changes — and fork isolated copies of your migrated database in under a millisecond.
+**`vein`** is a 2.4 MB standalone PostgreSQL-wire database written in [Blood](https://blood-lang.org). Point your existing Postgres driver, ORM, or test suite at it — no Docker, no mocks, no code changes — and fork isolated copies of your migrated database in under a millisecond.
 
 ---
 
@@ -33,9 +33,9 @@
 
 ## Quick Start
 
-### 1. Install (2.1 MB Native Binary)
+### 1. Install (2.4 MB Native Binary)
 
-**Homebrew (macOS Apple Silicon & Linux x86_64):**
+**Homebrew (macOS Apple Silicon, Linux x86_64 & arm64):**
 ```sh
 brew install ryanwaits/tap/vein
 ```
@@ -59,19 +59,22 @@ vein serve --port 5433 --wal ./vein.wal
 
 Copy the single-file helper for your stack from [`helpers/`](helpers/):
 
-- **TypeScript / Bun / Vitest / Jest** ([`helpers/ts/vein.ts`](helpers/ts/vein.ts) — zero npm dependencies):
+- **TypeScript / Bun / Vitest / Playwright / Jest** ([`helpers/ts/vein.ts`](helpers/ts/vein.ts) — zero npm dependencies):
   ```ts
-  import { startVein } from "./helpers/ts/vein";
+  import { startVein, connectVein } from "./helpers/ts/vein";
 
+  // Start & migrate ONCE (e.g. in Vitest globalSetup):
   const vein = await startVein();       // boots on OS-assigned port (--memory)
+  process.env.VEIN_URL = vein.url;
   await runMigrations(vein.url);        // migrate once on `main`
 
-  // Run 16+ test files in parallel — ~1 ms per isolated branch:
-  await vein.withBranch(async (dbUrl) => {
+  // In any parallel test worker (zero extra servers, ~1 ms per branch):
+  const workerVein = connectVein();     // reads VEIN_URL / DATABASE_URL
+  await workerVein.withBranch(async (dbUrl) => {
     // isolated writable CoW copy of `main`; auto-dropped when callback ends
   });
-  await vein.stop();
   ```
+  See [`examples/vitest-drizzle/`](examples/vitest-drizzle/) for a complete zero-config Vitest `globalSetup` recipe.
 - **Python / Pytest** ([`helpers/python/vein_pytest.py`](helpers/python/vein_pytest.py)): session-scoped `vein_server` + per-test `vein_branch` fixture.
 - **Go** ([`helpers/go/veintest.go`](helpers/go/veintest.go)): `baseURL := veintest.Start(t)` + `dbURL := veintest.Branch(t, baseURL)` with `t.Parallel()` & `t.Cleanup`.
 
@@ -92,13 +95,32 @@ psql -h 127.0.0.1 -p 5433 -d main
 
 Verified with:
 - **`psql`** (including `\dt`, `\copy`, `\c`)
-- **Node / TypeScript:** `pg` (`node-postgres`), `postgres.js`, Bun SQL, **Drizzle ORM**, **Prisma Client**, **Kysely**
-- **Go:** `pgx/v5` (strict binary protocol & prepared statements)
-- **Python:** `psycopg` v3 (`Decimal` & streaming `cur.copy()`), **SQLAlchemy 2.0** (`create_all`, `inspect`, relationships, nested savepoints)
+- **Node / TypeScript:** `pg` (`node-postgres`), `postgres.js`, Bun SQL, **Drizzle ORM & `drizzle-kit`** (`push`, `generate`, `migrate`, `pull`, relational queries), **Prisma 6** (`db push`, `db pull`, `migrate dev` with shadow DB, `migrate deploy`, `PrismaClient`), **Kysely**
+- **Go:** `pgx/v5` (strict binary protocol & prepared statements), **River** job queue
+- **Python:** `psycopg` v3 (`Decimal` & streaming `cur.copy()`), **SQLAlchemy 2.0 & Alembic** (`create_all`, `inspect`, `get_enums`, `compare_metadata` 0-diff)
 
-### 4. Fork Isolated Test Databases in Milliseconds
+### 4. Instant CoW Branching for Tests, Worktrees & AI Agents
 
-Run migrations once on `main`, then branch per test file or agent:
+Run migrations once on `main`, then branch from the CLI (`vein branch` / `vein run`) or standard SQL — zero new daemon, talks directly over PG Wire v3 to your running `vein serve`:
+
+```sh
+# Fork an isolated branch for a git worktree or coding agent (<1 ms):
+export DATABASE_URL=$(vein branch create feat-auth)
+
+# Or run any command/test against an ephemeral branch (auto-dropped on exit):
+vein run -- bun test
+vein run --from main -- prisma migrate deploy
+
+# Inspect live branches & CoW page sharing, reset to clean main, or drop:
+vein branch list          # or --json
+vein branch reset feat-auth
+vein branch drop feat-auth
+
+# Switch any shell/agent worktree in one line:
+eval "$(vein branch env feat-auth)"
+```
+
+Or via standard PostgreSQL SQL:
 
 ```sql
 -- Fork an instant, writable copy of your migrated schema + seed data
@@ -108,7 +130,7 @@ CREATE DATABASE test_billing TEMPLATE main;
 DROP DATABASE test_billing WITH (FORCE);
 ```
 
-Your `main` database stays untouched, and parallel workers never fight over shared rows.
+Your `main` database stays untouched, and parallel workers or coding agents never fight over shared rows.
 
 ---
 
@@ -121,8 +143,8 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 | **247-file migration chain** (89 tables, 6 triggers) | 844 ms | **271 ms** (`batch`) / **318 ms** (`sync`) | **2.6× – 3.1× faster** |
 | **16× `CREATE DATABASE ... TEMPLATE main`** (89 tables, full `fsync`) | 4,308 ms (269 ms/fork) | **68.4 ms** (4.27 ms/fork) | **63× faster** |
 | **16× Fork + `DROP DATABASE ... WITH (FORCE)`** | 6,176 ms | **150.0 ms** | **41× faster** |
-| **Binary footprint** | Full PG server install / Docker image | **2.1 MB** single binary | Zero dependencies |
-| **Full 12-package monorepo suite** (249 migrations, 12 parallel CoW DBs) | Docker Postgres + serial/heavy setup | **5,194 / 5,194 behavioral tests (100%) in 30s** | Zero Docker (`10` PG `EXPLAIN` planner-text tests gated via `isVein()`) |
+| **Binary footprint** | Full PG server install / Docker image | **2.4 MB** single binary | Zero dependencies |
+| **Full 12-package monorepo suite** (252 migrations, 12 parallel CoW DBs) | Docker Postgres + serial/heavy setup | **12/12 packages pass (0 fail)** | Zero Docker (`10` PG `EXPLAIN` planner-text tests gated via `isVein()`) |
 
 *Note: Vein accelerates database-bound work (boot, migrations, branching, and parallel test isolation), not application CPU or JS bundling.*
 
@@ -130,12 +152,12 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 
 ## Honest Status: What Vein Is — and Isn't Yet
 
-Vein is currently **v0.5.9-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
+Vein is currently **v0.6.0-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
 
 | Capability | Status | Notes |
 |---|---|---|
 | Core SQL (`SELECT`, `JOIN`, `CTE` / `RECURSIVE`, `LATERAL`, `UNION`, `ORDER/GROUP/HAVING`, windows, `ON CONFLICT`, `DELETE ... USING`, `UPDATE ... FROM`) | Supported | Verified across real-world multi-package test suites |
-| Types (`int`, `bigint`, `bool`, `text`, `bytea`, `uuid`, `timestamptz`, `jsonb`, arrays, arbitrary-precision `numeric`) | Supported | Exact `BigDec` math (no float rounding or `i64` overflow) |
+| Types (`int`, `bigint`, `bool`, `text`, `bytea`, `uuid`, `timestamptz`, `jsonb`, arrays, `ENUM`s, arbitrary-precision `numeric`) | Supported | Exact `BigDec` math, first-class `CREATE/ALTER/DROP TYPE ... AS ENUM` with `22P02` validation & `pg_type`/`pg_enum` reflection |
 | Constraints & Indexes (`PK`, `UNIQUE`, `FK` cascades, `CHECK`, `EXCLUDE`, partial/expression indexes) | Supported | Enforced on `INSERT`, `UPDATE`, and `COPY FROM STDIN` |
 | Transactions & Concurrency (`READ COMMITTED`, `REPEATABLE READ`, `SAVEPOINT`, `FOR UPDATE [SKIP LOCKED]`, advisory locks, `LISTEN/NOTIFY`) | Supported | Non-blocking Poll reactor with deadlock detection (`40P01`) |
 | Bulk loading (`COPY ... FROM STDIN` CSV & TEXT) | Supported | Streaming PG Wire `CopyIn` with full constraint checks |
@@ -145,7 +167,7 @@ Vein is currently **v0.5.9-beta** — built and tested for **local development, 
 | Basic Full-Text Search (`to_tsvector`, `to_tsquery`, `plainto_tsquery`, `@@`, `ts_rank`) | Supported | Supports `&`, `\|`, `!`, and `prefix:*` queries |
 | Schema Roles & ACLs (`CREATE ROLE`, `SET [LOCAL] ROLE`, `GRANT`/`REVOKE` -> `42501`) | Supported | Schema-level read/write/DDL isolation (Row-Level Security `CREATE POLICY` not yet) |
 | `SERIALIZABLE` isolation | **Not yet** | Explicitly rejected with SQLSTATE `0A000` (never silently downgraded) |
-| External C Extensions (`PostGIS`, `TimescaleDB`, custom `.so`) | **Not yet** | No C ABI extension host (keeps 0 `unsafe` & ~2.1 MB binary) |
+| External C Extensions (`PostGIS`, `TimescaleDB`, custom `.so`) | **Not yet** | No C ABI extension host (keeps 0 `unsafe` & ~2.4 MB binary) |
 | Streaming replication, PITR, multi-GB out-of-core datasets | **Not yet** | Single-node, memory-resident with WAL + checkpoints |
 | PostgreSQL `EXPLAIN` planner text parity | **Non-goal** | Vein has its own execution engine — gate PG-planner-only `EXPLAIN` tests with `skipIf(isVein())` (see below) |
 
@@ -172,8 +194,8 @@ Vein is written from scratch in [Blood](https://blood-lang.org) (`v0.0.28`) with
 - **Concurrent MVCC & Locking (`engine.blood`, `locks_notify.blood`):** Dynamic-table transactions run concurrently on private CoW overlays with commit-time rebase, non-transactional `nextval()`, per-row exclusive/shared locks on `UPDATE`/`DELETE`/`SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]`, wait-for-graph deadlock detection (`40P01`), and `READ COMMITTED` statement snapshot refresh.
 - **Non-Blocking PG Wire v3 Reactor (`pgwire.blood`):** Single-owner non-blocking `Poll` event loop with `TimerHeap` for `lock_timeout` / `statement_timeout`, transactional `LISTEN`/`NOTIFY`, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), and streaming `CopyIn` (`COPY ... FROM STDIN`).
 - **Verification (`dst_tests.blood`, `scripts/diff_pg18.py`):**
-  - **29 guarded Blood tests** including deterministic simulation (`SimFs` 512-byte torn-write power-loss sweeps across multi-branch workloads, `SimNet` reactor lock/deadlock/timeout simulation) and SQL lexer/parser fuzzing.
-  - **110/110 live differential oracle** (`scripts/diff_pg18.py`) asserting 0-diff results and SQLSTATEs against native PostgreSQL 18 on every push and PR.
+  - **30 guarded Blood tests** including deterministic simulation (`SimFs` 512-byte torn-write power-loss sweeps across multi-branch workloads, `SimNet` reactor lock/deadlock/timeout simulation) and SQL lexer/parser fuzzing.
+  - **123/123 live differential oracle** (`scripts/diff_pg18.py`) asserting 0-diff results and SQLSTATEs against native PostgreSQL 18 on every push and PR.
 
 ---
 
@@ -190,6 +212,16 @@ vein serve [OPTIONS]
   --log-errors            Log SQL/protocol errors to stderr
   -h, --help              Show help
 
+vein branch <create|list|url|env|reset|drop> [OPTIONS]
+  create <name>           Fork a CoW branch from --from <parent> (default: main)
+  list                    List branches with row counts & CoW shared/dirty pages (--json)
+  url <name>              Print the PostgreSQL connection URL for <name>
+  env <name>              Print shell exports (DATABASE_URL, VEIN=1, VEIN_BRANCH)
+  reset <name>            Drop and re-fork <name> from --from <parent> in <1 ms
+  drop <name>             Drop branch (--if-exists)
+  --url <url>             Target server URL (default: VEIN_URL > DATABASE_URL > 127.0.0.1:5433)
+
+vein run [--name <branch>] [--from <parent>] [--keep] [--url <url>] -- <cmd...>
 vein bench [--json] [--wal <path>] [--durable]
 vein version
 ```
@@ -204,10 +236,10 @@ Requires [Blood](https://blood-lang.org) `v0.0.28`:
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check --all-errors   # Type-check & verify zero-unsafe invariants
-blood test --guard         # Run all 29 guarded tests (DST crash sweeps, fuzzers, SQL/vector/FTS parity)
-blood build -o ./vein      # Compile ~2.1 MB native release binary
+blood test --guard         # Run all 30 guarded tests (DST crash sweeps, fuzzers, SQL/ENUM/vector/FTS parity)
+blood build -o ./vein      # Compile ~2.4 MB native release binary
 
-# Run the live differential parity oracle against native PostgreSQL 18 (110/110 0-diff)
+# Run the live differential parity oracle against native PostgreSQL 18 (123/123 0-diff)
 uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 ```
 
@@ -215,6 +247,6 @@ uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 
 ## Where Vein Is Headed
 
-1. **v0.5 Beta (Now):** Zero-Docker, ~2.1 MB prebuilt native binaries (`darwin-arm64`, `linux-x86_64`, & `linux-arm64`), Homebrew tap (`brew install ryanwaits/tap/vein`), composite GitHub Action (`uses: ryanwaits/vein@main`), sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, pure-Blood `pgvector` & FTS, schema role ACLs, and **110/110** 0-diff differential parity against PostgreSQL 18 — dogfooded across `secondlayer` (12/12 packages), `kysely` (743 PG tests), `riverqueue/river`, and SQLAlchemy 2.0 / Alembic.
-2. **Next:** `COPY ... TO STDOUT`, `MERGE INTO`, and continued OSS compatibility hardening (`drizzle-orm`, broader `river` worker tests).
+1. **Beta (Now):** Zero-Docker, ~2.4 MB prebuilt native binaries (`darwin-arm64`, `linux-x86_64`, & `linux-arm64`), Homebrew tap (`brew install ryanwaits/tap/vein`), composite GitHub Action (`uses: ryanwaits/vein@main`), instant `vein branch` & `vein run` CLI + `connectVein()` multi-process test helpers, first-class `ENUM`s with full `pg_type`/`pg_enum` catalog reflection, pure-Blood `pgvector` & FTS, schema role ACLs, and **123/123** 0-diff differential parity against PostgreSQL 18 — dogfooded across **Drizzle ORM & `drizzle-kit`**, **Prisma 6**, `secondlayer` (12/12 packages, 252 migrations), `kysely` (743 PG tests), `riverqueue/river`, and **SQLAlchemy 2.0 / Alembic** (0-diff `compare_metadata`).
+2. **Next:** `COPY ... TO STDOUT`, `MERGE INTO`, and broader OSS driver/framework hardening (e.g. `sqlx`, Django, TypeORM, broader `river` worker tests).
 3. **Long-Term:** The default instant-branching Postgres runtime for parallel CI pipelines and AI coding agent sandboxes.

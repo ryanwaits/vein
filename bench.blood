@@ -128,7 +128,7 @@ pub fn run_bench(wal_path: str, durable: bool) -> BenchReport needs { std.sys.Fs
     let contract_ns: u64 = c1 - c0
 
     BenchReport {
-        engine: "vein 0.1.0 (Blood v0.0.28, zero unsafe)",
+        engine: "vein $VEIN_VERSION (Blood v0.0.28, zero unsafe)",
         base_rows,
         base_ingest_ms,
         base_wal_bytes,

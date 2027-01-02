@@ -764,6 +764,97 @@ def main():
                 failed += 1
                 print(f"  ✗ v59.kysely_sqlalchemy: {e}", file=sys.stderr)
 
+            # v0.6.0 First-class ENUMs + Drizzle/Prisma catalog & SQL parity cases
+            try:
+                v60_ddl = [
+                    "CREATE TYPE v60_role AS ENUM ('admin', 'member')",
+                    "ALTER TYPE v60_role ADD VALUE 'owner' BEFORE 'admin'",
+                    "ALTER TYPE v60_role ADD VALUE 'guest' AFTER 'member'",
+                    "ALTER TYPE v60_role ADD VALUE IF NOT EXISTS 'admin'",
+                    'CREATE TABLE "V60Account" (id serial PRIMARY KEY, email text NOT NULL UNIQUE, role v60_role NOT NULL DEFAULT \'member\', tags v60_role[])',
+                    'CREATE TABLE "V60Note" (id serial PRIMARY KEY, account_id int NOT NULL REFERENCES "V60Account"(id) ON DELETE CASCADE, body text NOT NULL)',
+                    'INSERT INTO "V60Account" (email, role, tags) VALUES (\'a@example.com\', \'admin\', ARRAY[\'owner\', \'admin\']::v60_role[])',
+                    'INSERT INTO "V60Note" (account_id, body) VALUES (1, \'hello\')',
+                ]
+                for cur in (cpg, cv):
+                    for st in v60_ddl:
+                        cur.execute(st)
+
+                v60_cases = [
+                    (
+                        "v60.enum_pg_enum_order",
+                        "SELECT e.enumlabel FROM pg_catalog.pg_enum e JOIN pg_catalog.pg_type t ON e.enumtypid = t.oid WHERE t.typname = 'v60_role' ORDER BY e.enumsortorder",
+                        False,
+                    ),
+                    (
+                        "v60.enum_pg_type_visible",
+                        "SELECT t.typname, t.typtype, t.typcategory, pg_catalog.pg_type_is_visible(t.oid) FROM pg_catalog.pg_type t WHERE t.typname = 'v60_role'",
+                        False,
+                    ),
+                    (
+                        "v60.enum_format_type_and_info_schema",
+                        'SELECT a.attname, format_type(a.atttypid, a.atttypmod), c.data_type, c.udt_name FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class cls ON cls.oid = a.attrelid JOIN information_schema.columns c ON c.table_name = cls.relname AND c.column_name = a.attname WHERE cls.relname = \'V60Account\' AND a.attnum > 0 ORDER BY a.attnum',
+                        False,
+                    ),
+                    (
+                        "v60.enum_invalid_scalar_22P02",
+                        'INSERT INTO "V60Account" (email, role) VALUES (\'bad@example.com\', \'bogus\')',
+                        True,
+                    ),
+                    (
+                        "v60.enum_invalid_array_elem_22P02",
+                        'INSERT INTO "V60Account" (email, role, tags) VALUES (\'bad2@example.com\', \'member\', ARRAY[\'member\', \'bogus\']::v60_role[])',
+                        True,
+                    ),
+                    (
+                        "v60.enum_invalid_cast_22P02",
+                        "SELECT 'bogus'::v60_role",
+                        True,
+                    ),
+                    (
+                        "v60.empty_select_exists",
+                        'SELECT EXISTS (SELECT FROM "V60Account" WHERE role = \'admin\')',
+                        False,
+                    ),
+                    (
+                        "v60.bitwise_and_or",
+                        "SELECT (5 & 1) = 1, (4 & 1) = 1, (4 | 2)",
+                        False,
+                    ),
+                    (
+                        "v60.join_using_unqualified",
+                        "SELECT constraint_type, constraint_schema FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage ccu USING (constraint_schema, constraint_name) WHERE tc.table_name = 'V60Note' AND constraint_schema = 'public'",
+                        False,
+                    ),
+                    (
+                        "v60.srf_binary_expr_generate_subscripts",
+                        "SELECT unnest(ARRAY['x', 'y']), generate_subscripts(ARRAY['x', 'y'], 1) + 1",
+                        False,
+                    ),
+                    (
+                        "v60.cte_with_pg_catalog",
+                        "WITH rels AS (SELECT oid, relname, relnamespace FROM pg_catalog.pg_class WHERE relname = 'V60Account') SELECT r.relname, n.nspname FROM rels r JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace",
+                        False,
+                    ),
+                    (
+                        "v60.quoted_camel_fk_cascade_delete",
+                        'DELETE FROM "V60Account" WHERE id = 1 RETURNING email',
+                        False,
+                    ),
+                    (
+                        "v60.quoted_camel_fk_cascade_verify",
+                        'SELECT count(*) FROM "V60Note"',
+                        False,
+                    ),
+                ]
+                for name, sql, expect_err in v60_cases:
+                    msg = run_case(cpg, cv, name, sql, expect_error=expect_err)
+                    passed += 1
+                    print(f"  ✓ {name}: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v60.enum_drizzle_prisma: {e}", file=sys.stderr)
+
         print(f"\n=== PG 18 DIFFERENTIAL PARITY SUMMARY: {passed}/{passed + failed} PASSED (0-diff vs PostgreSQL 18) ===")
     finally:
         srv.terminate()

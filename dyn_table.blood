@@ -1314,6 +1314,7 @@ fn clone_joins(joins: [JoinClause]) -> Vec<JoinClause> {
             with_ordinality: joins[i].with_ordinality,
             col_aliases: clone_str_vec(joins[i].col_aliases.view_of()),
             subq_id: joins[i].subq_id,
+            using_cols: clone_str_vec(joins[i].using_cols.view_of()),
         })
     }
     out
@@ -1813,6 +1814,7 @@ pub fn dyn_describe_stmt_with_vtables(
             return .Some(describe_select_items_multi_vt(eng.dyn_store, bindings.view_of(), mut_vts.view_of(), arena, items.view_of()))
         }
         .CreateTable { .. } | .DropTable { .. } | .AlterTable { .. }
+        | .CreateTypeEnum { .. } | .AlterTypeAddValue { .. } | .DropType { .. }
         | .AlterIndexRename { .. } | .CreateSequence { .. } | .AlterSequence { .. } | .DropSequence { .. } | .Truncate { .. }
         | .CreateIndex { .. } | .DropIndex { .. }
         | .CreateDatabase { .. } | .DropDatabase { .. }
@@ -2218,7 +2220,12 @@ pub fn dyn_exec_copy_from_stdin(
             if !fquoted && ftxt == null_str {
                 row_vals[ci] = .Null
             } else {
-                row_vals[ci] = dyn_val_from_cell(cell_val(ftxt), eng.dyn_store.schemas[sid].cols[ci].type_oid)
+                let col_oid: u32 = eng.dyn_store.schemas[sid].cols[ci].type_oid
+                row_vals[ci] = if is_array_oid(col_oid) {
+                    cast_dyn_val(.Text(ftxt.clone()), col_oid)
+                } else {
+                    dyn_val_from_cell(cell_val(ftxt), col_oid)
+                }
             }
             supplied[ci] = true
         }
@@ -2254,6 +2261,16 @@ pub fn dyn_exec_copy_from_stdin(
         engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, move ops)?
     }
     inserted
+}
+
+pub fn resolve_sql_type_with_catalog(ds: DynStore, cref: CatalogRef, st: SqlType, current_schema: str) -> u32 {
+    let lo_name: str = std.text.ascii_lower_str(st.name)
+    if st.schema.is_some() || ((st.oid == 25u32 || st.oid == 1009u32) && lo_name != "text") {
+        if dyn_store_get_enum_path(ds, cref, clone_opt_str(st.schema), st.name, current_schema) is .Some(ed) {
+            return if st.is_array { ed.array_oid } else { ed.oid }
+        }
+    }
+    st.oid
 }
 
 pub fn dyn_exec_stmt(
@@ -2584,6 +2601,86 @@ pub fn dyn_exec_stmt(
             }
             return .Some(QueryResult { tag: "ALTER INDEX", columns: [], rows: [] })
         }
+        .CreateTypeEnum { schema, name, labels } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let eff_schema: str = match schema {
+                .Some(s) => s.clone(),
+                .None => sess.current_schema.clone(),
+            }
+            if dyn_store_get_enum(eng.dyn_store, vis_ref, eff_schema, name).is_some() {
+                fail SqlError { sqlstate: "42710", message: "type \"$name\" already exists", hint: "" }
+            }
+            let seen: Set<str> = Set.new()
+            let clean_labels: Vec<str> = Vec.with_capacity(labels.len())
+            for i in 0..labels.len() {
+                let lbl: str = labels[i].clone()
+                if seen.contains(lbl) {
+                    fail SqlError { sqlstate: "42710", message: "enum label \"$lbl\" used more than once", hint: "" }
+                }
+                seen.insert(lbl.clone())
+                clean_labels.push(lbl)
+            }
+            let oid: u32 = eng.dyn_store.next_enum_oid
+            eng.dyn_store.next_enum_oid += 2u32
+            let array_oid: u32 = oid + 1u32
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, [
+                .CreateEnum {
+                    enum_def: WalEnumSpec {
+                        oid,
+                        array_oid,
+                        schema_name: eff_schema,
+                        name: name.clone(),
+                        labels: clean_labels,
+                    },
+                },
+            ])?
+            return .Some(QueryResult { tag: "CREATE TYPE", columns: [], rows: [] })
+        }
+        .AlterTypeAddValue { schema, name, label, if_not_exists, before_label, after_label } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let .Some(ed) = dyn_store_get_enum_path(eng.dyn_store, vis_ref, clone_opt_str(schema), name, sess.current_schema) else {
+                fail SqlError { sqlstate: "42704", message: "type \"$name\" does not exist", hint: "" }
+            }
+            if label.len() == 0u64 {
+                return .Some(QueryResult { tag: "ALTER TYPE", columns: [], rows: [] })
+            }
+            if dyn_enum_has_label(ed, label) {
+                if if_not_exists {
+                    return .Some(QueryResult { tag: "ALTER TYPE", columns: [], rows: [] })
+                }
+                fail SqlError { sqlstate: "42710", message: "enum label \"$label\" already exists", hint: "" }
+            }
+            if before_label.len() > 0u64 && !dyn_enum_has_label(ed, before_label) {
+                fail SqlError { sqlstate: "22023", message: "\"$before_label\" is not an existing enum label", hint: "" }
+            }
+            if after_label.len() > 0u64 && !dyn_enum_has_label(ed, after_label) {
+                fail SqlError { sqlstate: "22023", message: "\"$after_label\" is not an existing enum label", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, [
+                .AlterEnumAdd {
+                    schema_name: ed.schema_name,
+                    name: ed.name,
+                    label: label.clone(),
+                    before_label: before_label.clone(),
+                    after_label: after_label.clone(),
+                },
+            ])?
+            return .Some(QueryResult { tag: "ALTER TYPE", columns: [], rows: [] })
+        }
+        .DropType { if_exists, schema, name } => {
+            let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
+            let found: Option<DynEnumDef> = dyn_store_get_enum_path(eng.dyn_store, vis_ref, clone_opt_str(schema), name, sess.current_schema)
+            let .Some(ed) = found else {
+                if if_exists {
+                    return .Some(QueryResult { tag: "DROP TYPE", columns: [], rows: [] })
+                }
+                fail SqlError { sqlstate: "42704", message: "type \"$name\" does not exist", hint: "" }
+            }
+            engine_apply_dyn_ops(mut eng, sess.branch_id, sess.active_tx_id, [
+                .DropEnum { schema_name: ed.schema_name, name: ed.name },
+            ])?
+            return .Some(QueryResult { tag: "DROP TYPE", columns: [], rows: [] })
+        }
         .CreateTable { if_not_exists, schema, name, cols, constraints, as_select, on_commit_drop } => {
             let vis_ref: CatalogRef = engine_visible_catalog(eng, sess.branch_id, sess.active_tx_id)?
             if dyn_store_find_table(eng.dyn_store, vis_ref, schema, name) is .Some(_) {
@@ -2653,14 +2750,20 @@ pub fn dyn_exec_stmt(
             for i in 0..cols.len() {
                 let c: AstColDef = cols[i]
                 let att: u16 = (i + 1u64).to_u16()
-                let toid: u32 = c.sql_type.oid
+                let toid: u32 = resolve_sql_type_with_catalog(eng.dyn_store, vis_ref, c.sql_type, sess.current_schema)
                 let (dkind, dlit, mval) = classify_ast_default(arena, c.default_expr, toid, eng.dyn_store, now_us, mut uuid_nonce)?
-                let id_seq: str = if c.is_serial || c.is_identity {
+                let id_seq: str = ""
+                if c.is_serial {
                     let sname: str = build_auto_seq_name(schema, name, c.name)
                     post_ops.push(.SeqSet { seq_name: sname.clone(), current_val: 1i64, is_called: false, step: 1i64, is_drop: false })
-                    sname
-                } else {
-                    ""
+                    if dkind == DEF_NONE {
+                        dkind = DEF_NEXTVAL
+                        dlit = sname
+                    }
+                } else if c.is_identity {
+                    let sname: str = build_auto_seq_name(schema, name, c.name)
+                    post_ops.push(.SeqSet { seq_name: sname.clone(), current_val: 1i64, is_called: false, step: 1i64, is_drop: false })
+                    id_seq = sname
                 }
                 wal_cols.push(WalColSpec {
                     attnum: att,
@@ -2922,14 +3025,20 @@ pub fn dyn_exec_stmt(
                             if if_not_exists { continue }
                             fail SqlError { sqlstate: "42701", message: "column '${col.name}' already exists", hint: "" }
                         }
-                        let toid: u32 = col.sql_type.oid
+                        let toid: u32 = resolve_sql_type_with_catalog(eng.dyn_store, scratch_ref, col.sql_type, sess.current_schema)
                         let (dkind, dlit, mval) = classify_ast_default(arena, col.default_expr, toid, eng.dyn_store, now_us, mut uuid_nonce)?
-                        let id_seq: str = if col.is_serial || col.is_identity {
+                        let id_seq: str = ""
+                        if col.is_serial {
                             let sn: str = build_auto_seq_name(schema, cur_tbl_name, col.name)
                             step_ops.push(.SeqSet { seq_name: sn.clone(), current_val: 1i64, is_called: false, step: 1i64, is_drop: false })
-                            sn
-                        } else {
-                            ""
+                            if dkind == DEF_NONE {
+                                dkind = DEF_NEXTVAL
+                                dlit = sn
+                            }
+                        } else if col.is_identity {
+                            let sn: str = build_auto_seq_name(schema, cur_tbl_name, col.name)
+                            step_ops.push(.SeqSet { seq_name: sn.clone(), current_val: 1i64, is_called: false, step: 1i64, is_drop: false })
+                            id_seq = sn
                         }
                         if col.not_null && dkind == DEF_NONE && id_seq.len() == 0u64 && col.generated_expr.len() == 0u64 && ts.live_rows > 0u64 {
                             fail SqlError {
@@ -3035,11 +3144,13 @@ pub fn dyn_exec_stmt(
                             fail SqlError { sqlstate: "42703", message: "column \"$col_name\" does not exist", hint: "" }
                         }
                         let cdef: DynColDef = eng.dyn_store.schemas[sid].cols[ci]
-                        let new_mval: DynVal = cast_dyn_val(cdef.missing_val, new_type.oid)
+                        let new_toid: u32 = resolve_sql_type_with_catalog(eng.dyn_store, scratch_ref, new_type, sess.current_schema)
+                        let new_mval: DynVal = cast_dyn_val(cdef.missing_val, new_toid)
+                        validate_enum_val(eng.dyn_store, scratch_ref, new_toid, new_mval)?
                         step_ops.push(.AlterColMod {
                             table_oid,
                             attnum: cdef.attnum,
-                            type_oid: new_type.oid,
+                            type_oid: new_toid,
                             not_null: cdef.not_null,
                             default_kind: cdef.default_kind,
                             default_lit: cdef.default_lit.clone(),
@@ -3067,13 +3178,14 @@ pub fn dyn_exec_stmt(
                                             ts,
                                         }, rslot)
                                         let raw_v: DynVal = eval_expr_ctx(arena, ue, eng.dyn_store, scratch_ref, rctx, empty_cache, now_us, mut uuid_nonce, params)?
-                                        cast_dyn_val(raw_v, new_type.oid)
+                                        cast_dyn_val(raw_v, new_toid)
                                     }
                                     .None => {
                                         let cur_v: DynVal = dyn_row_cell_val(eng.dyn_store, ts.schema_id, rslot, ci)
-                                        cast_dyn_val(cur_v, new_type.oid)
+                                        cast_dyn_val(cur_v, new_toid)
                                     }
                                 }
+                                validate_enum_val(eng.dyn_store, scratch_ref, new_toid, new_v)?
                                 step_ops.push(.DynUpdate {
                                     table_oid,
                                     row_id: rid,

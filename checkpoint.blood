@@ -14,7 +14,7 @@ pub const MANIFEST_MAGIC: u64 = 0x314E_414D_4E49_4556u64 // "VEINMAN1" LE
 pub const MANIFEST_VERSION: u32 = 1u32
 
 pub const SNAP_MAGIC: u64 = 0x3150_4E53_4E49_4556u64 // "VEINSNP1" LE
-pub const SNAP_VERSION: u32 = 3u32
+pub const SNAP_VERSION: u32 = 4u32
 
 pub struct CheckpointManifest {
     pub snap_gen: u64
@@ -300,6 +300,22 @@ pub fn encode_snapshot(eng: VeinEngine, pin: PinnedCheckpoint) -> std.bytes.Byte
                 }, mut out)
             }
         }
+        // Encode branch enums (SNAP_VERSION >= 4)
+        let enum_keys: Vec<str> = eng.dyn_store.catalogs[cidx].enums.keys_view().to_vec()
+        out.push_u32_le(enum_keys.len().to_u32())
+        for ei in 0..enum_keys.len() {
+            if eng.dyn_store.catalogs[cidx].enums.get_view(enum_keys[ei]) is .Some(ed) {
+                let ls: Vec<str> = Vec.with_capacity(ed.labels.len())
+                for li in 0..ed.labels.len() { ls.push(ed.labels[li].clone()) }
+                encode_enum_spec(WalEnumSpec {
+                    oid: ed.oid,
+                    array_oid: ed.array_oid,
+                    schema_name: ed.schema_name.clone(),
+                    name: ed.name.clone(),
+                    labels: ls,
+                }, mut out)
+            }
+        }
     }
 
     let crc: u32 = std.hash.crc32c(out.view_of())
@@ -556,6 +572,21 @@ pub fn decode_snapshot(data: [u8]) -> LoadedSnapshot fails { WalError } {
                     name: fs.name,
                     returns_trigger: fs.returns_trigger,
                     body: fs.body,
+                })
+            }
+        }
+        if ver >= 4u32 {
+            let (ecnt_u, en1) = read_u32_le(data, cur, body_end)?
+            cur = en1
+            for _ in 0..ecnt_u.to_u64() {
+                let (es, np) = decode_enum_spec(data, cur, body_end)?
+                cur = np
+                dyn_store_put_enum(mut dyn_store, mut b.dyn_ref, DynEnumDef {
+                    oid: es.oid,
+                    array_oid: es.array_oid,
+                    schema_name: es.schema_name,
+                    name: es.name,
+                    labels: es.labels,
                 })
             }
         }

@@ -347,6 +347,51 @@ pub fn validate_row_excludes(
     }
 }
 
+pub fn validate_enum_val(
+    ds: DynStore,
+    vis_ref: CatalogRef,
+    type_oid: u32,
+    val: DynVal,
+) fails { SqlError } {
+    if type_oid < 40000u32 { return }
+    if val is .Null { return }
+    let .Some(ed) = dyn_store_find_enum_by_oid(ds, vis_ref, type_oid) else { return }
+    if is_array_oid(type_oid) {
+        match val {
+            .Array(xs) => {
+                for i in 0..xs.len() {
+                    if xs[i] is .Null { continue }
+                    let txt: str = dyn_val_to_cell(xs[i]).text
+                    if !dyn_enum_has_label(ed, txt) {
+                        fail SqlError {
+                            sqlstate: "22P02",
+                            message: "invalid input value for enum ${ed.name}: \"$txt\"",
+                            hint: "",
+                        }
+                    }
+                }
+            }
+            _ => {
+                let txt: str = dyn_val_to_cell(val).text
+                fail SqlError {
+                    sqlstate: "22P02",
+                    message: "malformed array literal for enum ${ed.name}[]: \"$txt\"",
+                    hint: "",
+                }
+            }
+        }
+    } else {
+        let txt: str = dyn_val_to_cell(val).text
+        if !dyn_enum_has_label(ed, txt) {
+            fail SqlError {
+                sqlstate: "22P02",
+                message: "invalid input value for enum ${ed.name}: \"$txt\"",
+                hint: "",
+            }
+        }
+    }
+}
+
 pub fn validate_row_all(
     ds: DynStore,
     vis_ref: CatalogRef,
@@ -355,6 +400,15 @@ pub fn validate_row_all(
     ignore_row_id: Option<u64>,
 ) fails { SqlError } {
     let sid: u64 = ts.schema_id.to_u64()
+    let ncols: u64 = ds.schemas[sid].cols.len()
+    for c in 0..ncols {
+        if c < row_vals.len && !ds.schemas[sid].cols[c].is_dropped {
+            let toid: u32 = ds.schemas[sid].cols[c].type_oid
+            if toid >= 40000u32 {
+                validate_enum_val(ds, vis_ref, toid, row_vals[c])?
+            }
+        }
+    }
     validate_row_not_null_and_checks(ds.schemas[sid], row_vals)?
     if find_unique_conflict(ds, ts, row_vals, ignore_row_id, .None) is .Some((idx_i, _)) {
         let cname: str = ds.schemas[sid].indexes[idx_i].name.clone()
@@ -421,7 +475,9 @@ pub fn stage_delete_with_fks(
         let nfks: u64 = ds.schemas[c_sid].fks.len()
         for fk_i in 0..nfks {
             let fk: DynFkDef = ds.schemas[c_sid].fks[fk_i]
-            if std.text.ascii_lower_str(fk.ref_schema) != p_sch_name || std.text.ascii_lower_str(fk.ref_table) != p_tbl_name {
+            if std.text.ascii_lower_str(fk.ref_schema) != std.text.ascii_lower_str(p_sch_name)
+                || std.text.ascii_lower_str(fk.ref_table) != std.text.ascii_lower_str(p_tbl_name)
+            {
                 continue
             }
             // Extract referenced key values from parent row
@@ -512,6 +568,7 @@ pub struct JoinBinding {
     pub table_oid: u32
     pub ts: TableState
     pub virtual_idx: Option<u32> = .None
+    pub using_cols: Vec<str> = []
 }
 
 pub struct JoinedRow {
@@ -717,6 +774,10 @@ fn resolve_col_in_bindings_vt(
                 }
                 if ci_opt is .Some(ci) {
                     if found_idx.is_some() {
+                        let merged_via_using: bool = for ui in 0..bindings[i].using_cols.len() {
+                            if bindings[i].using_cols[ui] == lo_col { break true }
+                        } else { false }
+                        if merged_via_using { continue }
                         fail SqlError { sqlstate: "42702", message: "column reference \"$col_name\" is ambiguous", hint: "" }
                     }
                     found_idx = .Some((i, ci.to_u64()))
@@ -740,6 +801,8 @@ fn resolve_col_in_bindings_vt(
 fn clone_bindings(bs: [JoinBinding]) -> Vec<JoinBinding> {
     let out: Vec<JoinBinding> = Vec.with_capacity(bs.len)
     for i in 0..bs.len {
+        let ucs: Vec<str> = Vec.with_capacity(bs[i].using_cols.len())
+        for ui in 0..bs[i].using_cols.len() { ucs.push(bs[i].using_cols[ui].clone()) }
         out.push(JoinBinding {
             alias: bs[i].alias.clone(),
             table_name: bs[i].table_name.clone(),
@@ -747,6 +810,7 @@ fn clone_bindings(bs: [JoinBinding]) -> Vec<JoinBinding> {
             table_oid: bs[i].table_oid,
             ts: bs[i].ts,
             virtual_idx: bs[i].virtual_idx,
+            using_cols: ucs,
         })
     }
     out
@@ -854,6 +918,61 @@ fn eval_expr_ctx_vt(
                 let us: i64 = sql_parse_interval_us(dyn_val_to_cell(v).text)?
                 return .Int(us)
             }
+            if target.oid == 2206u32 {
+                if v is .Null { return .Null }
+                if v is .Int(_) { return v }
+                let raw_t: str = std.text.ascii_lower_str(dyn_val_to_cell(v).text.trim())
+                let is_arr_t: bool = raw_t.ends_with("[]")
+                let base_t: str = if is_arr_t { raw_t[0u64..(raw_t.len() - 2u64)].trim() } else { raw_t }
+                if dyn_store_get_enum_path(ds, vis_ref, .None, base_t, ctx.current_schema) is .Some(ed) {
+                    return .Int((if is_arr_t { ed.array_oid } else { ed.oid }).to_i64())
+                }
+                let roid: u32 = resolve_sql_type_oid(base_t, is_arr_t)
+                return .Int(roid.to_i64())
+            }
+            if target.oid == 2211u32 {
+                if v is .Null { return .Null }
+                let raw_arr: Vec<DynVal> = parse_pg_array_vals(dyn_val_to_cell(v).text, 25u32)
+                let out_oids: Vec<DynVal> = Vec.with_capacity(raw_arr.len())
+                for ri in 0..raw_arr.len() {
+                    if raw_arr[ri] is .Null {
+                        out_oids.push(.Null)
+                    } else {
+                        let raw_t: str = std.text.ascii_lower_str(dyn_val_to_cell(raw_arr[ri]).text.trim())
+                        let is_arr_t: bool = raw_t.ends_with("[]")
+                        let base_t: str = if is_arr_t { raw_t[0u64..(raw_t.len() - 2u64)].trim() } else { raw_t }
+                        let roid: u32 = match dyn_store_get_enum_path(ds, vis_ref, .None, base_t, ctx.current_schema) {
+                            .Some(ed) => if is_arr_t { ed.array_oid } else { ed.oid },
+                            .None => resolve_sql_type_oid(base_t, is_arr_t),
+                        }
+                        out_oids.push(.Int(roid.to_i64()))
+                    }
+                }
+                return .Array(out_oids)
+            }
+            if target.oid == 25u32 {
+                if arena.nodes[expr.idx.to_u64()] is .Cast { target: inner_t, .. } {
+                    if std.text.ascii_lower_str(inner_t.name) == "regclass" {
+                        if v is .Int(oid_i) {
+                            let uoid: u32 = oid_i.to_u32()
+                            if dyn_store_table_state(ds, vis_ref, uoid) is .Some(ts_r) {
+                                return .Text(ds.schemas[ts_r.schema_id.to_u64()].table_name.clone())
+                            }
+                            if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
+                                if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
+                                    for rid in 0..pc_ts.next_row_id {
+                                        let rslot: u32 = dyn_tree_get_slot(ds.pages, pc_ts.data_root, pc_ts.data_height, rid)
+                                        if rslot == DYN_NO_NODE { continue }
+                                        if dyn_val_as_i64(dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 0u64)) == .Some(oid_i) {
+                                            return dyn_row_cell_val(ds, pc_ts.schema_id, rslot, 1u64)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if target.oid == 26u32 {
                 if v is .Null { return .Null }
                 if v is .Int(_) { return v }
@@ -921,7 +1040,12 @@ fn eval_expr_ctx_vt(
                 }
                 fail SqlError { sqlstate: "42P01", message: "relation \"$raw\" does not exist", hint: "" }
             }
-            cast_dyn_val(v, target.oid)
+            let eff_oid: u32 = resolve_sql_type_with_catalog(ds, vis_ref, target, ctx.current_schema)
+            let cast_res: DynVal = cast_dyn_val(v, eff_oid)
+            if eff_oid >= 40000u32 {
+                validate_enum_val(ds, vis_ref, eff_oid, cast_res)?
+            }
+            cast_res
         }
         .Binary { op, left, right } => {
             if op == .And {
@@ -1027,6 +1151,12 @@ fn eval_expr_ctx_vt(
                     let ls: str = dyn_val_to_cell(lv).text
                     let rs: str = dyn_val_to_cell(rv).text
                     .Text("$ls$rs")
+                }
+                .BitAnd | .BitOr => {
+                    if (lv is .Null) || (rv is .Null) { return .Null }
+                    let .Some(li) = dyn_val_as_i64(lv) else { return .Null }
+                    let .Some(ri) = dyn_val_as_i64(rv) else { return .Null }
+                    .Int(if op == .BitAnd { li & ri } else { li | ri })
                 }
                 .Add | .Sub | .Mul | .Div | .Mod => {
                     if (lv is .Null) || (rv is .Null) { return .Null }
@@ -1235,11 +1365,24 @@ fn eval_expr_ctx_vt(
                     .Bool(matched)
                 }
                 _ => {
-                    let elems: Vec<str> = parse_pg_array_text(dyn_val_to_cell(av).text)
-                    let matched: bool = for k in 0..elems.len() {
-                        if eval_cmp_op(op, lv, .Text(elems[k].clone())) == .True { break true }
-                    } else { false }
-                    .Bool(matched)
+                    let raw_s: str = dyn_val_to_cell(av).text.trim()
+                    if raw_s.len() > 0u64 && !raw_s.starts_with("{") {
+                        let ps: Vec<str> = raw_s.split(" ")
+                        let matched: bool = for k in 0..ps.len() {
+                            let p: str = ps[k].trim()
+                            if p.len() == 0u64 { continue }
+                            let parsed_iv: Option<i64> = try std.num.parse_i64(p)
+                            let ev: DynVal = match parsed_iv { .Some(iv) => .Int(iv), .None => .Text(p) }
+                            if eval_cmp_op(op, lv, ev) == .True { break true }
+                        } else { false }
+                        .Bool(matched)
+                    } else {
+                        let elems: Vec<str> = parse_pg_array_text(raw_s)
+                        let matched: bool = for k in 0..elems.len() {
+                            if eval_cmp_op(op, lv, .Text(elems[k].clone())) == .True { break true }
+                        } else { false }
+                        .Bool(matched)
+                    }
                 }
             }
         }
@@ -1254,12 +1397,35 @@ fn eval_expr_ctx_vt(
             let av: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
             let iv: DynVal = eval_expr_ctx_vt(arena, index, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
             if (av is .Null) || (iv is .Null) { return .Null }
-            let .Some(idx_1) = dyn_val_as_i64(iv) else { return .Null }
-            if idx_1 < 1i64 { return .Null }
+            let .Some(idx_v) = dyn_val_as_i64(iv) else { return .Null }
             match av {
                 .Array(xs) => {
-                    let i0: u64 = (idx_1 - 1i64).to_u64()
+                    if idx_v < 1i64 { return .Null }
+                    let i0: u64 = (idx_v - 1i64).to_u64()
                     if i0 < xs.len() { dyn_val_clone(xs[i0]) } else { .Null }
+                }
+                .Text(s) => {
+                    let tr: str = s.trim()
+                    if tr.len() == 0u64 { return .Null }
+                    if tr.starts_with("{") {
+                        if idx_v < 1i64 { return .Null }
+                        let xs: Vec<DynVal> = parse_pg_array_vals(tr, 0u32)
+                        let i0: u64 = (idx_v - 1i64).to_u64()
+                        if i0 < xs.len() { dyn_val_clone(xs[i0]) } else { .Null }
+                    } else {
+                        // PG int2vector / oidvector are 0-indexed space-separated integer lists
+                        if idx_v < 0i64 { return .Null }
+                        let ps: Vec<str> = tr.split(" ")
+                        let items: Vec<str> = []
+                        for k in 0..ps.len() {
+                            let p: str = ps[k].trim()
+                            if p.len() > 0u64 { items.push(p) }
+                        }
+                        let i0: u64 = idx_v.to_u64()
+                        if i0 >= items.len() { return .Null }
+                        let parsed_iv: Option<i64> = try std.num.parse_i64(items[i0])
+                        match parsed_iv { .Some(n) => .Int(n), .None => .Text(items[i0].clone()) }
+                    }
                 }
                 _ => .Null,
             }
@@ -1583,6 +1749,13 @@ fn eval_expr_ctx_vt(
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 let oid_i: i64 = dyn_val_as_i64(a) ?? 25i64
+                if oid_i >= 40000i64 {
+                    let uoid: u32 = oid_i.to_u32()
+                    if dyn_store_find_enum_by_oid(ds, vis_ref, uoid) is .Some(ed) {
+                        if is_array_oid(uoid) { return .Text("${ed.name}[]") }
+                        return .Text(ed.name)
+                    }
+                }
                 if oid_i == 16i64 { return .Text("boolean") }
                 if oid_i == 17i64 { return .Text("bytea") }
                 if oid_i == 20i64 { return .Text("bigint") }
@@ -1593,15 +1766,26 @@ fn eval_expr_ctx_vt(
                 if oid_i == 114i64 { return .Text("json") }
                 if oid_i == 700i64 { return .Text("real") }
                 if oid_i == 701i64 { return .Text("double precision") }
+                if oid_i == 1000i64 { return .Text("boolean[]") }
+                if oid_i == 1001i64 { return .Text("bytea[]") }
+                if oid_i == 1005i64 { return .Text("smallint[]") }
+                if oid_i == 1007i64 { return .Text("integer[]") }
                 if oid_i == 1009i64 { return .Text("text[]") }
+                if oid_i == 1015i64 { return .Text("character varying[]") }
                 if oid_i == 1016i64 { return .Text("bigint[]") }
+                if oid_i == 1022i64 { return .Text("double precision[]") }
                 if oid_i == 1043i64 { return .Text("character varying") }
                 if oid_i == 1082i64 { return .Text("date") }
                 if oid_i == 1114i64 { return .Text("timestamp without time zone") }
+                if oid_i == 1115i64 { return .Text("timestamp without time zone[]") }
                 if oid_i == 1184i64 { return .Text("timestamp with time zone") }
+                if oid_i == 1185i64 { return .Text("timestamp with time zone[]") }
+                if oid_i == 1231i64 { return .Text("numeric[]") }
                 if oid_i == 1700i64 { return .Text("numeric") }
                 if oid_i == 2950i64 { return .Text("uuid") }
+                if oid_i == 2951i64 { return .Text("uuid[]") }
                 if oid_i == 3802i64 { return .Text("jsonb") }
+                if oid_i == 3807i64 { return .Text("jsonb[]") }
                 return .Text("text")
             }
             if name == "pg_get_function_identity_arguments" && args.len() == 1u64 {
@@ -1609,7 +1793,7 @@ fn eval_expr_ctx_vt(
                 if a is .Null { return .Null }
                 return .Text("")
             }
-            if (name == "pg_get_constraintdef" || name == "pg_get_indexdef" || name == "pg_get_triggerdef" || name == "pg_get_functiondef") && (args.len() == 1u64 || args.len() == 2u64) {
+            if (name == "pg_get_constraintdef" || name == "pg_get_indexdef" || name == "pg_get_triggerdef" || name == "pg_get_functiondef") && (args.len() >= 1u64 && args.len() <= 3u64) {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
                 let want_oid: i64 = dyn_val_as_i64(a) ?? 0i64
@@ -1732,7 +1916,9 @@ fn eval_expr_ctx_vt(
             if name == "pg_get_userbyid" {
                 return .Text("postgres")
             }
-            if name == "pg_table_is_visible" {
+            if name == "pg_table_is_visible" || name == "pg_type_is_visible" || name == "pg_function_is_visible"
+                || name == "pg_collation_is_visible" || name == "pg_opclass_is_visible" || name == "pg_ts_config_is_visible"
+            {
                 return .Bool(true)
             }
             if name == "make_interval" {
@@ -1853,8 +2039,19 @@ fn eval_expr_ctx_vt(
                     sch_q = raw_t[0u64..di].trim()
                     tbl_q = raw_t[(di + 1u64)..raw_t.len()].trim()
                 }
+                if sch_q.len() >= 2u64 && sch_q.byte(0u64) == '"' && sch_q.byte(sch_q.len() - 1u64) == '"' {
+                    sch_q = sch_q[1u64..(sch_q.len() - 1u64)].clone()
+                }
+                if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
+                    tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
+                }
+                if col_n.len() >= 2u64 && col_n.byte(0u64) == '"' && col_n.byte(col_n.len() - 1u64) == '"' {
+                    col_n = col_n[1u64..(col_n.len() - 1u64)].clone()
+                }
                 let cand: str = dyn_seq_key("$sch_q.${tbl_q}_${col_n}_seq")
                 if dyn_store_seq_get(ds, vis_ref, cand).is_some() { return .Text(cand) }
+                let cand_pub: str = dyn_seq_key("public.${tbl_q}_${col_n}_seq")
+                if dyn_store_seq_get(ds, vis_ref, cand_pub).is_some() { return .Text(cand_pub) }
                 return .Null
             }
             if name == "has_schema_privilege" { return .Bool(true) }
@@ -1882,7 +2079,8 @@ fn eval_expr_ctx_vt(
                 }
                 return .Int(0i64)
             }
-            if name == "col_description" || name == "pg_get_serial_sequence" { return .Null }
+            if name == "col_description" || name == "obj_description" || name == "pg_get_serial_sequence" || name == "pg_get_viewdef" { return .Null }
+            if name == "pg_tablespace_location" { return .Text("") }
             if name == "quote_ident" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
@@ -3326,7 +3524,8 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
                 return 1009u32
             }
             if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" || name == "pg_advisory_unlock"
-                || name == "pg_table_is_visible" || name == "pg_collation_is_visible"
+                || name == "pg_table_is_visible" || name == "pg_type_is_visible" || name == "pg_function_is_visible"
+                || name == "pg_collation_is_visible" || name == "pg_opclass_is_visible" || name == "pg_ts_config_is_visible"
             {
                 return 16u32
             }
@@ -3629,7 +3828,8 @@ pub fn infer_params_in_expr_multi(
             }
         }
         .Cast { expr, target } => {
-            infer_params_in_expr_multi(arena, expr, ds, vis_ref, bindings, target.oid, mut oids)
+            let eff_oid: u32 = resolve_sql_type_with_catalog(ds, vis_ref, target, "public")
+            infer_params_in_expr_multi(arena, expr, ds, vis_ref, bindings, eff_oid, mut oids)
         }
         .Unary { expr, .. } | .AtTimeZone { expr, .. } => {
             infer_params_in_expr_multi(arena, expr, ds, vis_ref, bindings, expected_oid, mut oids)
@@ -3762,14 +3962,29 @@ pub fn describe_subquery_params(
             infer_params_in_expr_multi(arena, oe, ds, vis_ref, bindings.view_of(), 16u32, mut oids)
         }
     }
+    for i in 0..plan.items.len() {
+        if plan.items[i].expr is .Some(ie) {
+            infer_params_in_expr_multi(arena, ie, ds, vis_ref, bindings.view_of(), 0u32, mut oids)
+        }
+    }
     if plan.where_expr is .Some(we) {
         infer_params_in_expr_multi(arena, we, ds, vis_ref, bindings.view_of(), 16u32, mut oids)
+    }
+    if plan.having is .Some(he) {
+        infer_params_in_expr_multi(arena, he, ds, vis_ref, bindings.view_of(), 16u32, mut oids)
     }
     if plan.limit is .Some(le) {
         infer_params_in_expr_multi(arena, le, ds, vis_ref, bindings.view_of(), 20u32, mut oids)
     }
     if plan.offset is .Some(oe) {
         infer_params_in_expr_multi(arena, oe, ds, vis_ref, bindings.view_of(), 20u32, mut oids)
+    }
+    if plan.set_op_left is .Some(lid) {
+        describe_subquery_params(ds, vis_ref, arena.subqueries[lid.to_u64()], arena, mut oids)
+    }
+    for bi in 0..plan.set_op_branches.len() {
+        let (_, rid) = plan.set_op_branches[bi]
+        describe_subquery_params(ds, vis_ref, arena.subqueries[rid.to_u64()], arena, mut oids)
     }
 }
 
@@ -3914,8 +4129,30 @@ pub fn is_target_srf(arena: ExprArena, eid: ExprId) -> bool {
                 || name == "jsonb_array_elements" || name == "jsonb_array_elements_text"
         }
         .Cast { expr, .. } => is_target_srf(arena, expr),
+        .Binary { left, right, .. } => is_target_srf(arena, left) || is_target_srf(arena, right),
         _ => false,
     }
+}
+
+fn eval_srf_binop(op: BinOp, lv: DynVal, rv: DynVal) -> DynVal {
+    if (lv is .Null) || (rv is .Null) { return .Null }
+    if op == .Concat {
+        let ls: str = dyn_val_to_cell(lv).text
+        let rs: str = dyn_val_to_cell(rv).text
+        return .Text("$ls$rs")
+    }
+    if dyn_val_as_i64(lv) is .Some(li) {
+        if dyn_val_as_i64(rv) is .Some(ri) {
+            if op == .Add { return .Int(li + ri) }
+            if op == .Sub { return .Int(li - ri) }
+            if op == .Mul { return .Int(li * ri) }
+            if op == .Div && ri != 0i64 { return .Int(li / ri) }
+            if op == .Mod && ri != 0i64 { return .Int(li % ri) }
+            if op == .BitAnd { return .Int(li & ri) }
+            if op == .BitOr { return .Int(li | ri) }
+        }
+    }
+    .Null
 }
 
 pub fn eval_target_srf_col(
@@ -3938,6 +4175,34 @@ pub fn eval_target_srf_col(
                 out.push(cast_dyn_val(v, target.oid))
             }
             out
+        }
+        .Binary { op, left, right } => {
+            let l_is: bool = is_target_srf(arena, left)
+            let r_is: bool = is_target_srf(arena, right)
+            if l_is && r_is {
+                let ls: Vec<DynVal> = eval_target_srf_col(arena, left, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let rs: Vec<DynVal> = eval_target_srf_col(arena, right, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let n: u64 = if ls.len() > rs.len() { ls.len() } else { rs.len() }
+                let out: Vec<DynVal> = Vec.with_capacity(n)
+                for i in 0..n {
+                    let lv: DynVal = if i < ls.len() { dyn_val_clone(ls[i]) } else { .Null }
+                    let rv: DynVal = if i < rs.len() { dyn_val_clone(rs[i]) } else { .Null }
+                    out.push(eval_srf_binop(op, lv, rv))
+                }
+                return out
+            } else if l_is {
+                let ls: Vec<DynVal> = eval_target_srf_col(arena, left, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let rv: DynVal = eval_expr_ctx_vt(arena, right, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let out: Vec<DynVal> = Vec.with_capacity(ls.len())
+                for v in move ls { out.push(eval_srf_binop(op, v, dyn_val_clone(rv))) }
+                return out
+            } else {
+                let lv: DynVal = eval_expr_ctx_vt(arena, left, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let rs: Vec<DynVal> = eval_target_srf_col(arena, right, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let out: Vec<DynVal> = Vec.with_capacity(rs.len())
+                for v in move rs { out.push(eval_srf_binop(op, dyn_val_clone(lv), v)) }
+                return out
+            }
         }
         _ => {
             let rows: Vec<Vec<DynVal>> = eval_table_func_rows(arena, eid, false, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -4033,6 +4298,7 @@ fn eval_table_func_rows(
     }
     if name == "generate_subscripts" && args.len() >= 2u64 {
         let av: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+        let is_zero_based: bool = false
         let elems: Vec<DynVal> = match av {
             .Null => [],
             .Array(xs) => xs,
@@ -4043,6 +4309,7 @@ fn eval_table_func_rows(
                 } else if s.starts_with("{") {
                     parse_pg_array_vals(s, 0u32)
                 } else {
+                    is_zero_based = true
                     let ps: Vec<str> = s.split(" ")
                     let tmp: Vec<DynVal> = []
                     for k in 0..ps.len() {
@@ -4055,8 +4322,8 @@ fn eval_table_func_rows(
         }
         let out: Vec<Vec<DynVal>> = Vec.with_capacity(elems.len())
         for r in 0..elems.len() {
-            let sub: i64 = (r + 1u64).to_i64()
-            if with_ordinality { out.push([.Int(sub), .Int(sub)]) } else { out.push([.Int(sub)]) }
+            let sub: i64 = if is_zero_based { r.to_i64() } else { (r + 1u64).to_i64() }
+            if with_ordinality { out.push([.Int(sub), .Int((r + 1u64).to_i64())]) } else { out.push([.Int(sub)]) }
         }
         return out
     }
@@ -4853,12 +5120,15 @@ pub fn exec_subquery_plan_locked(
             let .Some(jts) = dyn_store_table_state(ds, vis_ref, joid) else {
                 fail SqlError { sqlstate: "42P01", message: "relation \"${jc.table}\" does not exist", hint: "" }
             }
+            let ucs: Vec<str> = Vec.with_capacity(jc.using_cols.len())
+            for ui in 0..jc.using_cols.len() { ucs.push(jc.using_cols[ui].clone()) }
             bindings.push(JoinBinding {
                 alias: match jc.alias { .Some(a) => std.text.ascii_lower_str(a), .None => std.text.ascii_lower_str(jc.table) },
                 table_name: std.text.ascii_lower_str(jc.table),
                 schema_id: jts.schema_id,
                 table_oid: joid,
                 ts: jts,
+                using_cols: ucs,
             })
         }
     }

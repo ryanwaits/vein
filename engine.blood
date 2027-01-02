@@ -357,6 +357,23 @@ pub fn apply_dyn_wal_op(
         .RenameTrigger { table_oid, old_name, new_name } => {
             let _ = dyn_store_rename_trigger(mut ds, mut cref, table_oid, old_name, new_name)
         }
+        .CreateEnum { enum_def } => {
+            let ls: Vec<str> = Vec.with_capacity(enum_def.labels.len())
+            for i in 0..enum_def.labels.len() { ls.push(enum_def.labels[i].clone()) }
+            dyn_store_put_enum(mut ds, mut cref, DynEnumDef {
+                oid: enum_def.oid,
+                array_oid: enum_def.array_oid,
+                schema_name: enum_def.schema_name.clone(),
+                name: enum_def.name.clone(),
+                labels: ls,
+            })
+        }
+        .AlterEnumAdd { schema_name, name, label, before_label, after_label } => {
+            let _ = dyn_store_add_enum_label(mut ds, mut cref, schema_name, name, label, before_label, after_label)
+        }
+        .DropEnum { schema_name, name } => {
+            let _ = dyn_store_drop_enum(mut ds, mut cref, schema_name, name)
+        }
         .DynInsert { table_oid, row_id, vals } => {
             let cloned: Vec<DynVal> = Vec.with_capacity(vals.len())
             for i in 0..vals.len() {
@@ -1745,14 +1762,17 @@ pub fn engine_list_branches(eng: VeinEngine) -> Vec<BranchInfo> {
     let out: Vec<BranchInfo> = Vec.with_capacity(keys.len)
     for i in 0..keys.len {
         if eng.branches.get_view(keys[i]) is .Some(b) {
-            let (total_p, dirty_p) = page_root_stats(eng.pages, b.page_root, b.id)
+            let (ev_total_p, ev_dirty_p) = page_root_stats(eng.pages, b.page_root, b.id)
+            let (dyn_rows, dyn_total_p, dyn_dirty_p) = dyn_catalog_branch_stats(eng.dyn_store, b.dyn_ref)
+            let total_p: u64 = ev_total_p + dyn_total_p
+            let dirty_p: u64 = ev_dirty_p + dyn_dirty_p
             let shared_p: u64 = if total_p >= dirty_p { total_p - dirty_p } else { 0u64 }
             out.push(BranchInfo {
                 id: b.id,
                 name: b.name.clone(),
                 parent_id: b.parent_id,
                 fork_lsn: b.fork_lsn,
-                row_count: b.row_count,
+                row_count: b.row_count + dyn_rows,
                 pages_total: total_p,
                 pages_shared: shared_p,
                 pages_cow_dirty: dirty_p,

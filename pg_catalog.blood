@@ -597,6 +597,11 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_collation"
         || lo == "pg_opclass"
         || lo == "pg_tablespace"
+        || lo == "pg_policies"
+        || lo == "pg_user"
+        || lo == "pg_stat_user_indexes"
+        || lo == "pg_range"
+        || lo == "pg_language"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -605,6 +610,7 @@ pub fn is_info_schema_table_name(tbl: str) -> bool {
         || lo == "columns"
         || lo == "table_constraints"
         || lo == "key_column_usage"
+        || lo == "constraint_column_usage"
         || lo == "schemata"
         || lo == "sequences"
         || lo == "views"
@@ -763,22 +769,41 @@ fn register_info_schema_table(
     table_oid
 }
 
-fn pg_type_oid_to_info_names(oid: u32) -> (str, str) {
-    if oid == 16u32 { return ("boolean", "bool") }
-    if oid == 17u32 { return ("bytea", "bytea") }
-    if oid == 20u32 { return ("bigint", "int8") }
-    if oid == 21u32 { return ("smallint", "int2") }
-    if oid == 23u32 { return ("integer", "int4") }
-    if oid == 26u32 { return ("oid", "oid") }
-    if oid == 701u32 { return ("double precision", "float8") }
-    if oid == 1043u32 { return ("character varying", "varchar") }
-    if oid == 1114u32 { return ("timestamp without time zone", "timestamp") }
-    if oid == 1184u32 { return ("timestamp with time zone", "timestamptz") }
-    if oid == 1700u32 { return ("numeric", "numeric") }
-    if oid == 2950u32 { return ("uuid", "uuid") }
-    if oid == 3802u32 { return ("jsonb", "jsonb") }
-    if is_array_oid(oid) { return ("ARRAY", "_text") }
-    ("text", "text")
+fn pg_type_oid_to_info_names(oid: u32, user_ds: DynStore, user_ref: CatalogRef) -> (str, str, str) {
+    if oid >= 40000u32 {
+        if dyn_store_find_enum_by_oid(user_ds, user_ref, oid) is .Some(ed) {
+            if is_array_oid(oid) { return ("ARRAY", "_${ed.name}", ed.schema_name) }
+            return ("USER-DEFINED", ed.name, ed.schema_name)
+        }
+    }
+    if oid == 16u32 { return ("boolean", "bool", "pg_catalog") }
+    if oid == 17u32 { return ("bytea", "bytea", "pg_catalog") }
+    if oid == 20u32 { return ("bigint", "int8", "pg_catalog") }
+    if oid == 21u32 { return ("smallint", "int2", "pg_catalog") }
+    if oid == 23u32 { return ("integer", "int4", "pg_catalog") }
+    if oid == 26u32 { return ("oid", "oid", "pg_catalog") }
+    if oid == 701u32 { return ("double precision", "float8", "pg_catalog") }
+    if oid == 1043u32 { return ("character varying", "varchar", "pg_catalog") }
+    if oid == 1114u32 { return ("timestamp without time zone", "timestamp", "pg_catalog") }
+    if oid == 1184u32 { return ("timestamp with time zone", "timestamptz", "pg_catalog") }
+    if oid == 1700u32 { return ("numeric", "numeric", "pg_catalog") }
+    if oid == 2950u32 { return ("uuid", "uuid", "pg_catalog") }
+    if oid == 3802u32 { return ("jsonb", "jsonb", "pg_catalog") }
+    if oid == 1000u32 { return ("ARRAY", "_bool", "pg_catalog") }
+    if oid == 1001u32 { return ("ARRAY", "_bytea", "pg_catalog") }
+    if oid == 1005u32 { return ("ARRAY", "_int2", "pg_catalog") }
+    if oid == 1007u32 { return ("ARRAY", "_int4", "pg_catalog") }
+    if oid == 1009u32 { return ("ARRAY", "_text", "pg_catalog") }
+    if oid == 1015u32 { return ("ARRAY", "_varchar", "pg_catalog") }
+    if oid == 1016u32 { return ("ARRAY", "_int8", "pg_catalog") }
+    if oid == 1022u32 { return ("ARRAY", "_float8", "pg_catalog") }
+    if oid == 1115u32 { return ("ARRAY", "_timestamp", "pg_catalog") }
+    if oid == 1185u32 { return ("ARRAY", "_timestamptz", "pg_catalog") }
+    if oid == 1231u32 { return ("ARRAY", "_numeric", "pg_catalog") }
+    if oid == 2951u32 { return ("ARRAY", "_uuid", "pg_catalog") }
+    if oid == 3807u32 { return ("ARRAY", "_jsonb", "pg_catalog") }
+    if is_array_oid(oid) { return ("ARRAY", "_text", "pg_catalog") }
+    ("text", "text", "pg_catalog")
 }
 
 fn vrow_push(mut scratch: DynStore, mut cref: CatalogRef, toid: u32, move vals: Vec<DynVal>) {
@@ -820,12 +845,64 @@ fn pg_type_catalog_rows() -> Vec<(i64, str, i64, str, str, i64, i64)> {
     ]
 }
 
-fn col_default_expr_text(c: DynColDef) -> str {
+fn collect_non_catalog_tables(plan: SubqueryPlan, arena: ExprArena) -> Vec<(str, str)> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    if plan.from_table is .Some(ft) {
+        if !is_pg_catalog_ref(plan.from_schema, ft) {
+            let sch: str = match plan.from_schema { .Some(s) => s.clone(), .None => "public" }
+            let k: str = dyn_qual_key(sch, ft)
+            if seen.insert(k) { out.push((sch, ft.clone())) }
+        }
+    }
+    for j in 0..plan.joins.len() {
+        let jc: JoinClause = plan.joins[j]
+        if jc.table.len() > 0u64 && !is_pg_catalog_ref(.Some(jc.schema.clone()), jc.table) {
+            let k: str = dyn_qual_key(jc.schema, jc.table)
+            if seen.insert(k) { out.push((jc.schema.clone(), jc.table.clone())) }
+        }
+    }
+    for s in 0..arena.subqueries.len() {
+        let sq: SubqueryPlan = arena.subqueries[s]
+        if sq.from_table is .Some(ft) {
+            if !is_pg_catalog_ref(sq.from_schema, ft) {
+                let sch: str = match sq.from_schema { .Some(s) => s.clone(), .None => "public" }
+                let k: str = dyn_qual_key(sch, ft)
+                if seen.insert(k) { out.push((sch, ft.clone())) }
+            }
+        }
+        for j in 0..sq.joins.len() {
+            let jc: JoinClause = sq.joins[j]
+            if jc.table.len() > 0u64 && !is_pg_catalog_ref(.Some(jc.schema.clone()), jc.table) {
+                let k: str = dyn_qual_key(jc.schema, jc.table)
+                if seen.insert(k) { out.push((jc.schema.clone(), jc.table.clone())) }
+            }
+        }
+    }
+    out
+}
+
+fn col_default_expr_text(c: DynColDef, user_ds: DynStore, user_ref: CatalogRef) -> str {
     if c.default_kind == DEF_NOW { return "now()" }
     if c.default_kind == DEF_NOW_OFFSET { return "(now() + '${c.default_lit} microseconds'::interval)" }
     if c.default_kind == DEF_GEN_UUID { return "gen_random_uuid()" }
     if c.default_kind == DEF_NEXTVAL { return "nextval('${c.default_lit}'::regclass)" }
-    if c.default_kind == DEF_LITERAL { return c.default_lit.clone() }
+    if c.default_kind == DEF_LITERAL {
+        if c.type_oid == 16u32 {
+            let lo: str = std.text.ascii_lower_str(c.default_lit)
+            return if lo == "t" || lo == "true" || lo == "1" { "true" } else { "false" }
+        }
+        if c.type_oid >= 40000u32 {
+            if dyn_store_find_enum_by_oid(user_ds, user_ref, c.type_oid) is .Some(ed) {
+                return "'${c.default_lit}'::${ed.name}"
+            }
+            return "'${c.default_lit}'"
+        }
+        if c.type_oid == 25u32 || c.type_oid == 1043u32 || c.type_oid == 2950u32 || c.type_oid == 3802u32 {
+            return "'${c.default_lit}'"
+        }
+        return c.default_lit.clone()
+    }
     ""
 }
 
@@ -870,6 +947,40 @@ pub fn build_pg_catalog_scratch(
 
     let ucid: u64 = user_ref.catalog_id.to_u64()
     let utables_len: u64 = if ucid < user_ds.catalogs.len() { user_ds.catalogs[ucid].tables.len() } else { 0u64 }
+    if ucid < user_ds.catalogs.len() {
+        scratch.catalogs[sref.catalog_id.to_u64()].enums = clone_enum_map(user_ds.catalogs[ucid].enums)
+        scratch.catalogs[sref.catalog_id.to_u64()].sequences = clone_seq_map(user_ds.catalogs[ucid].sequences)
+    }
+
+    // Copy any non-catalog tables (e.g. materialized CTEs like `rawindex`) referenced by `plan`
+    let extra_tbls: Vec<(str, str)> = collect_non_catalog_tables(plan, arena)
+    for xi in 0..extra_tbls.len() {
+        let (esch, etbl) = extra_tbls[xi]
+        if dyn_store_find_table(user_ds, user_ref, esch, etbl) is .Some(eoid) {
+            if dyn_store_table_state(user_ds, user_ref, eoid) is .Some(ets) {
+                let esch_def: TableSchema = user_ds.schemas[ets.schema_id.to_u64()]
+                let ecols: Vec<DynColDef> = Vec.with_capacity(esch_def.cols.len())
+                for c in 0..esch_def.cols.len() {
+                    ecols.push(esch_def.cols[c].clone())
+                }
+                let _ = dyn_store_create_table_with_oid(
+                    mut scratch, mut sref, eoid,
+                    esch_def.schema_name.clone(), esch_def.table_name.clone(),
+                    move ecols, [], [], [],
+                )
+                if populate_rows {
+                    let ncols_e: u64 = esch_def.cols.len()
+                    for rid in 0..ets.next_row_id {
+                        let rslot: u32 = dyn_tree_get_slot(user_ds.pages, ets.data_root, ets.data_height, rid)
+                        if rslot == DYN_NO_NODE { continue }
+                        let rv: Vec<DynVal> = Vec.with_capacity(ncols_e)
+                        for c in 0..ncols_e { rv.push(dyn_row_cell_val(user_ds, ets.schema_id, rslot, c)) }
+                        vrow_push(mut scratch, mut sref, eoid, move rv)
+                    }
+                }
+            }
+        }
+    }
 
     for ni in 0..needed.len() {
         let tname: str = needed[ni]
@@ -972,6 +1083,17 @@ pub fn build_pg_catalog_scratch(
                 vcol(10u16, "relam", 26u32),
                 vcol(11u16, "reloptions", 1009u32),
                 vcol(12u16, "reltablespace", 26u32),
+                vcol(13u16, "relrowsecurity", 16u32),
+                vcol(14u16, "relforcerowsecurity", 16u32),
+                vcol(15u16, "relchecks", 21u32),
+                vcol(16u16, "relpartbound", 25u32),
+                vcol(17u16, "relispopulated", 16u32),
+                vcol(18u16, "relhassubclass", 16u32),
+                vcol(19u16, "relpages", 23u32),
+                vcol(20u16, "relnatts", 21u32),
+                vcol(21u16, "relhasrules", 16u32),
+                vcol(22u16, "relhastriggers", 16u32),
+                vcol(23u16, "reltype", 26u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -991,6 +1113,17 @@ pub fn build_pg_catalog_scratch(
                         .Int(2i64),
                         .Null,
                         .Int(0i64),
+                        .Bool(false),
+                        .Bool(false),
+                        .Int(sch.checks.len().to_i64()),
+                        .Null,
+                        .Bool(true),
+                        .Bool(false),
+                        .Int(1i64),
+                        .Int(sch.cols.len().to_i64()),
+                        .Bool(false),
+                        .Bool(sch.triggers.len() > 0u64),
+                        .Int(ts.table_oid.to_i64()),
                     ])
                     for ix in 0..sch.indexes.len() {
                         let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
@@ -1006,6 +1139,17 @@ pub fn build_pg_catalog_scratch(
                             .Int(10i64),
                             .Int(403i64),
                             .Null,
+                            .Int(0i64),
+                            .Bool(false),
+                            .Bool(false),
+                            .Int(0i64),
+                            .Null,
+                            .Bool(true),
+                            .Bool(false),
+                            .Int(1i64),
+                            .Int(sch.indexes[ix].col_attnums.len().to_i64()),
+                            .Bool(false),
+                            .Bool(false),
                             .Int(0i64),
                         ])
                     }
@@ -1078,6 +1222,7 @@ pub fn build_pg_catalog_scratch(
                 vcol(9u16, "attidentity", 25u32),
                 vcol(10u16, "attgenerated", 25u32),
                 vcol(11u16, "attcollation", 26u32),
+                vcol(12u16, "attndims", 21u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1085,18 +1230,20 @@ pub fn build_pg_catalog_scratch(
                     let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
                     for c in 0..sch.cols.len() {
                         let col: DynColDef = sch.cols[c]
+                        let has_def: bool = col.default_kind != DEF_NONE || col.identity_seq.len() > 0u64
                         vrow_push(mut scratch, mut sref, toid, [
                             .Int(ts.table_oid.to_i64()),
                             .Text(col.name.clone()),
                             .Int(col.type_oid.to_i64()),
                             .Int(col.attnum.to_i64()),
                             .Bool(col.not_null),
-                            .Bool(col.default_kind != DEF_NONE),
+                            .Bool(has_def),
                             .Bool(col.is_dropped),
                             .Int(-1i64),
                             .Text(if col.identity_seq.len() > 0u64 { "a" } else { "" }),
                             .Text(if col.generated_expr.len() > 0u64 { "s" } else { "" }),
                             .Int(0i64),
+                            .Int(if is_array_oid(col.type_oid) { 1i64 } else { 0i64 }),
                         ])
                     }
                 }
@@ -1120,7 +1267,15 @@ pub fn build_pg_catalog_scratch(
                                 .Int(def_oid),
                                 .Int(ts.table_oid.to_i64()),
                                 .Int(col.attnum.to_i64()),
-                                .Text(col_default_expr_text(col)),
+                                .Text(col_default_expr_text(col, user_ds, user_ref)),
+                            ])
+                            def_oid += 1i64
+                        } else if col.identity_seq.len() > 0u64 {
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(def_oid),
+                                .Int(ts.table_oid.to_i64()),
+                                .Int(col.attnum.to_i64()),
+                                .Text("nextval('${col.identity_seq}'::regclass)"),
                             ])
                             def_oid += 1i64
                         }
@@ -1179,6 +1334,62 @@ pub fn build_pg_catalog_scratch(
                         .Int(0i64),
                     ])
                 }
+                if ucid < user_ds.catalogs.len() {
+                    let ekeys: Vec<str> = user_ds.catalogs[ucid].enums.keys_view().to_vec()
+                    for ei in 0..ekeys.len() {
+                        if user_ds.catalogs[ucid].enums.get_view(ekeys[ei]) is .Some(ed) {
+                            let nsp_oid: i64 = pg_catalog_schema_oid(user_schemas, ed.schema_name).to_i64()
+                            // Scalar enum type row
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(ed.oid.to_i64()),
+                                .Text(ed.name.clone()),
+                                .Int(nsp_oid),
+                                .Int(4i64),
+                                .Text("e"),
+                                .Text("E"),
+                                .Int(ed.array_oid.to_i64()),
+                                .Int(0i64),
+                                .Int(0i64),
+                                .Text(","),
+                                .Int(0i64),
+                                .Bool(false),
+                                .Int(0i64),
+                                .Int(-1i64),
+                                .Null,
+                                .Text("enum_in"),
+                                .Text("enum_out"),
+                                .Int(10i64),
+                                .Bool(true),
+                                .Bool(true),
+                                .Int(0i64),
+                            ])
+                            // Array enum type row (_<name>)
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(ed.array_oid.to_i64()),
+                                .Text("_${ed.name}"),
+                                .Int(nsp_oid),
+                                .Int(-1i64),
+                                .Text("b"),
+                                .Text("A"),
+                                .Int(0i64),
+                                .Int(ed.oid.to_i64()),
+                                .Int(0i64),
+                                .Text(","),
+                                .Int(0i64),
+                                .Bool(false),
+                                .Int(0i64),
+                                .Int(-1i64),
+                                .Null,
+                                .Text("array_in"),
+                                .Text("array_out"),
+                                .Int(10i64),
+                                .Bool(false),
+                                .Bool(true),
+                                .Int(0i64),
+                            ])
+                        }
+                    }
+                }
             }
         } else if tname == "pg_constraint" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 2606u32, "pg_constraint", [
@@ -1193,6 +1404,16 @@ pub fn build_pg_catalog_scratch(
                 vcol(9u16, "convalidated", 16u32),
                 vcol(10u16, "conindid", 26u32),
                 vcol(11u16, "confdeltype", 25u32),
+                vcol(12u16, "confupdtype", 25u32),
+                vcol(13u16, "condeferrable", 16u32),
+                vcol(14u16, "condeferred", 16u32),
+                vcol(15u16, "conislocal", 16u32),
+                vcol(16u16, "coninhcount", 21u32),
+                vcol(17u16, "connoinherit", 16u32),
+                vcol(18u16, "confmatchtype", 25u32),
+                vcol(19u16, "conbin", 25u32),
+                vcol(20u16, "conparentid", 26u32),
+                vcol(21u16, "contypid", 26u32),
             ])
             if populate_rows {
                 let con_oid: i64 = 60000i64
@@ -1218,6 +1439,16 @@ pub fn build_pg_catalog_scratch(
                                 .Bool(true),
                                 .Int(idx_oid),
                                 .Text(" "),
+                                .Text(" "),
+                                .Bool(false),
+                                .Bool(false),
+                                .Bool(true),
+                                .Int(0i64),
+                                .Bool(true),
+                                .Text(" "),
+                                .Null,
+                                .Int(0i64),
+                                .Int(0i64),
                             ])
                             con_oid += 1i64
                         }
@@ -1235,6 +1466,16 @@ pub fn build_pg_catalog_scratch(
                             .Bool(true),
                             .Int(0i64),
                             .Text(" "),
+                            .Text(" "),
+                            .Bool(false),
+                            .Bool(false),
+                            .Bool(true),
+                            .Int(0i64),
+                            .Bool(true),
+                            .Text(" "),
+                            .Text(sch.checks[ck].expr_sql.clone()),
+                            .Int(0i64),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1242,9 +1483,27 @@ pub fn build_pg_catalog_scratch(
                         let fk: DynFkDef = sch.fks[fk_i]
                         let ckey: Vec<DynVal> = Vec.with_capacity(fk.col_attnums.len())
                         for a in 0..fk.col_attnums.len() { ckey.push(.Int(fk.col_attnums[a].to_i64())) }
-                        let ref_oid: i64 = match dyn_store_find_table(user_ds, user_ref, fk.ref_schema, fk.ref_table) {
+                        let ref_oid_opt: Option<u32> = dyn_store_find_table(user_ds, user_ref, fk.ref_schema, fk.ref_table)
+                        let ref_oid: i64 = match ref_oid_opt {
                             .Some(ro) => ro.to_i64(),
                             .None => 0i64,
+                        }
+                        let fkey_val: DynVal = match ref_oid_opt {
+                            .Some(ro) => match dyn_store_table_state(user_ds, user_ref, ro) {
+                                .Some(rts) => {
+                                    let rsch: TableSchema = user_ds.schemas[rts.schema_id.to_u64()]
+                                    let fkeys: Vec<DynVal> = Vec.with_capacity(fk.ref_cols.len())
+                                    for rci in 0..fk.ref_cols.len() {
+                                        let lo_rc: str = std.text.ascii_lower_str(fk.ref_cols[rci])
+                                        if rsch.col_by_name.lookup(lo_rc) is .Some(ci) {
+                                            fkeys.push(.Int(rsch.cols[ci.to_u64()].attnum.to_i64()))
+                                        }
+                                    }
+                                    if fkeys.len() > 0u64 { .Array(move fkeys) } else { .Null }
+                                }
+                                .None => .Null,
+                            },
+                            .None => .Null,
                         }
                         let del_code: str = if fk.on_delete == FK_CASCADE { "c" }
                             else if fk.on_delete == FK_SET_NULL { "n" }
@@ -1258,10 +1517,20 @@ pub fn build_pg_catalog_scratch(
                             .Int(ts.table_oid.to_i64()),
                             .Int(ref_oid),
                             .Array(move ckey),
-                            .Null,
+                            fkey_val,
                             .Bool(true),
                             .Int(0i64),
                             .Text(del_code),
+                            .Text("a"),
+                            .Bool(false),
+                            .Bool(false),
+                            .Bool(true),
+                            .Int(0i64),
+                            .Bool(true),
+                            .Text("s"),
+                            .Null,
+                            .Int(0i64),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1283,6 +1552,16 @@ pub fn build_pg_catalog_scratch(
                             .Bool(true),
                             .Int(0i64),
                             .Text(" "),
+                            .Text(" "),
+                            .Bool(false),
+                            .Bool(false),
+                            .Bool(true),
+                            .Int(0i64),
+                            .Bool(true),
+                            .Text(" "),
+                            .Null,
+                            .Int(0i64),
+                            .Int(0i64),
                         ])
                         con_oid += 1i64
                     }
@@ -1306,6 +1585,7 @@ pub fn build_pg_catalog_scratch(
                 vcol(14u16, "indoption", 25u32),
                 vcol(15u16, "indclass", 25u32),
                 vcol(16u16, "indexprs", 25u32),
+                vcol(17u16, "indcollation", 25u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1315,8 +1595,13 @@ pub fn build_pg_catalog_scratch(
                         let idf: DynIndexDef = sch.indexes[ix]
                         let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
                         let zeros: Vec<str> = Vec.with_capacity(idf.col_attnums.len())
-                        for _ in 0..idf.col_attnums.len() { zeros.push("0") }
+                        let opcs: Vec<str> = Vec.with_capacity(idf.col_attnums.len())
+                        for _ in 0..idf.col_attnums.len() {
+                            zeros.push("0")
+                            opcs.push("3124")
+                        }
                         let zero_vec: str = std.text.join(zeros, " ")
+                        let opc_vec: str = std.text.join(opcs, " ")
                         vrow_push(mut scratch, mut sref, toid, [
                             .Int(idx_oid),
                             .Int(ts.table_oid.to_i64()),
@@ -1330,10 +1615,11 @@ pub fn build_pg_catalog_scratch(
                             .Bool(true),
                             .Bool(false),
                             .Int(idf.col_attnums.len().to_i64()),
-                            .Bool(false),
+                            .Bool(idf.nulls_not_distinct),
                             .Text(zero_vec.clone()),
-                            .Text(zero_vec),
+                            .Text(opc_vec),
                             .Null,
+                            .Text(zero_vec),
                         ])
                     }
                 }
@@ -1483,13 +1769,14 @@ pub fn build_pg_catalog_scratch(
                 vcol(2u16, "extname", 25u32),
                 vcol(3u16, "extnamespace", 26u32),
                 vcol(4u16, "extversion", 25u32),
+                vcol(5u16, "extrelocatable", 16u32),
             ])
             if populate_rows {
-                vrow_push(mut scratch, mut sref, toid, [.Int(13559i64), .Text("plpgsql"), .Int(11i64), .Text("1.0")])
-                vrow_push(mut scratch, mut sref, toid, [.Int(13560i64), .Text("pgcrypto"), .Int(2200i64), .Text("1.3")])
-                vrow_push(mut scratch, mut sref, toid, [.Int(13561i64), .Text("uuid-ossp"), .Int(2200i64), .Text("1.1")])
-                vrow_push(mut scratch, mut sref, toid, [.Int(13562i64), .Text("vector"), .Int(2200i64), .Text("0.7.4")])
-                vrow_push(mut scratch, mut sref, toid, [.Int(13563i64), .Text("btree_gist"), .Int(2200i64), .Text("1.7")])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13559i64), .Text("plpgsql"), .Int(11i64), .Text("1.0"), .Bool(false)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13560i64), .Text("pgcrypto"), .Int(2200i64), .Text("1.3"), .Bool(true)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13561i64), .Text("uuid-ossp"), .Int(2200i64), .Text("1.1"), .Bool(true)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13562i64), .Text("vector"), .Int(2200i64), .Text("0.7.4"), .Bool(true)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13563i64), .Text("btree_gist"), .Int(2200i64), .Text("1.7"), .Bool(true)])
             }
         } else if tname == "pg_views" {
             let _ = register_virtual_table(mut scratch, mut sref, 12112u32, "pg_views", [
@@ -1549,12 +1836,29 @@ pub fn build_pg_catalog_scratch(
                 vcol(4u16, "category", 25u32),
             ])
         } else if tname == "pg_enum" {
-            let _ = register_virtual_table(mut scratch, mut sref, 3501u32, "pg_enum", [
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 3501u32, "pg_enum", [
                 vcol(1u16, "oid", 26u32),
                 vcol(2u16, "enumtypid", 26u32),
                 vcol(3u16, "enumsortorder", 700u32),
                 vcol(4u16, "enumlabel", 25u32),
             ])
+            if populate_rows && ucid < user_ds.catalogs.len() {
+                let ekeys: Vec<str> = user_ds.catalogs[ucid].enums.keys_view().to_vec()
+                for ei in 0..ekeys.len() {
+                    if user_ds.catalogs[ucid].enums.get_view(ekeys[ei]) is .Some(ed) {
+                        for li in 0..ed.labels.len() {
+                            let e_oid: i64 = 100000i64 + (ed.oid.to_i64() - 40000i64) * 256i64 + (li + 1u64).to_i64()
+                            let sort_f: f64 = (li + 1u64).to_f64()
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Int(e_oid),
+                                .Int(ed.oid.to_i64()),
+                                .FloatBits(sort_f.to_bits()),
+                                .Text(ed.labels[li].clone()),
+                            ])
+                        }
+                    }
+                }
+            }
         } else if tname == "pg_sequence" {
             let _ = register_virtual_table(mut scratch, mut sref, 2224u32, "pg_sequence", [
                 vcol(1u16, "seqrelid", 26u32),
@@ -1573,13 +1877,16 @@ pub fn build_pg_catalog_scratch(
                 vcol(3u16, "collnamespace", 26u32),
             ])
         } else if tname == "pg_opclass" {
-            let _ = register_virtual_table(mut scratch, mut sref, 2616u32, "pg_opclass", [
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2616u32, "pg_opclass", [
                 vcol(1u16, "oid", 26u32),
                 vcol(2u16, "opcmethod", 26u32),
                 vcol(3u16, "opcname", 25u32),
                 vcol(4u16, "opcnamespace", 26u32),
                 vcol(5u16, "opcdefault", 16u32),
             ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(3124i64), .Int(403i64), .Text("int4_ops"), .Int(11i64), .Bool(true)])
+            }
         } else if tname == "pg_tablespace" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 1213u32, "pg_tablespace", [
                 vcol(1u16, "oid", 26u32),
@@ -1589,6 +1896,66 @@ pub fn build_pg_catalog_scratch(
             if populate_rows {
                 vrow_push(mut scratch, mut sref, toid, [.Int(1663i64), .Text("pg_default"), .Int(10i64)])
                 vrow_push(mut scratch, mut sref, toid, [.Int(1664i64), .Text("pg_global"), .Int(10i64)])
+            }
+        } else if tname == "pg_policies" {
+            let _ = register_virtual_table(mut scratch, mut sref, 12120u32, "pg_policies", [
+                vcol(1u16, "schemaname", 25u32),
+                vcol(2u16, "tablename", 25u32),
+                vcol(3u16, "policyname", 25u32),
+                vcol(4u16, "permissive", 25u32),
+                vcol(5u16, "roles", 1009u32),
+                vcol(6u16, "cmd", 25u32),
+                vcol(7u16, "qual", 25u32),
+                vcol(8u16, "with_check", 25u32),
+            ])
+        } else if tname == "pg_user" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 12121u32, "pg_user", [
+                vcol(1u16, "usename", 25u32),
+                vcol(2u16, "usesysid", 26u32),
+                vcol(3u16, "usecreatedb", 16u32),
+                vcol(4u16, "usesuper", 16u32),
+                vcol(5u16, "userepl", 16u32),
+                vcol(6u16, "usebypassrls", 16u32),
+                vcol(7u16, "passwd", 25u32),
+                vcol(8u16, "valuntil", 1184u32),
+                vcol(9u16, "useconfig", 1009u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [
+                    .Text("postgres"), .Int(10i64), .Bool(true), .Bool(true),
+                    .Bool(true), .Bool(true), .Text("********"), .Null, .Null,
+                ])
+            }
+        } else if tname == "pg_stat_user_indexes" {
+            let _ = register_virtual_table(mut scratch, mut sref, 12122u32, "pg_stat_user_indexes", [
+                vcol(1u16, "relid", 26u32),
+                vcol(2u16, "indexrelid", 26u32),
+                vcol(3u16, "schemaname", 25u32),
+                vcol(4u16, "relname", 25u32),
+                vcol(5u16, "indexrelname", 25u32),
+                vcol(6u16, "idx_scan", 20u32),
+                vcol(7u16, "idx_tup_read", 20u32),
+                vcol(8u16, "idx_tup_fetch", 20u32),
+            ])
+        } else if tname == "pg_range" {
+            let _ = register_virtual_table(mut scratch, mut sref, 3541u32, "pg_range", [
+                vcol(1u16, "rngtypid", 26u32),
+                vcol(2u16, "rngsubtype", 26u32),
+                vcol(3u16, "rngmultitypid", 26u32),
+            ])
+        } else if tname == "pg_language" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 2612u32, "pg_language", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "lanname", 25u32),
+                vcol(3u16, "lanowner", 26u32),
+                vcol(4u16, "lanispl", 16u32),
+                vcol(5u16, "lanpltrusted", 16u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(12i64), .Text("internal"), .Int(10i64), .Bool(false), .Bool(false)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13i64), .Text("c"), .Int(10i64), .Bool(false), .Bool(false)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(14i64), .Text("sql"), .Int(10i64), .Bool(false), .Bool(true)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(13558i64), .Text("plpgsql"), .Int(10i64), .Bool(true), .Bool(true)])
             }
         } else if tname == "pg_tables" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 12113u32, "pg_tables", [
@@ -1664,20 +2031,109 @@ pub fn build_pg_catalog_scratch(
                 vcol(4u16, "view_definition", 25u32),
             ])
         } else if tname == "referential_constraints" {
-            let _ = register_info_schema_table(mut scratch, mut sref, 12107u32, "referential_constraints", [
+            let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12107u32, "referential_constraints", [
                 vcol(1u16, "constraint_catalog", 25u32),
                 vcol(2u16, "constraint_schema", 25u32),
                 vcol(3u16, "constraint_name", 25u32),
-                vcol(4u16, "update_rule", 25u32),
-                vcol(5u16, "delete_rule", 25u32),
+                vcol(4u16, "unique_constraint_catalog", 25u32),
+                vcol(5u16, "unique_constraint_schema", 25u32),
+                vcol(6u16, "unique_constraint_name", 25u32),
+                vcol(7u16, "match_option", 25u32),
+                vcol(8u16, "update_rule", 25u32),
+                vcol(9u16, "delete_rule", 25u32),
             ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for fk_i in 0..sch.fks.len() {
+                        let fk: DynFkDef = sch.fks[fk_i]
+                        let del_rule: str = if fk.on_delete == FK_CASCADE { "CASCADE" }
+                            else if fk.on_delete == FK_SET_NULL { "SET NULL" }
+                            else if fk.on_delete == FK_RESTRICT { "RESTRICT" }
+                            else { "NO ACTION" }
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Text("main"),
+                            .Text(sch.schema_name.clone()),
+                            .Text(fk.name.clone()),
+                            .Text("main"),
+                            .Text(fk.ref_schema.clone()),
+                            .Text("${fk.ref_table}_pkey"),
+                            .Text("NONE"),
+                            .Text("NO ACTION"),
+                            .Text(del_rule),
+                        ])
+                    }
+                }
+            }
         } else if tname == "check_constraints" {
-            let _ = register_info_schema_table(mut scratch, mut sref, 12108u32, "check_constraints", [
+            let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12108u32, "check_constraints", [
                 vcol(1u16, "constraint_catalog", 25u32),
                 vcol(2u16, "constraint_schema", 25u32),
                 vcol(3u16, "constraint_name", 25u32),
                 vcol(4u16, "check_clause", 25u32),
             ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for ck in 0..sch.checks.len() {
+                        vrow_push(mut scratch, mut sref, toid, [
+                            .Text("main"),
+                            .Text(sch.schema_name.clone()),
+                            .Text(sch.checks[ck].name.clone()),
+                            .Text(sch.checks[ck].expr_sql.clone()),
+                        ])
+                    }
+                }
+            }
+        } else if tname == "constraint_column_usage" {
+            let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12109u32, "constraint_column_usage", [
+                vcol(1u16, "table_catalog", 25u32),
+                vcol(2u16, "table_schema", 25u32),
+                vcol(3u16, "table_name", 25u32),
+                vcol(4u16, "column_name", 25u32),
+                vcol(5u16, "constraint_catalog", 25u32),
+                vcol(6u16, "constraint_schema", 25u32),
+                vcol(7u16, "constraint_name", 25u32),
+            ])
+            if populate_rows {
+                for t in 0..utables_len {
+                    let ts: TableState = user_ds.catalogs[ucid].tables[t]
+                    let sch: TableSchema = user_ds.schemas[ts.schema_id.to_u64()]
+                    for ix in 0..sch.indexes.len() {
+                        if sch.indexes[ix].is_pk || sch.indexes[ix].is_unique {
+                            for a in 0..sch.indexes[ix].col_attnums.len() {
+                                if dyn_col_idx_by_attnum(sch, sch.indexes[ix].col_attnums[a]) is .Some(ci) {
+                                    vrow_push(mut scratch, mut sref, toid, [
+                                        .Text("main"),
+                                        .Text(sch.schema_name.clone()),
+                                        .Text(sch.table_name.clone()),
+                                        .Text(sch.cols[ci].name.clone()),
+                                        .Text("main"),
+                                        .Text(sch.schema_name.clone()),
+                                        .Text(sch.indexes[ix].name.clone()),
+                                    ])
+                                }
+                            }
+                        }
+                    }
+                    for fk_i in 0..sch.fks.len() {
+                        let fk: DynFkDef = sch.fks[fk_i]
+                        for rc_i in 0..fk.ref_cols.len() {
+                            vrow_push(mut scratch, mut sref, toid, [
+                                .Text("main"),
+                                .Text(fk.ref_schema.clone()),
+                                .Text(fk.ref_table.clone()),
+                                .Text(fk.ref_cols[rc_i].clone()),
+                                .Text("main"),
+                                .Text(sch.schema_name.clone()),
+                                .Text(fk.name.clone()),
+                            ])
+                        }
+                    }
+                }
+            }
         } else if tname == "schemata" {
             let toid: u32 = register_info_schema_table(mut scratch, mut sref, 12104u32, "schemata", [
                 vcol(1u16, "catalog_name", 25u32),
@@ -1733,6 +2189,14 @@ pub fn build_pg_catalog_scratch(
                 vcol(16u16, "is_generated", 25u32),
                 vcol(17u16, "generation_expression", 25u32),
                 vcol(18u16, "collation_name", 25u32),
+                vcol(19u16, "udt_schema", 25u32),
+                vcol(20u16, "udt_catalog", 25u32),
+                vcol(21u16, "identity_start", 25u32),
+                vcol(22u16, "identity_increment", 25u32),
+                vcol(23u16, "identity_maximum", 25u32),
+                vcol(24u16, "identity_minimum", 25u32),
+                vcol(25u16, "identity_cycle", 25u32),
+                vcol(26u16, "numeric_precision_radix", 23u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1741,8 +2205,10 @@ pub fn build_pg_catalog_scratch(
                     for c in 0..sch.cols.len() {
                         let col: DynColDef = sch.cols[c]
                         if col.is_dropped { continue }
-                        let def_v: DynVal = if col.default_kind != DEF_NONE { .Text(col_default_expr_text(col)) } else { .Null }
-                        let (dt, udt) = pg_type_oid_to_info_names(col.type_oid)
+                        let def_v: DynVal = if col.default_kind != DEF_NONE { .Text(col_default_expr_text(col, user_ds, user_ref)) }
+                            else if col.identity_seq.len() > 0u64 { .Text("nextval('${col.identity_seq}'::regclass)") }
+                            else { .Null }
+                        let (dt, udt, udt_sch) = pg_type_oid_to_info_names(col.type_oid, user_ds, user_ref)
                         let has_id: bool = col.identity_seq.len() > 0u64
                         let has_gen: bool = col.generated_expr.len() > 0u64
                         vrow_push(mut scratch, mut sref, toid, [
@@ -1763,6 +2229,14 @@ pub fn build_pg_catalog_scratch(
                             if has_id { .Text("BY DEFAULT") } else { .Null },
                             .Text(if has_gen { "ALWAYS" } else { "NEVER" }),
                             if has_gen { .Text(col.generated_expr.clone()) } else { .Null },
+                            .Null,
+                            .Text(udt_sch),
+                            .Text("main"),
+                            if has_id { .Text("1") } else { .Null },
+                            if has_id { .Text("1") } else { .Null },
+                            if has_id { .Text("2147483647") } else { .Null },
+                            if has_id { .Text("1") } else { .Null },
+                            .Text("NO"),
                             .Null,
                         ])
                     }

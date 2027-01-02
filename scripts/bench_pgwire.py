@@ -334,7 +334,7 @@ def run_pg18_bench(work: Path):
 def main():
     work = Path(tempfile.mkdtemp(prefix="vein-pgwire-bench-"))
     try:
-        print("Running persistent TCP PG Wire v3 benchmark: vein 0.1.0 ...")
+        print("Running persistent TCP PG Wire v3 benchmark: vein ...")
         vein_res = run_vein_bench(work)
         print("Running persistent TCP PG Wire v3 benchmark: PostgreSQL 18 ...")
         pg18_res = run_pg18_bench(work)

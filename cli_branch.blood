@@ -1,0 +1,624 @@
+namespace vein
+
+// ===========================================================================
+// Vein CLI Branching & Ephemeral Runner (`vein branch` + `vein run`)
+// - Zero new daemon, zero new port, zero unsafe code
+// - Talks standard PG Wire v3 Simple Query over TCP to any running `vein serve`
+// - Supports:
+//     vein branch create <name> [--from <parent>] [--url <url>] [--json]
+//     vein branch list [--url <url>] [--json]
+//     vein branch url <name> [--url <url>]
+//     vein branch env <name> [--url <url>]
+//     vein branch reset <name> [--from <parent>] [--url <url>] [--json]
+//     vein branch drop <name> [--if-exists] [--url <url>] [--json]
+//     vein run [--name <branch>] [--from <parent>] [--keep] [--url <url>] -- <cmd...>
+// ===========================================================================
+
+pub struct PgConnUrl {
+    pub user: str
+    pub auth_part: str // e.g. "postgres" or "postgres:pass"
+    pub host: str
+    pub port: u16
+    pub database: str
+}
+
+pub fn parse_vein_url(raw: str) -> PgConnUrl {
+    let s: str = raw.trim()
+    if s.starts_with("postgresql://") {
+        s = s[13u64..s.len()].clone()
+    } else if s.starts_with("postgres://") {
+        s = s[11u64..s.len()].clone()
+    }
+    // Strip query string (?...)
+    if (try s.find("?")).ok() is .Some(qi) {
+        s = s[0u64..qi].clone()
+    }
+    let database: str = "main"
+    if (try s.find("/")).ok() is .Some(si) {
+        let db_part: str = s[(si + 1u64)..s.len()].clone()
+        if db_part.len() > 0u64 { database = db_part }
+        s = s[0u64..si].clone()
+    }
+    let user: str = "postgres"
+    let auth_part: str = "postgres"
+    if (try s.find("@")).ok() is .Some(ai) {
+        let ap: str = s[0u64..ai].clone()
+        if ap.len() > 0u64 {
+            auth_part = ap.clone()
+            user = match (try ap.find(":")).ok() {
+                .Some(ci) => ap[0u64..ci].clone(),
+                .None => ap,
+            }
+        }
+        s = s[(ai + 1u64)..s.len()].clone()
+    }
+    let host: str = "127.0.0.1"
+    let port: u16 = 5433u16
+    if (try s.find(":")).ok() is .Some(ci) {
+        let h_part: str = s[0u64..ci].clone()
+        if h_part.len() > 0u64 { host = h_part }
+        let p_part: str = s[(ci + 1u64)..s.len()].clone()
+        let parsed_p: Option<u64> = try std.num.parse_u64(p_part)
+        if parsed_p is .Some(pv) && pv > 0u64 && pv <= 65535u64 {
+            port = pv.to_u16()
+        }
+    } else if s.len() > 0u64 {
+        host = s
+    }
+    PgConnUrl { user, auth_part, host, port, database }
+}
+
+pub fn format_branch_url(base: PgConnUrl, branch_name: str) -> str {
+    "postgresql://${base.auth_part}@${base.host}:${base.port}/$branch_name"
+}
+
+fn resolve_default_vein_url(flag_url: Option<str>) -> PgConnUrl needs { std.sys.Env } {
+    if flag_url is .Some(u) {
+        return parse_vein_url(u)
+    }
+    if std.sys.Env.var("VEIN_URL") is .Some(u) && u.trim().len() > 0u64 {
+        return parse_vein_url(u)
+    }
+    if std.sys.Env.var("DATABASE_URL") is .Some(u) && u.trim().len() > 0u64 {
+        return parse_vein_url(u)
+    }
+    parse_vein_url("postgresql://postgres@127.0.0.1:5433/main")
+}
+
+fn quote_pg_ident_cli(name: str) -> str {
+    let esc: str = name.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+fn pg_cli_build_startup(user: str, db: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_u32_be(196608u32) // PG 3.0
+    body.push_str("user")
+    body.push_byte(0u8)
+    body.push_str(user)
+    body.push_byte(0u8)
+    body.push_str("database")
+    body.push_byte(0u8)
+    body.push_str(db)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u32_be((4u64 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn pg_cli_build_query(sql: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(6u64 + sql.len())
+    out.push_byte('Q')
+    out.push_u32_be((5u64 + sql.len()).to_u32())
+    out.push_str(sql)
+    out.push_byte(0u8)
+    out
+}
+
+struct PgCliResult {
+    pub ok: bool
+    pub err_msg: str
+    pub err_code: str
+    pub rows: Vec<Vec<str>>
+}
+
+fn pg_cli_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, data)?
+}
+
+fn pg_cli_read_until_ready(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    mut rows: Vec<Vec<str>>,
+    mut err_msg: str,
+    mut err_code: str,
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        while buf.len() - pos < 5u64 {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+            if n == 0u64 { return false }
+        }
+        let tag: u8 = buf.view_of()[pos]
+        let mlen: u64 = std.bytes.load_u32_be(buf.view_of(), pos + 1u64).to_u64()
+        let frame_len: u64 = 1u64 + mlen
+        while buf.len() - pos < frame_len {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+            if n == 0u64 { return false }
+        }
+        let body: [u8] = buf.view_of()[(pos + 5u64)..(pos + frame_len)]
+        pos += frame_len
+
+        if tag == 'E' {
+            let bi: u64 = 0u64
+            while bi < body.len && body[bi] != 0u8 {
+                let ftype: u8 = body[bi]
+                bi += 1u64
+                let fstart: u64 = bi
+                while bi < body.len && body[bi] != 0u8 { bi += 1u64 }
+                let fval: str = (try std.text.from_utf8_slice(body[fstart..bi])).ok() ?? ""
+                if ftype == 'M' { err_msg = fval }
+                else if ftype == 'C' { err_code = fval }
+                if bi < body.len { bi += 1u64 }
+            }
+        } else if tag == 'D' {
+            if body.len >= 2u64 {
+                let ncols: u64 = ((body[0u64].to_u64() << 8u64) | body[1u64].to_u64())
+                let rpos: u64 = 2u64
+                let row: Vec<str> = Vec.with_capacity(ncols)
+                for _ in 0..ncols {
+                    if rpos + 4u64 > body.len { break }
+                    let flen_u: u32 = std.bytes.load_u32_be(body, rpos)
+                    rpos += 4u64
+                    if flen_u == 0xFFFF_FFFFu32 {
+                        row.push("")
+                    } else {
+                        let flen: u64 = flen_u.to_u64()
+                        if rpos + flen > body.len { break }
+                        let fstr: str = (try std.text.from_utf8_slice(body[rpos..(rpos + flen)])).ok() ?? ""
+                        row.push(fstr)
+                        rpos += flen
+                    }
+                }
+                rows.push(move row)
+            }
+        } else if tag == 'Z' {
+            return true
+        }
+    }
+    false
+}
+
+fn pg_cli_exec(url: PgConnUrl, sql: str) -> PgCliResult needs { std.sys.Net } {
+    let srv_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: parse_ipv4_host(url.host) },
+        port: url.port,
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(srv_addr, .None)
+    let .Ok(fd) = fd_res else {
+        return PgCliResult {
+            ok: false,
+            err_msg: "could not connect to ${url.host}:${url.port} — is 'vein serve' running? (start with: vein serve --port ${url.port})",
+            err_code: "08006",
+            rows: [],
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let startup: std.bytes.Bytes = pg_cli_build_startup(url.user, "main")
+    if (try pg_cli_send_all(fd, startup.view_of())) is .Err(_) {
+        return PgCliResult {
+            ok: false,
+            err_msg: "connection closed during PG startup handshake",
+            err_code: "08006",
+            rows: [],
+        }
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let pos: u64 = 0u64
+    let init_rows: Vec<Vec<str>> = []
+    let err_msg: str = ""
+    let err_code: str = ""
+    let ready1_res: Result<bool, std.sys.IoError> = try pg_cli_read_until_ready(
+        fd, mut rx, mut pos, mut init_rows, mut err_msg, mut err_code,
+    )
+    let ready1: bool = ready1_res.ok() ?? false
+    if !ready1 || err_msg.len() > 0u64 {
+        return PgCliResult {
+            ok: false,
+            err_msg: if err_msg.len() > 0u64 { err_msg } else { "unexpected EOF during PG startup" },
+            err_code,
+            rows: [],
+        }
+    }
+
+    let qframe: std.bytes.Bytes = pg_cli_build_query(sql)
+    if (try pg_cli_send_all(fd, qframe.view_of())) is .Err(_) {
+        return PgCliResult { ok: false, err_msg: "failed to send query to vein server", err_code: "08006", rows: [] }
+    }
+
+    let out_rows: Vec<Vec<str>> = []
+    let ready2_res: Result<bool, std.sys.IoError> = try pg_cli_read_until_ready(
+        fd, mut rx, mut pos, mut out_rows, mut err_msg, mut err_code,
+    )
+    let ready2: bool = ready2_res.ok() ?? false
+
+    // Send Terminate ('X') cleanly
+    let term = std.bytes.Bytes.with_capacity(5u64)
+    term.push_byte('X')
+    term.push_u32_be(4u32)
+    let _ = try pg_cli_send_all(fd, term.view_of())
+
+    if !ready2 || err_msg.len() > 0u64 {
+        return PgCliResult {
+            ok: false,
+            err_msg: if err_msg.len() > 0u64 { err_msg } else { "unexpected EOF waiting for query response" },
+            err_code,
+            rows: out_rows,
+        }
+    }
+    PgCliResult { ok: true, err_msg: "", err_code: "", rows: out_rows }
+}
+
+@derive(std.Json)
+struct BranchActionJson {
+    pub name: str
+    pub parent: str
+    pub url: str
+}
+
+@derive(std.Json)
+struct BranchRowJson {
+    pub id: u64
+    pub name: str
+    pub parent_id: u64
+    pub fork_lsn: u64
+    pub rows: u64
+    pub pages_total: u64
+    pub pages_shared: u64
+    pub pages_cow_dirty: u64
+    pub url: str
+}
+
+fn pad_right_cli(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+fn print_branch_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("USAGE:\n")?
+    std.sys.Stdio.write_out("  vein branch create <name> [--from <parent>] [--url <url>] [--json]\n")?
+    std.sys.Stdio.write_out("  vein branch list [--url <url>] [--json]\n")?
+    std.sys.Stdio.write_out("  vein branch url <name> [--url <url>]\n")?
+    std.sys.Stdio.write_out("  vein branch env <name> [--url <url>]\n")?
+    std.sys.Stdio.write_out("  vein branch reset <name> [--from <parent>] [--url <url>] [--json]\n")?
+    std.sys.Stdio.write_out("  vein branch drop <name> [--if-exists] [--url <url>] [--json]\n")?
+}
+
+fn print_run_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("USAGE:\n")?
+    std.sys.Stdio.write_out("  vein run [--name <branch>] [--from <parent>] [--keep] [--url <url>] -- <command...>\n\n")?
+    std.sys.Stdio.write_out("Forks an instant CoW database branch from <parent> (default: main), runs <command>\n")?
+    std.sys.Stdio.write_out("with DATABASE_URL, VEIN=1, and VEIN_BRANCH set, and drops the branch on exit.\n")?
+}
+
+pub fn handle_branch_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        print_branch_usage()?
+        return 2u8
+    }
+    let sub: str = args[1u64].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        print_branch_usage()?
+        return 0u8
+    }
+
+    let flag_url: Option<str> = .None
+    let from_parent: str = "main"
+    let as_json: bool = false
+    let if_exists: bool = false
+    let positional: Vec<str> = []
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            print_branch_usage()?
+            return 0u8
+        } else if a == "--url" && i + 1u64 < args.len() {
+            flag_url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--url=") {
+            flag_url = .Some(a[6u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--from" && i + 1u64 < args.len() {
+            from_parent = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--from=") {
+            from_parent = a[7u64..a.len()].clone()
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--if-exists" {
+            if_exists = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("vein branch $sub: unknown option '$a'")
+            return 2u8
+        } else {
+            positional.push(a)
+            i += 1u64
+        }
+    }
+
+    let base_url: PgConnUrl = resolve_default_vein_url(flag_url)
+
+    if sub == "list" || sub == "ls" {
+        let res: PgCliResult = pg_cli_exec(base_url, "SHOW BRANCHES")
+        if !res.ok {
+            std.sys.Stdio.eprintln("vein branch list: ${res.err_msg}")
+            return 1u8
+        }
+        // Build id -> name map for parent display
+        let id_to_name: Map<u64, str> = Map.new()
+        for r in 0..res.rows.len() {
+            if res.rows[r].len() >= 2u64 {
+                let bid: u64 = (try std.num.parse_u64(res.rows[r][0u64])).ok() ?? 0u64
+                id_to_name.insert(bid, res.rows[r][1u64].clone())
+            }
+        }
+        if as_json {
+            let jrows: Vec<BranchRowJson> = Vec.with_capacity(res.rows.len())
+            for r in 0..res.rows.len() {
+                if res.rows[r].len() < 8u64 { continue }
+                let bid: u64 = (try std.num.parse_u64(res.rows[r][0u64])).ok() ?? 0u64
+                let bname: str = res.rows[r][1u64].clone()
+                let pid: u64 = (try std.num.parse_u64(res.rows[r][2u64])).ok() ?? 0u64
+                let flsn: u64 = (try std.num.parse_u64(res.rows[r][3u64])).ok() ?? 0u64
+                let rcnt: u64 = (try std.num.parse_u64(res.rows[r][4u64])).ok() ?? 0u64
+                let ptot: u64 = (try std.num.parse_u64(res.rows[r][5u64])).ok() ?? 0u64
+                let pshr: u64 = (try std.num.parse_u64(res.rows[r][6u64])).ok() ?? 0u64
+                let pdrt: u64 = (try std.num.parse_u64(res.rows[r][7u64])).ok() ?? 0u64
+                jrows.push(BranchRowJson {
+                    id: bid,
+                    name: bname.clone(),
+                    parent_id: pid,
+                    fork_lsn: flsn,
+                    rows: rcnt,
+                    pages_total: ptot,
+                    pages_shared: pshr,
+                    pages_cow_dirty: pdrt,
+                    url: format_branch_url(base_url, bname),
+                })
+            }
+            let enc: str = std.json.encode(jrows)
+            std.sys.Stdio.write_out("$enc\n")?
+            return 0u8
+        }
+        std.sys.Stdio.write_out("${pad_right_cli("NAME", 20u64)}  ${pad_right_cli("PARENT", 12u64)}  ${pad_right_cli("ROWS", 8u64)}  ${pad_right_cli("SHARED", 8u64)}  ${pad_right_cli("DIRTY", 8u64)}  URL\n")?
+        for r in 0..res.rows.len() {
+            if res.rows[r].len() < 8u64 { continue }
+            let bid: u64 = (try std.num.parse_u64(res.rows[r][0u64])).ok() ?? 0u64
+            let bname: str = res.rows[r][1u64].clone()
+            let pid: u64 = (try std.num.parse_u64(res.rows[r][2u64])).ok() ?? 0u64
+            let parent_nm: str = if bid == 0u64 {
+                "-"
+            } else {
+                let found_p: str = "$pid"
+                if id_to_name.get_view(pid) is .Some(pn) {
+                    found_p = pn.to_owned()
+                }
+                found_p
+            }
+            let rcnt_s: str = res.rows[r][4u64].clone()
+            let pshr_s: str = res.rows[r][6u64].clone()
+            let pdrt_s: str = res.rows[r][7u64].clone()
+            let burl: str = format_branch_url(base_url, bname)
+            std.sys.Stdio.write_out("${pad_right_cli(bname, 20u64)}  ${pad_right_cli(parent_nm, 12u64)}  ${pad_right_cli(rcnt_s, 8u64)}  ${pad_right_cli(pshr_s, 8u64)}  ${pad_right_cli(pdrt_s, 8u64)}  $burl\n")?
+        }
+        return 0u8
+    }
+
+    if positional.len() == 0u64 {
+        std.sys.Stdio.eprintln("vein branch $sub: missing <name> argument")
+        print_branch_usage()?
+        return 2u8
+    }
+    let name: str = positional[0u64].clone()
+    let branch_url: str = format_branch_url(base_url, name)
+
+    if sub == "url" {
+        std.sys.Stdio.write_out("$branch_url\n")?
+        return 0u8
+    }
+
+    if sub == "env" {
+        std.sys.Stdio.write_out("export DATABASE_URL=\"$branch_url\"\n")?
+        std.sys.Stdio.write_out("export VEIN=\"1\"\n")?
+        std.sys.Stdio.write_out("export VEIN_BRANCH=\"$name\"\n")?
+        return 0u8
+    }
+
+    if sub == "create" || sub == "fork" {
+        let qname: str = quote_pg_ident_cli(name)
+        let qparent: str = quote_pg_ident_cli(from_parent)
+        let sql: str = "CREATE DATABASE $qname TEMPLATE $qparent"
+        let res: PgCliResult = pg_cli_exec(base_url, sql)
+        if !res.ok {
+            std.sys.Stdio.eprintln("vein branch create: ${res.err_msg}")
+            return 1u8
+        }
+        if as_json {
+            let j: str = std.json.encode(BranchActionJson { name, parent: from_parent, url: branch_url })
+            std.sys.Stdio.write_out("$j\n")?
+        } else {
+            std.sys.Stdio.write_out("$branch_url\n")?
+        }
+        return 0u8
+    }
+
+    if sub == "reset" {
+        let qname: str = quote_pg_ident_cli(name)
+        let qparent: str = quote_pg_ident_cli(from_parent)
+        let r1: PgCliResult = pg_cli_exec(base_url, "DROP DATABASE IF EXISTS $qname WITH (FORCE)")
+        if !r1.ok {
+            std.sys.Stdio.eprintln("vein branch reset: ${r1.err_msg}")
+            return 1u8
+        }
+        let r2: PgCliResult = pg_cli_exec(base_url, "CREATE DATABASE $qname TEMPLATE $qparent")
+        if !r2.ok {
+            std.sys.Stdio.eprintln("vein branch reset: ${r2.err_msg}")
+            return 1u8
+        }
+        if as_json {
+            let j: str = std.json.encode(BranchActionJson { name, parent: from_parent, url: branch_url })
+            std.sys.Stdio.write_out("$j\n")?
+        } else {
+            std.sys.Stdio.write_out("$branch_url\n")?
+        }
+        return 0u8
+    }
+
+    if sub == "drop" || sub == "rm" || sub == "delete" {
+        let qname: str = quote_pg_ident_cli(name)
+        let sql: str = if if_exists {
+            "DROP DATABASE IF EXISTS $qname WITH (FORCE)"
+        } else {
+            "DROP DATABASE $qname WITH (FORCE)"
+        }
+        let res: PgCliResult = pg_cli_exec(base_url, sql)
+        if !res.ok {
+            std.sys.Stdio.eprintln("vein branch drop: ${res.err_msg}")
+            return 1u8
+        }
+        if as_json {
+            let j: str = std.json.encode(BranchActionJson { name, parent: "", url: "" })
+            std.sys.Stdio.write_out("$j\n")?
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("vein branch: unknown subcommand '$sub'")
+    print_branch_usage()?
+    2u8
+}
+
+pub fn handle_run_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let flag_url: Option<str> = .None
+    let from_parent: str = "main"
+    let branch_name: str = ""
+    let keep: bool = false
+    let child_args: Vec<str> = []
+
+    let i: u64 = 1u64
+    let in_cmd: bool = false
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if in_cmd {
+            child_args.push(a)
+            i += 1u64
+            continue
+        }
+        if a == "--" {
+            in_cmd = true
+            i += 1u64
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            print_run_usage()?
+            return 0u8
+        } else if a == "--url" && i + 1u64 < args.len() {
+            flag_url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("--url=") {
+            flag_url = .Some(a[6u64..a.len()].clone())
+            i += 1u64
+        } else if a == "--from" && i + 1u64 < args.len() {
+            from_parent = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--from=") {
+            from_parent = a[7u64..a.len()].clone()
+            i += 1u64
+        } else if a == "--name" && i + 1u64 < args.len() {
+            branch_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--name=") {
+            branch_name = a[7u64..a.len()].clone()
+            i += 1u64
+        } else if a == "--keep" {
+            keep = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("vein run: unknown option '$a' (put command flags after '--')")
+            return 2u8
+        } else {
+            in_cmd = true
+            child_args.push(a)
+            i += 1u64
+        }
+    }
+
+    if child_args.len() == 0u64 {
+        std.sys.Stdio.eprintln("vein run: missing command (usage: vein run -- <command...>)")
+        print_run_usage()?
+        return 2u8
+    }
+
+    if branch_name.len() == 0u64 {
+        let now_ns: u64 = std.sys.Clock.now()
+        let pid: u32 = std.sys.Process.pid()
+        branch_name = "vein_run_${pid}_${now_ns}"
+    }
+
+    let base_url: PgConnUrl = resolve_default_vein_url(flag_url)
+    let qname: str = quote_pg_ident_cli(branch_name)
+    let qparent: str = quote_pg_ident_cli(from_parent)
+    let create_res: PgCliResult = pg_cli_exec(base_url, "CREATE DATABASE $qname TEMPLATE $qparent")
+    if !create_res.ok {
+        std.sys.Stdio.eprintln("vein run: failed to fork branch '$branch_name': ${create_res.err_msg}")
+        return 1u8
+    }
+
+    let branch_url: str = format_branch_url(base_url, branch_name)
+    let env_args: Vec<str> = Vec.with_capacity(3u64 + child_args.len())
+    env_args.push("DATABASE_URL=$branch_url")
+    env_args.push("VEIN=1")
+    env_args.push("VEIN_BRANCH=$branch_name")
+    for k in 0..child_args.len() {
+        env_args.push(child_args[k].clone())
+    }
+
+    let cmd = std.sys.Command {
+        program: "env",
+        args: env_args,
+        cwd: "",
+        env: .None,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0u64,
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+
+    if !keep {
+        let _ = pg_cli_exec(base_url, "DROP DATABASE IF EXISTS $qname WITH (FORCE)")
+    }
+
+    match out_res {
+        .Ok(out) => match out.status {
+            .Code { code } => code,
+            .Signal { number } => 128u8 + number,
+            .Unknown => 1u8,
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("vein run: failed to launch '${child_args[0u64]}'")
+            127u8
+        }
+    }
+}

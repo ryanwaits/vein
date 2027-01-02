@@ -56,6 +56,8 @@ pub enum TokKind {
     VecIp,       // <#>
     AtAt,        // @@
     FatArrow,    // =>
+    Amp,         // &
+    Pipe,        // |
     Eof,
 }
 
@@ -403,6 +405,8 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { SqlError } {
             else if b == '?' { .Some(.Question) }
             else if b == '~' { .Some(.Tilde) }
             else if b == ':' { .Some(.Colon) }
+            else if b == '&' { .Some(.Amp) }
+            else if b == '|' { .Some(.Pipe) }
             else { .None }
 
         let .Some(sk) = kind_opt else {
@@ -586,6 +590,15 @@ fn p_expect_ident(mut p: Parser) -> str fails { SqlError } {
     fail syn_err("expected identifier")
 }
 
+fn p_parse_opt_schema_name(mut p: Parser) -> (Option<str>, str) fails { SqlError } {
+    let first: str = p_expect_ident(mut p)?
+    if p_eat_kind(mut p, .Dot) {
+        let second: str = p_expect_ident(mut p)?
+        return (.Some(first), second)
+    }
+    (.None, first)
+}
+
 fn p_parse_table_name(mut p: Parser) -> (str, str) fails { SqlError } {
     let first: str = p_expect_ident(mut p)?
     if p_eat_kind(mut p, .Dot) {
@@ -599,13 +612,14 @@ fn p_parse_table_name(mut p: Parser) -> (str, str) fails { SqlError } {
 // 4. Full PostgreSQL Type Grammar (`SqlType`)
 // ---------------------------------------------------------------------------
 
-fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
+pub fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
     let base: u32 = if name == "bool" || name == "boolean" { 16u32 }
         else if name == "bytea" { 17u32 }
         else if name == "int8" || name == "bigint" || name == "bigserial" { 20u32 }
         else if name == "int2" || name == "smallint" || name == "smallserial" { 21u32 }
         else if name == "int4" || name == "int" || name == "integer" || name == "serial" { 23u32 }
         else if name == "oid" || name == "regclass" { 26u32 }
+        else if name == "regtype" { 2206u32 }
         else if name == "regnamespace" { 4089u32 }
         else if name == "float8" || name == "double precision" || name == "real" || name == "float4" { 701u32 }
         else if name == "varchar" || name == "character varying" || name == "char" || name == "character" { 1043u32 }
@@ -628,6 +642,7 @@ fn resolve_sql_type_oid(name: str, is_array: bool) -> u32 {
     if base == 1184u32 { return 1185u32 }
     if base == 1186u32 { return 1187u32 }
     if base == 1700u32 { return 1231u32 }
+    if base == 2206u32 { return 2211u32 }
     if base == 2950u32 { return 2951u32 }
     if base == 3802u32 { return 3807u32 }
     1009u32
@@ -871,6 +886,8 @@ fn p_parse_expr_bp(mut p: Parser, mut arena: ExprArena, min_bp: u8) -> ExprId fa
             else if tk.kind == .BangTilde { .Some((.RegexNotMatch, 40u8)) }
             else if tk.kind == .BangTildeStar { .Some((.RegexNotIMatch, 40u8)) }
             else if tk.kind == .Concat { .Some((.Concat, 50u8)) }
+            else if tk.kind == .Pipe { .Some((.BitOr, 52u8)) }
+            else if tk.kind == .Amp { .Some((.BitAnd, 55u8)) }
             else if tk.kind == .Plus { .Some((.Add, 60u8)) }
             else if tk.kind == .Minus { .Some((.Sub, 60u8)) }
             else if tk.kind == .Star { .Some((.Mul, 70u8)) }
@@ -1257,6 +1274,10 @@ fn p_parse_prefix(mut p: Parser, mut arena: ExprArena) -> ExprId fails { SqlErro
 
 fn p_parse_select_items(mut p: Parser, mut arena: ExprArena) -> Vec<SelectItem> fails { SqlError } {
     let items: Vec<SelectItem> = []
+    // PostgreSQL allows empty target list (e.g. `EXISTS (SELECT FROM tbl WHERE ...)`)
+    if p_is_kw(p, "from") || p_is_kw(p, "where") || p_peek(p).kind == .RParen || p_peek(p).kind == .Semi || p_peek(p).kind == .Eof {
+        return items
+    }
     while true {
         if p_eat_kind(mut p, .Star) {
             items.push(SelectItem { is_star: true, star_table: .None, expr: .None, alias: .None })
@@ -2133,7 +2154,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         let _ = p_eat_kw(mut p, "temp") || p_eat_kw(mut p, "temporary") || p_eat_kw(mut p, "unlogged")
         let _ = p_eat_kw(mut p, "materialized")
         if p_eat_kw(mut p, "type") {
-            let (schema, name) = p_parse_table_name(mut p)?
+            let (schema, name) = p_parse_opt_schema_name(mut p)?
             let labels: Vec<str> = []
             if p_eat_kw(mut p, "as") && p_eat_kw(mut p, "enum") {
                 p_expect_kind(mut p, .LParen, "'(' in CREATE TYPE AS ENUM")?
@@ -2405,7 +2426,7 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
         if p_eat_kw(mut p, "type") {
             let if_exists: bool = p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "exists")
             if if_exists { p.pos += 2u64 }
-            let (schema, name) = p_parse_table_name(mut p)?
+            let (schema, name) = p_parse_opt_schema_name(mut p)?
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
             return .DropType { if_exists, schema, name }
         }
@@ -2480,9 +2501,11 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
     // ALTER SCHEMA / ALTER INDEX / ALTER TRIGGER / ALTER SEQUENCE / ALTER ROLE / ALTER DEFAULT PRIVILEGES / ALTER TABLE
     if p_eat_kw(mut p, "alter") {
         if p_eat_kw(mut p, "type") {
-            let (schema, name) = p_parse_table_name(mut p)?
+            let (schema, name) = p_parse_opt_schema_name(mut p)?
             let if_not_exists: bool = false
             let label: str = ""
+            let before_label: str = ""
+            let after_label: str = ""
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof {
                 if p_eat_kw(mut p, "add") && p_eat_kw(mut p, "value") {
                     if p_is_kw(p, "if") && p_is_kw_at(p, 1u64, "not") && p_is_kw_at(p, 2u64, "exists") {
@@ -2492,11 +2515,16 @@ fn p_parse_stmt(mut p: Parser, mut arena: ExprArena) -> Stmt fails { SqlError } 
                     if p_peek(p).kind == .StrLit {
                         label = decode_str_lit(p.sql, p_bump(mut p))
                     }
+                    if p_eat_kw(mut p, "before") && p_peek(p).kind == .StrLit {
+                        before_label = decode_str_lit(p.sql, p_bump(mut p))
+                    } else if p_eat_kw(mut p, "after") && p_peek(p).kind == .StrLit {
+                        after_label = decode_str_lit(p.sql, p_bump(mut p))
+                    }
                 } else {
                     p.pos += 1u64
                 }
             }
-            return .AlterTypeAddValue { schema, name, label, if_not_exists }
+            return .AlterTypeAddValue { schema, name, label, if_not_exists, before_label, after_label }
         }
         if p_eat_kw(mut p, "default") {
             while p_peek(p).kind != .Semi && p_peek(p).kind != .Eof { p.pos += 1u64 }
@@ -3296,10 +3324,14 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
                 jtbl = t
             }
             let (jalias, jcols) = p_parse_from_alias_and_cols(mut p)?
+            let using_cols: Vec<str> = []
             let on_expr: Option<ExprId> = if p_eat_kw(mut p, "on") {
                 .Some(p_parse_expr(mut p, mut arena)?)
             } else if p_eat_kw(mut p, "using") {
                 let ucols: Vec<str> = p_parse_ident_list_parens(mut p)?
+                for ui in 0..ucols.len() {
+                    using_cols.push(std.text.ascii_lower_str(ucols[ui]))
+                }
                 let left_tbl: Option<str> = if joins.len() == 0u64 {
                     match from_alias { .Some(a) => .Some(a.clone()), .None => match from_table { .Some(t) => .Some(t.clone()), .None => .None } }
                 } else {
@@ -3332,6 +3364,7 @@ fn p_parse_subquery_plan(mut p: Parser, mut arena: ExprArena) -> SubqueryPlan fa
                 with_ordinality: jwith_ord,
                 col_aliases: jcols,
                 subq_id: jsubq,
+                using_cols,
             })
         }
     }

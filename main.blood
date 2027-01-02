@@ -1,11 +1,13 @@
 namespace vein
 
-pub const VEIN_VERSION: str = "0.5.9-beta"
+pub const VEIN_VERSION: str = "0.6.0-beta"
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("vein $VEIN_VERSION — fast, zero-Docker PostgreSQL-wire database for local dev & CI\n\n")?
     std.sys.Stdio.write_out("USAGE:\n")?
     std.sys.Stdio.write_out("  vein serve [OPTIONS]\n")?
+    std.sys.Stdio.write_out("  vein branch <create|list|url|env|reset|drop> [OPTIONS]\n")?
+    std.sys.Stdio.write_out("  vein run [--name <branch>] [--from <parent>] [--keep] [--url <url>] -- <cmd...>\n")?
     std.sys.Stdio.write_out("  vein bench [--json] [--wal <path>] [--durable]\n")?
     std.sys.Stdio.write_out("  vein version\n\n")?
     std.sys.Stdio.write_out("SERVE OPTIONS:\n")?
@@ -25,7 +27,7 @@ fn parse_durability_str(v: str) -> DurabilityMode {
     .Sync
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let args: Vec<str> = std.os.args()
     if args.len() == 0u64 {
         print_usage()?
@@ -40,6 +42,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll
     if cmd == "-V" || cmd == "--version" || cmd == "version" {
         std.sys.Stdio.write_out("vein $VEIN_VERSION\n")?
         return 0u8
+    }
+    if cmd == "branch" {
+        return handle_branch_cmd(args)?
+    }
+    if cmd == "run" {
+        return handle_run_cmd(args)?
     }
 
     if cmd == "serve" {

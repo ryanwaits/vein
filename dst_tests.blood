@@ -1812,7 +1812,7 @@ test "m3: pg_catalog 5-way JOIN, regex ~ / !~ / ~* / !~*, array @>, schemas, ext
         assert query_result_cell_text(k_q[0u64], 0u64, 1u64) == "metrics"
         assert query_result_cell_text(k_q[0u64], 2u64, 0u64) == "public"
         assert query_result_cell_text(k_q[0u64], 2u64, 1u64) == "contracts"
-        assert query_result_cell_text(k_q[0u64], 4u64, 4u64) == "pending"
+        assert query_result_cell_text(k_q[0u64], 4u64, 4u64) == "'pending'"
 
         // 5. Built-in helpers: quote_ident, to_regclass, col_description, pg_get_serial_sequence, current_schema
         let h_q: Vec<QueryResult> = sql_exec(
@@ -2774,5 +2774,95 @@ test "m5p4: pure-Blood pgvector (<->, <=>, <#>, dims, norm, mismatch 22000) & fu
         )?
         assert fts_pref[0u64].rows.len() == 1u64
         assert query_result_cell_text(fts_pref[0u64], 0u64, 0u64) == "2"
+    }
+}
+
+test "m6: first-class ENUMs, CoW branch isolation, WAL+checkpoint recovery & 22P02 enforcement" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let wal_path: str = "m6_enums.wal"
+        {
+            let eng: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng) }
+            let s: SessionState = session_new()
+
+            let _ = sql_exec(mut eng, mut s, "CREATE TYPE user_role AS ENUM ('admin', 'member')")?
+            let _ = sql_exec(mut eng, mut s, "ALTER TYPE user_role ADD VALUE 'owner' BEFORE 'admin'")?
+            let _ = sql_exec(mut eng, mut s, "ALTER TYPE user_role ADD VALUE 'guest' AFTER 'member'")?
+            let _ = sql_exec(mut eng, mut s, "ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'admin'")?
+            let _ = sql_exec(mut eng, mut s, "CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL, role user_role NOT NULL DEFAULT 'member', tags user_role[])")?
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO users (email, role, tags) VALUES ('a@ex.com', 'admin', ARRAY['owner','admin']::user_role[])")?
+
+            // Fork branch and add a branch-only enum label — must stay isolated from main!
+            let _ = sql_exec(mut eng, mut s, "CREATE DATABASE feat_enum TEMPLATE main")?
+            let _ = sql_exec(mut eng, mut s, "USE BRANCH feat_enum")?
+            let _ = sql_exec(mut eng, mut s, "ALTER TYPE user_role ADD VALUE 'auditor'")?
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO users (email, role) VALUES ('b@ex.com', 'auditor')")?
+
+            // Verify branch stats report real dyn_store rows and CoW pages!
+            let blist: Vec<BranchInfo> = engine_list_branches(eng)
+            assert blist.len() == 2u64
+            let saw_main_rows: bool = false
+            let saw_feat_rows: bool = false
+            for i in 0..blist.len() {
+                if blist[i].name == "main" {
+                    assert blist[i].row_count == 1u64
+                    saw_main_rows = true
+                }
+                if blist[i].name == "feat_enum" {
+                    assert blist[i].row_count == 2u64
+                    saw_feat_rows = true
+                }
+            }
+            assert saw_main_rows && saw_feat_rows
+
+            // Main must still reject 'auditor' with 22P02
+            let _ = sql_exec(mut eng, mut s, "USE BRANCH main")?
+            let main_err: str = try {
+                let _ = sql_exec(mut eng, mut s, "INSERT INTO users (email, role) VALUES ('c@ex.com', 'auditor')")?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert main_err == "22P02"
+
+            // Checkpoint SNAP_VERSION=4 + post-checkpoint enum WAL mutation
+            let _ = sql_exec(mut eng, mut s, "CHECKPOINT")?
+            let _ = sql_exec(mut eng, mut s, "ALTER TYPE user_role ADD VALUE 'viewer'")?
+            let _ = sql_exec(mut eng, mut s, "INSERT INTO users (email, role) VALUES ('d@ex.com', 'viewer')")?
+        }
+
+        // Reopen from checkpoint (SNAP_VERSION=4) + post-checkpoint WAL and verify full parity!
+        {
+            let eng2: VeinEngine = engine_open(wal_path, true)?
+            defer { let _ = try engine_close(move eng2) }
+            let s2: SessionState = session_new()
+
+            let labels_q: Vec<QueryResult> = sql_exec(
+                mut eng2, mut s2,
+                "SELECT e.enumlabel FROM pg_catalog.pg_enum e JOIN pg_catalog.pg_type t ON e.enumtypid = t.oid WHERE t.typname = 'user_role' ORDER BY e.enumsortorder",
+            )?
+            assert labels_q[0u64].rows.len() == 5u64
+            assert query_result_cell_text(labels_q[0u64], 0u64, 0u64) == "owner"
+            assert query_result_cell_text(labels_q[0u64], 1u64, 0u64) == "admin"
+            assert query_result_cell_text(labels_q[0u64], 2u64, 0u64) == "member"
+            assert query_result_cell_text(labels_q[0u64], 3u64, 0u64) == "guest"
+            assert query_result_cell_text(labels_q[0u64], 4u64, 0u64) == "viewer"
+
+            // Post-recovery 22P02 enforcement still active on main
+            let rec_err: str = try {
+                let _ = sql_exec(mut eng2, mut s2, "INSERT INTO users (email, role) VALUES ('x@ex.com', 'invalid_label')")?
+                ""
+            } catch {
+                SqlError { sqlstate, .. } => sqlstate,
+                _ => ?,
+            }
+            assert rec_err == "22P02"
+
+            // Branch enum isolation survived checkpoint recovery!
+            let _ = sql_exec(mut eng2, mut s2, "USE BRANCH feat_enum")?
+            let feat_q: Vec<QueryResult> = sql_exec(mut eng2, mut s2, "SELECT count(*) FROM users WHERE role = 'auditor'")?
+            assert query_result_cell_text(feat_q[0u64], 0u64, 0u64) == "1"
+        }
     }
 }
