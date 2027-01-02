@@ -136,13 +136,14 @@ Your `main` database stays untouched, and parallel workers or coding agents neve
 
 ## Measured Benchmarks (vs. Native PostgreSQL 18)
 
-Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-migration production schema (89 tables, 909 columns, 6 triggers, verified 0-diff against Postgres 18):
+Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 252-migration production schema (89 tables, 912 columns, 6 triggers):
 
-| Workload | PostgreSQL 18 | `vein 0.5.8-beta` | Speedup |
+| Workload | PostgreSQL 18 | `vein 0.6.0-beta` | Speedup |
 |---|---|---|---|
-| **247-file migration chain** (89 tables, 6 triggers) | 844 ms | **271 ms** (`batch`) / **318 ms** (`sync`) | **2.6× – 3.1× faster** |
-| **16× `CREATE DATABASE ... TEMPLATE main`** (89 tables, full `fsync`) | 4,308 ms (269 ms/fork) | **68.4 ms** (4.27 ms/fork) | **63× faster** |
-| **16× Fork + `DROP DATABASE ... WITH (FORCE)`** | 6,176 ms | **150.0 ms** | **41× faster** |
+| **252-file migration chain** (89 tables, 912 cols, 6 triggers) | 802 ms | **305 ms** (`batch`) / **351 ms** (`sync`) | **2.3× – 2.6× faster** |
+| **16× `CREATE DATABASE ... TEMPLATE main`** (`--memory`) | 3,600 ms (225 ms/fork) | **1.1 ms** (0.07 ms/fork) | **~3,200× faster** |
+| **16× `CREATE DATABASE ... TEMPLATE main`** (`sync`, full `fsync`) | 3,600 ms (225 ms/fork) | **68.7 ms** (4.29 ms/fork) | **52× faster** |
+| **16× Fork + `DROP DATABASE ... WITH (FORCE)`** (`sync`, full `fsync`) | 5,501 ms | **132.7 ms** (**2.0 ms** in `--memory`) | **41× faster** (`sync`) |
 | **Binary footprint** | Full PG server install / Docker image | **2.4 MB** single binary | Zero dependencies |
 | **Full 12-package monorepo suite** (252 migrations, 12 parallel CoW DBs) | Docker Postgres + serial/heavy setup | **12/12 packages pass (0 fail)** | Zero Docker (`10` PG `EXPLAIN` planner-text tests gated via `isVein()`) |
 

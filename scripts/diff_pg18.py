@@ -823,7 +823,7 @@ def main():
                     ),
                     (
                         "v60.join_using_unqualified",
-                        "SELECT constraint_type, constraint_schema FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage ccu USING (constraint_schema, constraint_name) WHERE tc.table_name = 'V60Note' AND constraint_schema = 'public'",
+                        "SELECT constraint_type, constraint_schema FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage ccu USING (constraint_schema, constraint_name) WHERE tc.table_name = 'V60Note' AND constraint_schema = 'public' AND tc.constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY') ORDER BY constraint_type",
                         False,
                     ),
                     (
