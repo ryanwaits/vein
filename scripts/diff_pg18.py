@@ -607,6 +607,163 @@ def main():
                 failed += 1
                 print(f"  ✗ v58.unique_using_index: {e}", file=sys.stderr)
 
+            # v0.5.9 River OSS dogfooding parity cases
+            v59_cases = [
+                (
+                    "v59.case_bool_oid",
+                    "SELECT CASE WHEN to_regclass('v58_u') IS NULL THEN false ELSE true END, CASE WHEN to_regclass('no_such_tbl') IS NULL THEN false ELSE true END",
+                    False,
+                    None,
+                ),
+                (
+                    "v59.target_srf_unnest_and_series",
+                    "SELECT unnest(ARRAY[10, 20, 30]::bigint[]), generate_series(1, 3)",
+                    False,
+                    None,
+                ),
+                (
+                    "v59.string_to_array",
+                    "SELECT string_to_array('a,b,,d', ','), string_to_array('', ','), string_to_array('x,NULL,y', ',', 'NULL')",
+                    False,
+                    None,
+                ),
+                (
+                    "v59.array_slicing",
+                    "SELECT (ARRAY['a','b','c','d'])[2:3], (ARRAY['a','b','c','d'])[2:], (ARRAY['a','b','c','d'])[:2], (ARRAY['a','b','c','d'])[5:]",
+                    False,
+                    None,
+                ),
+                (
+                    "v59.array_null_elem_unnest",
+                    "SELECT unnest('{foo,NULL,bar}'::text[])",
+                    False,
+                    None,
+                ),
+            ]
+            for name, sql, exp_err, params in v59_cases:
+                try:
+                    msg = run_case(cpg, cv, name, sql, expect_error=exp_err, params=params)
+                    passed += 1
+                    print(f"  ✓ {name}: {msg}")
+                except Exception as e:
+                    failed += 1
+                    print(f"  ✗ {name}: {e}", file=sys.stderr)
+
+            # Schema-qualified DROP FUNCTION, INSERT...SELECT unnest RETURNING, empty-table 42703,
+            # search_path + nextval(::regclass), ON CONFLICT WHERE, and CTE pg_notify
+            try:
+                river_ddl = [
+                    "CREATE SCHEMA v59_sch",
+                    "CREATE FUNCTION v59_sch.v59_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$",
+                    "DROP FUNCTION v59_sch.v59_fn",
+                    "CREATE TABLE v59_sch.mig (id bigserial PRIMARY KEY, version bigint NOT NULL, ukey text)",
+                    "CREATE UNIQUE INDEX v59_mig_ukey ON v59_sch.mig (ukey) WHERE ukey IS NOT NULL",
+                    "CREATE TABLE v59_sch.empty_t (id int PRIMARY KEY)",
+                ]
+                for cur in (cpg, cv):
+                    for st in river_ddl:
+                        cur.execute(st)
+
+                msg_ins = run_case(
+                    cpg, cv, "v59.insert_select_unnest_returning",
+                    "INSERT INTO v59_sch.mig (version) SELECT unnest(%s::bigint[]) RETURNING id, version",
+                    params=([1, 2, 3],),
+                )
+                msg_empty = run_case(
+                    cpg, cv, "v59.empty_table_undef_col_42703",
+                    "SELECT nonexistent_col FROM v59_sch.empty_t",
+                    expect_error=True,
+                )
+                for cur in (cpg, cv):
+                    cur.execute("SET search_path TO 'v59_sch'")
+                msg_sp = run_case(
+                    cpg, cv, "v59.search_path_select_and_regclass_nextval",
+                    "INSERT INTO mig (id, version, ukey) SELECT coalesce(nullif(0, 0), nextval('\"v59_sch\".mig_id_seq'::regclass)), 4, 'k1' ON CONFLICT (ukey) WHERE ukey IS NOT NULL DO NOTHING RETURNING id, version, ukey",
+                )
+                msg_conf = run_case(
+                    cpg, cv, "v59.on_conflict_partial_where",
+                    "INSERT INTO mig (version, ukey) VALUES (5, 'k1') ON CONFLICT (ukey) WHERE ukey IS NOT NULL DO NOTHING RETURNING version",
+                )
+                msg_notify = run_case(
+                    cpg, cv, "v59.cte_relational_pg_notify",
+                    "WITH t AS (SELECT unnest(ARRAY['ch1', 'ch2']) AS ch, unnest(ARRAY['p1', 'p2']) AS pay) SELECT pg_notify(ch, pay) FROM t",
+                )
+                for cur in (cpg, cv):
+                    cur.execute("SET search_path TO public")
+                passed += 5
+                print(f"  ✓ v59.insert_select_unnest_returning: {msg_ins}")
+                print(f"  ✓ v59.empty_table_undef_col_42703: {msg_empty}")
+                print(f"  ✓ v59.search_path_select_and_regclass_nextval: {msg_sp}")
+                print(f"  ✓ v59.on_conflict_partial_where: {msg_conf}")
+                print(f"  ✓ v59.cte_relational_pg_notify: {msg_notify}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v59.river_workflow: {e}", file=sys.stderr)
+
+            # v0.5.9 Kysely + SQLAlchemy/Alembic dogfooding parity cases
+            try:
+                kysely_ddl = [
+                    "CREATE TABLE v59_owners (id int PRIMARY KEY, name text NOT NULL, manager_id int)",
+                    "CREATE TABLE v59_pets (id int PRIMARY KEY, owner_id int NOT NULL REFERENCES v59_owners(id), name text NOT NULL, CONSTRAINT v59_pets_name_u UNIQUE (name) DEFERRABLE INITIALLY DEFERRED)",
+                    "INSERT INTO v59_owners VALUES (1, 'Alice', NULL), (2, 'Bob', 1), (3, 'Carol', 1)",
+                    "INSERT INTO v59_pets VALUES (10, 1, 'Zoe'), (11, 1, 'Ace'), (12, 2, 'Max')",
+                    "CREATE MATERIALIZED VIEW v59_mv AS SELECT id, name FROM v59_owners WHERE id <= 2",
+                    "DROP MATERIALIZED VIEW IF EXISTS v59_mv",
+                ]
+                for cur in (cpg, cv):
+                    for st in kysely_ddl:
+                        cur.execute(st)
+
+                extra_cases = [
+                    (
+                        "v59.between_symmetric",
+                        "SELECT id FROM v59_owners WHERE id BETWEEN SYMMETRIC 3 AND 2 ORDER BY id",
+                    ),
+                    (
+                        "v59.fetch_next_rows_only",
+                        "SELECT name FROM v59_owners ORDER BY name OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY",
+                    ),
+                    (
+                        "v59.to_json_whole_row",
+                        "SELECT o.name, to_json(p) FROM v59_owners o JOIN v59_pets p ON p.owner_id = o.id WHERE p.id = 12",
+                    ),
+                    (
+                        "v59.json_agg_whole_row_order_by",
+                        "SELECT o.name, json_agg(p ORDER BY p.name ASC) FROM v59_owners o JOIN v59_pets p ON p.owner_id = o.id GROUP BY o.name ORDER BY o.name",
+                    ),
+                    (
+                        "v59.self_join_aliased_and_unaliased",
+                        "SELECT v59_owners.name, mgr.name FROM v59_owners LEFT JOIN v59_owners AS mgr ON v59_owners.manager_id = mgr.id ORDER BY v59_owners.id",
+                    ),
+                    (
+                        "v59.set_config_and_relational_advisory_lock",
+                        "WITH cfg AS (SELECT set_config('application_name', 'vein_test', false) AS v) SELECT v, pg_try_advisory_lock(987654321), pg_advisory_unlock(987654321) FROM cfg",
+                    ),
+                    (
+                        "v59.from_srf_unnest_and_generate_subscripts",
+                        "SELECT id, unnest(ARRAY[name, name || '!']) AS n, generate_subscripts(ARRAY[name, name || '!'], 1) AS ord FROM v59_owners WHERE id <= 2 ORDER BY id, ord",
+                    ),
+                    (
+                        "v59.pg_catalog_type_and_attr_cols",
+                        "SELECT typname, typdelim, typcollation FROM pg_catalog.pg_type WHERE typname = 'int8'",
+                    ),
+                    (
+                        "v59.pg_catalog_self_join_namespace",
+                        "SELECT c.relname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace AS nsp_ref ON nsp_ref.oid = 0 JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = c.relnamespace WHERE c.relname = 'v59_owners'",
+                    ),
+                    (
+                        "v59.pg_catalog_tablespace_and_access_method",
+                        "SELECT current_setting('default_table_access_method'), (SELECT spcname FROM pg_catalog.pg_tablespace WHERE spcname = 'pg_default')",
+                    ),
+                ]
+                for name, sql in extra_cases:
+                    msg = run_case(cpg, cv, name, sql)
+                    passed += 1
+                    print(f"  ✓ {name}: {msg}")
+            except Exception as e:
+                failed += 1
+                print(f"  ✗ v59.kysely_sqlalchemy: {e}", file=sys.stderr)
+
         print(f"\n=== PG 18 DIFFERENTIAL PARITY SUMMARY: {passed}/{passed + failed} PASSED (0-diff vs PostgreSQL 18) ===")
     finally:
         srv.terminate()

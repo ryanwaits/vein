@@ -593,6 +593,10 @@ pub fn is_pg_catalog_table_name(tbl: str) -> bool {
         || lo == "pg_description"
         || lo == "pg_database"
         || lo == "pg_settings"
+        || lo == "pg_sequence"
+        || lo == "pg_collation"
+        || lo == "pg_opclass"
+        || lo == "pg_tablespace"
 }
 
 pub fn is_info_schema_table_name(tbl: str) -> bool {
@@ -966,6 +970,8 @@ pub fn build_pg_catalog_scratch(
                 vcol(8u16, "relispartition", 16u32),
                 vcol(9u16, "relowner", 26u32),
                 vcol(10u16, "relam", 26u32),
+                vcol(11u16, "reloptions", 1009u32),
+                vcol(12u16, "reltablespace", 26u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -983,6 +989,8 @@ pub fn build_pg_catalog_scratch(
                         .Bool(false),
                         .Int(10i64),
                         .Int(2i64),
+                        .Null,
+                        .Int(0i64),
                     ])
                     for ix in 0..sch.indexes.len() {
                         let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
@@ -997,6 +1005,8 @@ pub fn build_pg_catalog_scratch(
                             .Bool(false),
                             .Int(10i64),
                             .Int(403i64),
+                            .Null,
+                            .Int(0i64),
                         ])
                     }
                 }
@@ -1067,6 +1077,7 @@ pub fn build_pg_catalog_scratch(
                 vcol(8u16, "atttypmod", 23u32),
                 vcol(9u16, "attidentity", 25u32),
                 vcol(10u16, "attgenerated", 25u32),
+                vcol(11u16, "attcollation", 26u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1085,6 +1096,7 @@ pub fn build_pg_catalog_scratch(
                             .Int(-1i64),
                             .Text(if col.identity_seq.len() > 0u64 { "a" } else { "" }),
                             .Text(if col.generated_expr.len() > 0u64 { "s" } else { "" }),
+                            .Int(0i64),
                         ])
                     }
                 }
@@ -1126,6 +1138,18 @@ pub fn build_pg_catalog_scratch(
                 vcol(7u16, "typarray", 26u32),
                 vcol(8u16, "typelem", 26u32),
                 vcol(9u16, "typbasetype", 26u32),
+                vcol(10u16, "typdelim", 25u32),
+                vcol(11u16, "typrelid", 26u32),
+                vcol(12u16, "typnotnull", 16u32),
+                vcol(13u16, "typndims", 23u32),
+                vcol(14u16, "typtypmod", 23u32),
+                vcol(15u16, "typdefault", 25u32),
+                vcol(16u16, "typinput", 25u32),
+                vcol(17u16, "typoutput", 25u32),
+                vcol(18u16, "typowner", 26u32),
+                vcol(19u16, "typbyval", 16u32),
+                vcol(20u16, "typisdefined", 16u32),
+                vcol(21u16, "typcollation", 26u32),
             ])
             if populate_rows {
                 let trows = pg_type_catalog_rows()
@@ -1140,6 +1164,18 @@ pub fn build_pg_catalog_scratch(
                         .Text(tcat.clone()),
                         .Int(tarr),
                         .Int(telem),
+                        .Int(0i64),
+                        .Text(","),
+                        .Int(0i64),
+                        .Bool(false),
+                        .Int(0i64),
+                        .Int(-1i64),
+                        .Null,
+                        .Text("${nm}in"),
+                        .Text("${nm}out"),
+                        .Int(10i64),
+                        .Bool(tlen > 0i64),
+                        .Bool(true),
                         .Int(0i64),
                     ])
                 }
@@ -1265,6 +1301,11 @@ pub fn build_pg_catalog_scratch(
                 vcol(9u16, "indisready", 16u32),
                 vcol(10u16, "indislive", 16u32),
                 vcol(11u16, "indisexclusion", 16u32),
+                vcol(12u16, "indnkeyatts", 21u32),
+                vcol(13u16, "indnullsnotdistinct", 16u32),
+                vcol(14u16, "indoption", 25u32),
+                vcol(15u16, "indclass", 25u32),
+                vcol(16u16, "indexprs", 25u32),
             ])
             if populate_rows {
                 for t in 0..utables_len {
@@ -1273,6 +1314,9 @@ pub fn build_pg_catalog_scratch(
                     for ix in 0..sch.indexes.len() {
                         let idf: DynIndexDef = sch.indexes[ix]
                         let idx_oid: i64 = 100000i64 + ts.table_oid.to_i64() * 100i64 + ix.to_i64()
+                        let zeros: Vec<str> = Vec.with_capacity(idf.col_attnums.len())
+                        for _ in 0..idf.col_attnums.len() { zeros.push("0") }
+                        let zero_vec: str = std.text.join(zeros, " ")
                         vrow_push(mut scratch, mut sref, toid, [
                             .Int(idx_oid),
                             .Int(ts.table_oid.to_i64()),
@@ -1285,6 +1329,11 @@ pub fn build_pg_catalog_scratch(
                             .Bool(true),
                             .Bool(true),
                             .Bool(false),
+                            .Int(idf.col_attnums.len().to_i64()),
+                            .Bool(false),
+                            .Text(zero_vec.clone()),
+                            .Text(zero_vec),
+                            .Null,
                         ])
                     }
                 }
@@ -1506,6 +1555,41 @@ pub fn build_pg_catalog_scratch(
                 vcol(3u16, "enumsortorder", 700u32),
                 vcol(4u16, "enumlabel", 25u32),
             ])
+        } else if tname == "pg_sequence" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2224u32, "pg_sequence", [
+                vcol(1u16, "seqrelid", 26u32),
+                vcol(2u16, "seqtypid", 26u32),
+                vcol(3u16, "seqstart", 20u32),
+                vcol(4u16, "seqincrement", 20u32),
+                vcol(5u16, "seqmax", 20u32),
+                vcol(6u16, "seqmin", 20u32),
+                vcol(7u16, "seqcache", 20u32),
+                vcol(8u16, "seqcycle", 16u32),
+            ])
+        } else if tname == "pg_collation" {
+            let _ = register_virtual_table(mut scratch, mut sref, 3456u32, "pg_collation", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "collname", 25u32),
+                vcol(3u16, "collnamespace", 26u32),
+            ])
+        } else if tname == "pg_opclass" {
+            let _ = register_virtual_table(mut scratch, mut sref, 2616u32, "pg_opclass", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "opcmethod", 26u32),
+                vcol(3u16, "opcname", 25u32),
+                vcol(4u16, "opcnamespace", 26u32),
+                vcol(5u16, "opcdefault", 16u32),
+            ])
+        } else if tname == "pg_tablespace" {
+            let toid: u32 = register_virtual_table(mut scratch, mut sref, 1213u32, "pg_tablespace", [
+                vcol(1u16, "oid", 26u32),
+                vcol(2u16, "spcname", 25u32),
+                vcol(3u16, "spcowner", 26u32),
+            ])
+            if populate_rows {
+                vrow_push(mut scratch, mut sref, toid, [.Int(1663i64), .Text("pg_default"), .Int(10i64)])
+                vrow_push(mut scratch, mut sref, toid, [.Int(1664i64), .Text("pg_global"), .Int(10i64)])
+            }
         } else if tname == "pg_tables" {
             let toid: u32 = register_virtual_table(mut scratch, mut sref, 12113u32, "pg_tables", [
                 vcol(1u16, "schemaname", 25u32),

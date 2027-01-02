@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **Vein is early beta (`v0.5.8-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
+> **Vein is early beta (`v0.5.9-beta`) — built for local dev, parallel CI, and AI agent sandboxes, not production.**
 > CLI flags and WAL format may change before `1.0`. Targets [Blood](https://blood-lang.org) `v0.0.28`.
 
 **`vein`** is a 2.1 MB standalone PostgreSQL-wire database written in [Blood](https://blood-lang.org). Point your existing Postgres driver, ORM, or test suite at it — no Docker, no mocks, no code changes — and fork isolated copies of your migrated database in under a millisecond.
@@ -130,7 +130,7 @@ Measured on Apple Silicon over persistent TCP (`127.0.0.1`) using a real 247-mig
 
 ## Honest Status: What Vein Is — and Isn't Yet
 
-Vein is currently **v0.5.8-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
+Vein is currently **v0.5.9-beta** — built and tested for **local development, CI test runners, and AI agent sandboxes**. It is **not** intended for production workloads.
 
 | Capability | Status | Notes |
 |---|---|---|
@@ -173,7 +173,7 @@ Vein is written from scratch in [Blood](https://blood-lang.org) (`v0.0.28`) with
 - **Non-Blocking PG Wire v3 Reactor (`pgwire.blood`):** Single-owner non-blocking `Poll` event loop with `TimerHeap` for `lock_timeout` / `statement_timeout`, transactional `LISTEN`/`NOTIFY`, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), and streaming `CopyIn` (`COPY ... FROM STDIN`).
 - **Verification (`dst_tests.blood`, `scripts/diff_pg18.py`):**
   - **29 guarded Blood tests** including deterministic simulation (`SimFs` 512-byte torn-write power-loss sweeps across multi-branch workloads, `SimNet` reactor lock/deadlock/timeout simulation) and SQL lexer/parser fuzzing.
-  - **90/90 live differential oracle** (`scripts/diff_pg18.py`) asserting 0-diff results and SQLSTATEs against native PostgreSQL 18 on every release.
+  - **110/110 live differential oracle** (`scripts/diff_pg18.py`) asserting 0-diff results and SQLSTATEs against native PostgreSQL 18 on every push and PR.
 
 ---
 
@@ -207,7 +207,7 @@ blood check --all-errors   # Type-check & verify zero-unsafe invariants
 blood test --guard         # Run all 29 guarded tests (DST crash sweeps, fuzzers, SQL/vector/FTS parity)
 blood build -o ./vein      # Compile ~2.1 MB native release binary
 
-# Run the live differential parity oracle against native PostgreSQL 18 (90/90 0-diff)
+# Run the live differential parity oracle against native PostgreSQL 18 (110/110 0-diff)
 uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 ```
 
@@ -215,6 +215,6 @@ uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py
 
 ## Where Vein Is Headed
 
-1. **v0.5 Beta (Now):** Zero-Docker, ~2.1 MB prebuilt native binaries (`darwin-arm64` & `linux-x86_64`), Homebrew tap (`brew install ryanwaits/tap/vein`), composite GitHub Action (`uses: ryanwaits/vein@main`), sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, pure-Blood `pgvector` & FTS, schema role ACLs, and **90/90** 0-diff differential parity against PostgreSQL 18.
-2. **Next:** `linux-arm64` release builds, `COPY ... TO STDOUT`, and dogfooding against broader OSS suites (`drizzle-orm`, `riverqueue/river`, FastAPI + SQLAlchemy/Alembic).
+1. **v0.5 Beta (Now):** Zero-Docker, ~2.1 MB prebuilt native binaries (`darwin-arm64`, `linux-x86_64`, & `linux-arm64`), Homebrew tap (`brew install ryanwaits/tap/vein`), composite GitHub Action (`uses: ryanwaits/vein@main`), sub-millisecond (`--memory`) / 4 ms (`sync`) Copy-on-Write branching, drop-in TypeScript/Python/Go test helpers, pure-Blood `pgvector` & FTS, schema role ACLs, and **110/110** 0-diff differential parity against PostgreSQL 18 — dogfooded across `secondlayer` (12/12 packages), `kysely` (743 PG tests), `riverqueue/river`, and SQLAlchemy 2.0 / Alembic.
+2. **Next:** `COPY ... TO STDOUT`, `MERGE INTO`, and continued OSS compatibility hardening (`drizzle-orm`, broader `river` worker tests).
 3. **Long-Term:** The default instant-branching Postgres runtime for parallel CI pipelines and AI coding agent sandboxes.

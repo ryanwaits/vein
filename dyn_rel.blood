@@ -684,7 +684,7 @@ fn resolve_col_in_bindings_vt(
         .Some(tq) => {
             let lo_t: str = std.text.ascii_lower_str(tq)
             for i in 0..bindings.len {
-                if bindings[i].alias == lo_t || bindings[i].table_name == lo_t {
+                if bindings[i].alias == lo_t {
                     if bindings[i].virtual_idx is .Some(vidx) {
                         let vi: u64 = vidx.to_u64()
                         if vi >= vtables.len { continue }
@@ -872,8 +872,18 @@ fn eval_expr_ctx_vt(
                 if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
                     tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
                 }
-                if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
+                if dyn_store_find_table_path(ds, vis_ref, sch_q, tbl_q, ctx.current_schema) is .Some(toid) {
                     return .Int(toid.to_i64())
+                }
+                let seq_try1: str = "$sch_q.$tbl_q"
+                if dyn_store_seq_get(ds, vis_ref, seq_try1).is_some() {
+                    return .Text(dyn_seq_key(seq_try1))
+                }
+                if dot_opt.is_none() && ctx.current_schema != "public" {
+                    let seq_try2: str = "public.$tbl_q"
+                    if dyn_store_seq_get(ds, vis_ref, seq_try2).is_some() {
+                        return .Text(dyn_seq_key(seq_try2))
+                    }
                 }
                 // Also resolve user index OIDs (matching pg_class / pg_index.indexrelid)
                 let lo_t_rc: str = std.text.ascii_lower_str(tbl_q)
@@ -889,6 +899,13 @@ fn eval_expr_ctx_vt(
                         }
                     }
                 }
+                if lo_t_rc == "pg_class" { return .Int(1259i64) }
+                if lo_t_rc == "pg_constraint" { return .Int(2606i64) }
+                if lo_t_rc == "pg_index" { return .Int(2610i64) }
+                if lo_t_rc == "pg_attribute" { return .Int(1249i64) }
+                if lo_t_rc == "pg_type" { return .Int(1247i64) }
+                if lo_t_rc == "pg_namespace" { return .Int(2615i64) }
+                if lo_t_rc == "pg_trigger" { return .Int(2620i64) }
                 if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
                     if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
                         let lo_t: str = std.text.ascii_lower_str(tbl_q)
@@ -1247,6 +1264,42 @@ fn eval_expr_ctx_vt(
                 _ => .Null,
             }
         }
+        .ArraySlice { expr, lower, upper } => {
+            let av: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            if av is .Null { return .Null }
+            let xs: Vec<DynVal> = match av {
+                .Array(v) => v,
+                other => parse_pg_array_vals(dyn_val_to_cell(other).text, 0u32),
+            }
+            let n: i64 = xs.len().to_i64()
+            let lo: i64 = match lower {
+                .Some(le) => {
+                    let lv: DynVal = eval_expr_ctx_vt(arena, le, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if lv is .Null { return .Null }
+                    dyn_val_as_i64(lv) ?? 1i64
+                }
+                .None => 1i64,
+            }
+            let hi: i64 = match upper {
+                .Some(ue) => {
+                    let uv: DynVal = eval_expr_ctx_vt(arena, ue, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if uv is .Null { return .Null }
+                    dyn_val_as_i64(uv) ?? n
+                }
+                .None => n,
+            }
+            let eff_lo: i64 = if lo < 1i64 { 1i64 } else { lo }
+            let eff_hi: i64 = if hi > n { n } else { hi }
+            let out: Vec<DynVal> = []
+            if eff_lo <= eff_hi {
+                let cur: i64 = eff_lo
+                while cur <= eff_hi {
+                    out.push(dyn_val_clone(xs[(cur - 1i64).to_u64()]))
+                    cur += 1i64
+                }
+            }
+            .Array(move out)
+        }
         .IntervalLit { spec } => .Int(sql_parse_interval_us(spec)?),
         .AtTimeZone { expr, tz } => {
             let v: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -1259,11 +1312,16 @@ fn eval_expr_ctx_vt(
                 .None => .Null,
             }
         }
-        .Between { expr, low, high, negated } => {
+        .Between { expr, low, high, negated, symmetric } => {
             let v: DynVal = eval_expr_ctx_vt(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
             let lo: DynVal = eval_expr_ctx_vt(arena, low, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
             let hi: DynVal = eval_expr_ctx_vt(arena, high, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
-            let tb: TriBool = tri_and(eval_cmp_op(.Gte, v, lo), eval_cmp_op(.Lte, v, hi))
+            let tb1: TriBool = tri_and(eval_cmp_op(.Gte, v, lo), eval_cmp_op(.Lte, v, hi))
+            let tb: TriBool = if symmetric {
+                tri_or(tb1, tri_and(eval_cmp_op(.Gte, v, hi), eval_cmp_op(.Lte, v, lo)))
+            } else {
+                tb1
+            }
             tribool_to_dyn_val(if negated { tri_not(tb) } else { tb })
         }
         .LikeEscape { expr, pattern, escape, case_insensitive, negated } => {
@@ -1441,6 +1499,7 @@ fn eval_expr_ctx_vt(
                 } else { false }
                 let k: str = std.text.ascii_lower_str(dyn_val_to_cell(k_v).text.trim())
                 if k == "search_path" { return .Text(ctx.current_schema.clone()) }
+                if k == "default_table_access_method" { return .Text("heap") }
                 if k == "statement_timeout" { return .Text(ctx.statement_timeout.clone()) }
                 if k == "lock_timeout" { return .Text(ctx.lock_timeout.clone()) }
                 if k == "role" { return .Text(ctx.current_user.clone()) }
@@ -1778,6 +1837,26 @@ fn eval_expr_ctx_vt(
                 let b: i64 = (((op_f - lo_f) / (hi_f - lo_f)) * cnt.to_f64()).to_i64() + 1i64
                 return .Int(if b < 1i64 { 1i64 } else if b > cnt { cnt } else { b })
             }
+            if name == "pg_get_expr" && args.len() >= 1u64 {
+                return eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            }
+            if name == "pg_collation_is_visible" { return .Bool(true) }
+            if name == "pg_get_serial_sequence" && args.len() == 2u64 {
+                let tv: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let cv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if (tv is .Null) || (cv is .Null) { return .Null }
+                let raw_t: str = dyn_val_to_cell(tv).text.trim()
+                let col_n: str = dyn_val_to_cell(cv).text.trim()
+                let sch_q: str = ctx.current_schema.clone()
+                let tbl_q: str = raw_t.clone()
+                if (try raw_t.find(".")).ok() is .Some(di) {
+                    sch_q = raw_t[0u64..di].trim()
+                    tbl_q = raw_t[(di + 1u64)..raw_t.len()].trim()
+                }
+                let cand: str = dyn_seq_key("$sch_q.${tbl_q}_${col_n}_seq")
+                if dyn_store_seq_get(ds, vis_ref, cand).is_some() { return .Text(cand) }
+                return .Null
+            }
             if name == "has_schema_privilege" { return .Bool(true) }
             if (name == "pg_total_relation_size" || name == "pg_relation_size" || name == "pg_table_size") && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -1855,8 +1934,11 @@ fn eval_expr_ctx_vt(
                 if tbl_q.len() >= 2u64 && tbl_q.byte(0u64) == '"' && tbl_q.byte(tbl_q.len() - 1u64) == '"' {
                     tbl_q = tbl_q[1u64..(tbl_q.len() - 1u64)].clone()
                 }
-                if dyn_store_find_table(ds, vis_ref, sch_q, tbl_q) is .Some(toid) {
+                if dyn_store_find_table_path(ds, vis_ref, sch_q, tbl_q, ctx.current_schema) is .Some(toid) {
                     return .Int(toid.to_i64())
+                }
+                if dyn_store_seq_get(ds, vis_ref, "$sch_q.$tbl_q").is_some() {
+                    return .Text(dyn_seq_key("$sch_q.$tbl_q"))
                 }
                 let lo_t_tr: str = std.text.ascii_lower_str(tbl_q)
                 let lo_s_tr: str = std.text.ascii_lower_str(sch_q)
@@ -1872,6 +1954,13 @@ fn eval_expr_ctx_vt(
                     }
                 }
                 // Check pg_class scratch table if running inside pg_catalog query!
+                if lo_t_tr == "pg_class" { return .Int(1259i64) }
+                if lo_t_tr == "pg_constraint" { return .Int(2606i64) }
+                if lo_t_tr == "pg_index" { return .Int(2610i64) }
+                if lo_t_tr == "pg_attribute" { return .Int(1249i64) }
+                if lo_t_tr == "pg_type" { return .Int(1247i64) }
+                if lo_t_tr == "pg_namespace" { return .Int(2615i64) }
+                if lo_t_tr == "pg_trigger" { return .Int(2620i64) }
                 if dyn_store_find_table(ds, vis_ref, "pg_catalog", "pg_class") is .Some(pc_oid) {
                     if dyn_store_table_state(ds, vis_ref, pc_oid) is .Some(pc_ts) {
                         let lo_t: str = std.text.ascii_lower_str(tbl_q)
@@ -1933,11 +2022,30 @@ fn eval_expr_ctx_vt(
                 if a is .Null { return .Null }
                 return .Int(jsonb_array_length(dyn_val_to_cell(a).text)?)
             }
-            if name == "to_jsonb" && args.len() == 1u64 {
-                if arena.nodes[args[0u64].idx.to_u64()] is .RowStar { table } {
+            if (name == "to_jsonb" || name == "to_json") && args.len() == 1u64 {
+                let whole_tbl: Option<str> = match arena.nodes[args[0u64].idx.to_u64()] {
+                    .RowStar { table } => .Some(table.clone()),
+                    .Column { table: .None, name: cname } => {
+                        if !col_exists_in_bindings_vt(ds, ctx.bindings.view_of(), vtables, .None, cname) {
+                            let lo_t: str = std.text.ascii_lower_str(cname)
+                            let matched_b: bool = false
+                            for bi in 0..ctx.bindings.len() {
+                                if ctx.bindings[bi].alias == lo_t {
+                                    matched_b = true
+                                    break
+                                }
+                            }
+                            if matched_b { .Some(cname.clone()) } else { .None }
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None,
+                }
+                if whole_tbl is .Some(table) {
                     let lo_t: str = std.text.ascii_lower_str(table)
                     for bi in 0..ctx.bindings.len() {
-                        if ctx.bindings[bi].alias == lo_t || ctx.bindings[bi].table_name == lo_t {
+                        if ctx.bindings[bi].alias == lo_t {
                             let sl: u32 = ctx.slots[bi]
                             if sl == DYN_NO_NODE { return .Null }
                             let pairs: Vec<(str, JsonVal)> = []
@@ -1984,6 +2092,41 @@ fn eval_expr_ctx_vt(
                     other => std.bytes.of_str(dyn_val_to_cell(other).text),
                 }
                 return .Text(sql_encode_bytes(bs.view_of(), dyn_val_to_cell(b).text)?)
+            }
+            if name == "string_to_array" && (args.len() == 2u64 || args.len() == 3u64) {
+                let sv: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let dv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if sv is .Null { return .Null }
+                let s: str = dyn_val_to_cell(sv).text
+                if s.len() == 0u64 { return .Array([]) }
+                let null_opt: Option<str> = if args.len() == 3u64 {
+                    let nv: DynVal = eval_expr_ctx_vt(arena, args[2u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    if nv is .Null { .None } else { .Some(dyn_val_to_cell(nv).text) }
+                } else {
+                    .None
+                }
+                let out: Vec<DynVal> = []
+                if dv is .Null {
+                    for ci in 0..s.len() {
+                        let ch: str = s[ci..(ci + 1u64)].clone()
+                        if null_opt is .Some(ns) && ch == ns { out.push(.Null) } else { out.push(.Text(ch)) }
+                    }
+                    return .Array(move out)
+                }
+                let delim: str = dyn_val_to_cell(dv).text
+                if delim.len() == 0u64 {
+                    if null_opt is .Some(ns) && s == ns { return .Array([.Null]) }
+                    return .Array([.Text(s)])
+                }
+                let parts: Vec<str> = s.split(delim)
+                for pi in 0..parts.len() {
+                    if null_opt is .Some(ns) && parts[pi] == ns {
+                        out.push(.Null)
+                    } else {
+                        out.push(.Text(parts[pi].clone()))
+                    }
+                }
+                return .Array(move out)
             }
             if name == "split_part" && args.len() == 3u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
@@ -2170,7 +2313,14 @@ fn eval_expr_ctx_vt(
             if name == "nextval" && args.len() == 1u64 {
                 let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
                 if a is .Null { return .Null }
-                let qn: str = dyn_seq_key(dyn_val_to_cell(a).text.trim())
+                let raw_s: str = dyn_val_to_cell(a).text.trim()
+                let has_dot: bool = (try raw_s.find(".")).ok().is_some()
+                let qn: str = if !has_dot && ctx.current_schema != "public" && ctx.current_schema.len() > 0u64 {
+                    let cand: str = dyn_seq_key("${ctx.current_schema}.$raw_s")
+                    if dyn_store_seq_get(ds, vis_ref, cand).is_some() { cand } else { dyn_seq_key(raw_s) }
+                } else {
+                    dyn_seq_key(raw_s)
+                }
                 let .Some(sq) = dyn_store_seq_get(ds, vis_ref, qn) else {
                     fail SqlError { sqlstate: "42P01", message: "relation \"${dyn_val_to_cell(a).text}\" does not exist", hint: "" }
                 }
@@ -2277,7 +2427,7 @@ fn expr_table_mask_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings: [Jo
                 .Some(tq) => {
                     let lo_t: str = std.text.ascii_lower_str(tq)
                     for i in 0..bindings.len {
-                        if bindings[i].alias == lo_t || bindings[i].table_name == lo_t {
+                        if bindings[i].alias == lo_t {
                             return 1u64 << i
                         }
                     }
@@ -2457,7 +2607,7 @@ fn try_index_ordered_scan_rids(
 
 fn is_agg_func_name(name: str) -> bool {
     name == "count" || name == "min" || name == "max" || name == "sum" || name == "avg"
-        || name == "array_agg" || name == "jsonb_agg" || name == "string_agg"
+        || name == "array_agg" || name == "jsonb_agg" || name == "json_agg" || name == "string_agg"
         || name == "percentile_cont" || name == "percentile_disc"
         || name == "bool_and" || name == "every" || name == "bool_or"
 }
@@ -2741,27 +2891,85 @@ fn eval_agg_expr_on_group(
                     }
                     return .Array(xs)
                 }
-                if name == "jsonb_agg" && args.len() == 1u64 {
+                if (name == "jsonb_agg" || name == "json_agg") && args.len() == 1u64 {
                     if eff.len() == 0u64 { return .Null }
+                    let whole_bind_idx: Option<u64> = match arena.nodes[args[0u64].idx.to_u64()] {
+                        .RowStar { table } => {
+                            let lo_t: str = std.text.ascii_lower_str(table)
+                            let found: Option<u64> = .None
+                            for bi in 0..bindings.len {
+                                if bindings[bi].alias == lo_t {
+                                    found = .Some(bi)
+                                    break
+                                }
+                            }
+                            found
+                        }
+                        .Column { table: .None, name: cname } => {
+                            if !col_exists_in_bindings_vt(ds, bindings, vtables, .None, cname) {
+                                let lo_t: str = std.text.ascii_lower_str(cname)
+                                let found: Option<u64> = .None
+                                for bi in 0..bindings.len {
+                                    if bindings[bi].alias == lo_t {
+                                        found = .Some(bi)
+                                        break
+                                    }
+                                }
+                                found
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None,
+                    }
                     let xs: Vec<JsonVal> = Vec.with_capacity(eff.len())
                     let seen: Set<str> = Set.new()
                     for gi in 0..eff.len() {
                         let r_idx: u64 = eff[gi]
-                        let ctx: EvalRowCtx = eval_ctx_with_session(
-                            clone_bindings(bindings),
-                            rows[r_idx].slots.slice(0u64, rows[r_idx].slots.len()),
-                            has_outer,
-                            clone_bindings(outer_bindings),
-                            outer_slots.to_vec(),
-                            sess_info,
-                        )
-                        let v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        let jv: JsonVal = if whole_bind_idx is .Some(bi) {
+                            let sl: u32 = rows[r_idx].slots[bi]
+                            if sl == DYN_NO_NODE {
+                                .Null
+                            } else {
+                                let pairs: Vec<(str, JsonVal)> = []
+                                match bindings[bi].virtual_idx {
+                                    .Some(vidx) => {
+                                        let vt: VirtualTable = vtables[vidx.to_u64()]
+                                        for c in 0..vt.cols.len() {
+                                            let v: DynVal = if sl.to_u64() < vt.rows.len() && c < vt.rows[sl.to_u64()].len() {
+                                                dyn_val_clone(vt.rows[sl.to_u64()][c])
+                                            } else { .Null }
+                                            pairs.push((vt.cols[c].name.clone(), dyn_val_to_json(v)))
+                                        }
+                                    }
+                                    .None => {
+                                        let sch: TableSchema = ds.schemas[bindings[bi].schema_id.to_u64()]
+                                        for c in 0..sch.cols.len() {
+                                            if sch.cols[c].is_dropped { continue }
+                                            let v: DynVal = dyn_row_cell_val(ds, bindings[bi].schema_id, sl, c)
+                                            pairs.push((sch.cols[c].name.clone(), dyn_val_to_json(v)))
+                                        }
+                                    }
+                                }
+                                .Obj(move pairs)
+                            }
+                        } else {
+                            let ctx: EvalRowCtx = eval_ctx_with_session(
+                                clone_bindings(bindings),
+                                rows[r_idx].slots.slice(0u64, rows[r_idx].slots.len()),
+                                has_outer,
+                                clone_bindings(outer_bindings),
+                                outer_slots.to_vec(),
+                                sess_info,
+                            )
+                            let v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                            dyn_val_to_json(v)
+                        }
                         if distinct {
-                            let one_v: Vec<DynVal> = [dyn_val_clone(v)]
-                            let hk: str = vals_hash_key(one_v.view_of())
+                            let hk: str = json_serialize(jv)
                             if !seen.insert(hk) { continue }
                         }
-                        xs.push(dyn_val_to_json(v))
+                        xs.push(move jv)
                     }
                     return .Jsonb(json_serialize(.Arr(xs)))
                 }
@@ -3028,7 +3236,7 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
                 .Some(tq) => {
                     let lo_t: str = std.text.ascii_lower_str(tq)
                     for i in 0..bindings.len {
-                        if bindings[i].alias == lo_t || bindings[i].table_name == lo_t {
+                        if bindings[i].alias == lo_t {
                             match bindings[i].virtual_idx {
                                 .Some(vidx) => {
                                     if vtables[vidx.to_u64()].col_by_name.lookup(lo_col) is .Some(ci) {
@@ -3081,6 +3289,7 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             {
                 return 20u32
             }
+            if name == "string_to_array" { return 1009u32 }
             if name == "array_remove" && args.len() >= 1u64 {
                 let aoid: u32 = infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
                 if aoid != 0u32 { return aoid }
@@ -3106,6 +3315,9 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             if name == "jsonb_build_object" || name == "jsonb_build_array" || name == "json_build_array" || name == "jsonb_strip_nulls" || name == "to_jsonb" || name == "jsonb_agg" {
                 return 3802u32
             }
+            if name == "to_json" || name == "json_agg" || name == "json_build_object" {
+                return 114u32
+            }
             if name == "array_agg" {
                 if args.len() == 1u64 {
                     let elem: u32 = infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
@@ -3114,10 +3326,18 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
                 return 1009u32
             }
             if name == "has_schema_privilege" || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" || name == "pg_advisory_unlock"
-                || name == "pg_table_is_visible"
+                || name == "pg_table_is_visible" || name == "pg_collation_is_visible"
             {
                 return 16u32
             }
+            if name == "unnest" && args.len() == 1u64 {
+                let aoid: u32 = infer_multi_expr_oid_vt(arena, args[0u64], ds, bindings, vtables)
+                if is_array_oid(aoid) { return array_to_scalar_oid(aoid) }
+                return 25u32
+            }
+            if name == "generate_series" || name == "generate_subscripts" { return 20u32 }
+            if name == "jsonb_array_elements" { return 3802u32 }
+            if name == "jsonb_array_elements_text" { return 25u32 }
             if name == "now" || name == "current_timestamp" || name == "date_trunc" { return 1184u32 }
             if name == "gen_random_uuid" { return 2950u32 }
             25u32
@@ -3127,6 +3347,11 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             let a_oid: u32 = infer_multi_expr_oid_vt(arena, expr, ds, bindings, vtables)
             if is_array_oid(a_oid) { return array_to_scalar_oid(a_oid) }
             25u32
+        }
+        .ArraySlice { expr, .. } => {
+            let a_oid: u32 = infer_multi_expr_oid_vt(arena, expr, ds, bindings, vtables)
+            if a_oid != 0u32 { return a_oid }
+            1009u32
         }
         .AtTimeZone { expr, .. } => infer_multi_expr_oid_vt(arena, expr, ds, bindings, vtables),
         .IntervalLit { .. } => 20u32,
@@ -3154,12 +3379,163 @@ fn infer_multi_expr_oid_vt(arena: ExprArena, eid: ExprId, ds: DynStore, bindings
             _ => 0u32,
         },
         .IsNull { .. } | .ExistsSubquery { .. } | .InList { .. } | .InSubquery { .. } | .AnyOp { .. } | .Between { .. } | .LikeEscape { .. } => 16u32,
+        .Unary { op: .Not, .. } => 16u32,
+        .Case { whens, else_expr, .. } => {
+            for i in 0..whens.len() {
+                let o: u32 = infer_multi_expr_oid_vt(arena, whens[i].result, ds, bindings, vtables)
+                if o != 0u32 { return o }
+            }
+            if else_expr is .Some(ee) {
+                return infer_multi_expr_oid_vt(arena, ee, ds, bindings, vtables)
+            }
+            0u32
+        }
         _ => 0u32,
     }
 }
 
 fn infer_multi_expr_oid(arena: ExprArena, eid: ExprId, ds: DynStore, bindings: [JoinBinding]) -> u32 {
     infer_multi_expr_oid_vt(arena, eid, ds, bindings, [])
+}
+
+fn col_exists_in_bindings_vt(
+    ds: DynStore,
+    bindings: [JoinBinding],
+    vtables: [VirtualTable],
+    tbl_opt: Option<str>,
+    col_name: str,
+) -> bool {
+    let lo_col: str = std.text.ascii_lower_str(col_name)
+    match tbl_opt {
+        .Some(tq) => {
+            let lo_t: str = std.text.ascii_lower_str(tq)
+            for i in 0..bindings.len {
+                if bindings[i].alias == lo_t {
+                    match bindings[i].virtual_idx {
+                        .Some(vidx) => {
+                            let vi: u64 = vidx.to_u64()
+                            if vi < vtables.len && vtables[vi].col_by_name.lookup(lo_col).is_some() {
+                                return true
+                            }
+                        }
+                        .None => {
+                            let sid: u64 = bindings[i].schema_id.to_u64()
+                            if ds.schemas[sid].col_by_name.lookup(lo_col).is_some() {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .None => {
+            for i in 0..bindings.len {
+                match bindings[i].virtual_idx {
+                    .Some(vidx) => {
+                        let vi: u64 = vidx.to_u64()
+                        if vi < vtables.len && vtables[vi].col_by_name.lookup(lo_col).is_some() {
+                            return true
+                        }
+                    }
+                    .None => {
+                        let sid: u64 = bindings[i].schema_id.to_u64()
+                        if ds.schemas[sid].col_by_name.lookup(lo_col).is_some() {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn validate_expr_cols_vt(
+    arena: ExprArena,
+    eid: ExprId,
+    ds: DynStore,
+    bindings: [JoinBinding],
+    vtables: [VirtualTable],
+    has_outer: bool,
+    outer_bindings: [JoinBinding],
+    outer_vtables: [VirtualTable],
+) fails { SqlError } {
+    match arena.nodes[eid.idx.to_u64()] {
+        .Column { table, name } => {
+            if col_exists_in_bindings_vt(ds, bindings, vtables, table, name) { return }
+            if has_outer && col_exists_in_bindings_vt(ds, outer_bindings, outer_vtables, table, name) { return }
+            match table {
+                .Some(tq) => fail SqlError { sqlstate: "42703", message: "column '$tq.$name' does not exist", hint: "" },
+                .None => fail SqlError { sqlstate: "42703", message: "column '$name' does not exist", hint: "" },
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .IsNull { expr, .. } | .AtTimeZone { expr, .. } => {
+            validate_expr_cols_vt(arena, expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .Binary { left, right, .. } => {
+            validate_expr_cols_vt(arena, left, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, right, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .FuncCall { name, args, .. } => {
+            let allow_tbl_arg: bool = name == "to_json" || name == "to_jsonb" || name == "json_agg" || name == "jsonb_agg"
+            for i in 0..args.len() {
+                if allow_tbl_arg && args.len() == 1u64 {
+                    if arena.nodes[args[i].idx.to_u64()] is .Column { table: .None, name: cname } {
+                        let lo_t: str = std.text.ascii_lower_str(cname)
+                        let is_b: bool = false
+                        for bi in 0..bindings.len {
+                            if bindings[bi].alias == lo_t { is_b = true; break }
+                        }
+                        if is_b { continue }
+                    }
+                }
+                validate_expr_cols_vt(arena, args[i], ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(oe) {
+                validate_expr_cols_vt(arena, oe, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+            for i in 0..whens.len() {
+                validate_expr_cols_vt(arena, whens[i].cond, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+                validate_expr_cols_vt(arena, whens[i].result, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+            if else_expr is .Some(ee) {
+                validate_expr_cols_vt(arena, ee, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+        }
+        .Between { expr, low, high, .. } => {
+            validate_expr_cols_vt(arena, expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, low, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, high, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .InList { expr, list, .. } => {
+            validate_expr_cols_vt(arena, expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            for i in 0..list.len() {
+                validate_expr_cols_vt(arena, list[i], ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+        }
+        .AnyOp { left, array_expr, .. } => {
+            validate_expr_cols_vt(arena, left, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, array_expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .LikeEscape { expr, pattern, escape, .. } => {
+            validate_expr_cols_vt(arena, expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, pattern, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, escape, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .Subscript { expr, index } => {
+            validate_expr_cols_vt(arena, expr, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            validate_expr_cols_vt(arena, index, ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+        }
+        .ArrayLit { elems } => {
+            for i in 0..elems.len() {
+                validate_expr_cols_vt(arena, elems[i], ds, bindings, vtables, has_outer, outer_bindings, outer_vtables)?
+            }
+        }
+        _ => (),
+    }
 }
 
 pub fn describe_select_items_multi_vt(
@@ -3531,6 +3907,49 @@ fn table_func_cols(arena: ExprArena, func_eid: ExprId, with_ordinality: bool, co
     (cols, col_by_name)
 }
 
+pub fn is_target_srf(arena: ExprArena, eid: ExprId) -> bool {
+    match arena.nodes[eid.idx.to_u64()] {
+        .FuncCall { name, .. } => {
+            name == "unnest" || name == "generate_series" || name == "generate_subscripts"
+                || name == "jsonb_array_elements" || name == "jsonb_array_elements_text"
+        }
+        .Cast { expr, .. } => is_target_srf(arena, expr),
+        _ => false,
+    }
+}
+
+pub fn eval_target_srf_col(
+    arena: ExprArena,
+    eid: ExprId,
+    ds: DynStore,
+    vis_ref: CatalogRef,
+    ctx: EvalRowCtx,
+    vtables: [VirtualTable],
+    in_cache: Map<u32, Vec<DynVal>>,
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynVal>,
+) -> Vec<DynVal> needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
+    match arena.nodes[eid.idx.to_u64()] {
+        .Cast { expr, target } => {
+            let inner: Vec<DynVal> = eval_target_srf_col(arena, expr, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            let out: Vec<DynVal> = Vec.with_capacity(inner.len())
+            for v in move inner {
+                out.push(cast_dyn_val(v, target.oid))
+            }
+            out
+        }
+        _ => {
+            let rows: Vec<Vec<DynVal>> = eval_table_func_rows(arena, eid, false, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+            let out: Vec<DynVal> = Vec.with_capacity(rows.len())
+            for r in move rows {
+                if r.len() > 0u64 { out.push(dyn_val_clone(r[0u64])) } else { out.push(.Null) }
+            }
+            out
+        }
+    }
+}
+
 fn eval_table_func_rows(
     arena: ExprArena,
     func_eid: ExprId,
@@ -3612,6 +4031,35 @@ fn eval_table_func_rows(
         }
         return out
     }
+    if name == "generate_subscripts" && args.len() >= 2u64 {
+        let av: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+        let elems: Vec<DynVal> = match av {
+            .Null => [],
+            .Array(xs) => xs,
+            other => {
+                let s: str = dyn_val_to_cell(other).text.trim()
+                if s.len() == 0u64 {
+                    []
+                } else if s.starts_with("{") {
+                    parse_pg_array_vals(s, 0u32)
+                } else {
+                    let ps: Vec<str> = s.split(" ")
+                    let tmp: Vec<DynVal> = []
+                    for k in 0..ps.len() {
+                        let p: str = ps[k].trim()
+                        if p.len() > 0u64 { tmp.push(.Text(p)) }
+                    }
+                    tmp
+                }
+            }
+        }
+        let out: Vec<Vec<DynVal>> = Vec.with_capacity(elems.len())
+        for r in 0..elems.len() {
+            let sub: i64 = (r + 1u64).to_i64()
+            if with_ordinality { out.push([.Int(sub), .Int(sub)]) } else { out.push([.Int(sub)]) }
+        }
+        return out
+    }
     if name == "unnest" && args.len() >= 1u64 {
         let arrs: Vec<Vec<DynVal>> = Vec.with_capacity(args.len())
         let max_len: u64 = 0u64
@@ -3621,10 +4069,22 @@ fn eval_table_func_rows(
                 .Null => [],
                 .Array(xs) => xs,
                 other => {
-                    let ps: Vec<str> = parse_pg_array_text(dyn_val_to_cell(other).text)
-                    let tmp: Vec<DynVal> = Vec.with_capacity(ps.len())
-                    for k in 0..ps.len() { tmp.push(.Text(ps[k].clone())) }
-                    tmp
+                    let s: str = dyn_val_to_cell(other).text.trim()
+                    if s.len() == 0u64 {
+                        []
+                    } else if s.starts_with("{") {
+                        parse_pg_array_vals(s, 0u32)
+                    } else {
+                        let ps: Vec<str> = s.split(" ")
+                        let tmp: Vec<DynVal> = []
+                        for k in 0..ps.len() {
+                            let p: str = ps[k].trim()
+                            if p.len() == 0u64 { continue }
+                            let parsed_iv: Option<i64> = try std.num.parse_i64(p)
+                            if parsed_iv is .Some(iv) { tmp.push(.Int(iv)) } else { tmp.push(.Text(p)) }
+                        }
+                        tmp
+                    }
                 }
             }
             if elems.len() > max_len { max_len = elems.len() }
@@ -3824,6 +4284,152 @@ fn clone_val_map(m: Map<u32, DynVal>) -> Map<u32, DynVal> {
 /// - GROUP BY (incl. positional `GROUP BY 1, 2`) + COUNT/MIN/MAX/SUM/AVG/array_agg/jsonb_agg/string_agg + FILTER + HAVING
 /// - Zero-row-clone ORDER BY (mixed ASC/DESC + PG NULLS FIRST/LAST + positional `ORDER BY 1`) + DISTINCT / DISTINCT ON + OFFSET/LIMIT
 /// - Correlated & uncorrelated subqueries (`IN (SELECT ...)`, scalar, `EXISTS`)
+fn eval_select_expr_with_notify(
+    arena: ExprArena,
+    eid: ExprId,
+    ds: DynStore,
+    vis_ref: CatalogRef,
+    ctx: EvalRowCtx,
+    vtables: [VirtualTable],
+    in_cache: Map<u32, Vec<DynVal>>,
+    now_us: i64,
+    mut uuid_nonce: u64,
+    params: Vec<DynVal>,
+    mut emitted: Vec<(str, str)>,
+    mut seq_bumps: Map<str, SeqState>,
+    mut locks: LockManager,
+    branch_id: u32,
+    conn_idx: u32,
+    in_tx: bool,
+    allow_retry_park: bool,
+    mut woken_conns: Vec<u32>,
+) -> DynVal needs { std.sys.Random, std.sys.Clock } fails { SqlError } {
+    match arena.nodes[eid.idx.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if name == "pg_advisory_lock" || name == "pg_advisory_xact_lock"
+                || name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock"
+                || name == "pg_advisory_unlock"
+            {
+                let k: AdvisoryLockKey = if args.len() == 1u64 {
+                    let v: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let .Some(kv) = dyn_val_as_i64(v) else {
+                        fail SqlError { sqlstate: "22P02", message: "advisory lock key must be an integer", hint: "" }
+                    }
+                    advisory_key_1(branch_id, kv)
+                } else if args.len() == 2u64 {
+                    let v1: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let v2: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    let .Some(k1) = dyn_val_as_i64(v1) else {
+                        fail SqlError { sqlstate: "22P02", message: "advisory lock key1 must be int4", hint: "" }
+                    }
+                    let .Some(k2) = dyn_val_as_i64(v2) else {
+                        fail SqlError { sqlstate: "22P02", message: "advisory lock key2 must be int4", hint: "" }
+                    }
+                    advisory_key_2(branch_id, k1.to_i32(), k2.to_i32())
+                } else {
+                    fail SqlError { sqlstate: "42883", message: "advisory lock function expects 1 or 2 integer arguments", hint: "" }
+                }
+                if name == "pg_try_advisory_lock" || name == "pg_try_advisory_xact_lock" {
+                    let is_xact: bool = name == "pg_try_advisory_xact_lock"
+                    let got: bool = lock_try_acquire(mut locks, k, conn_idx, ctx.pid, is_xact && in_tx)
+                    return .Bool(got)
+                }
+                if name == "pg_advisory_unlock" {
+                    let (released, woken) = lock_unlock_session(mut locks, k, ctx.pid)
+                    if woken is .Some(wc) { woken_conns.push(wc) }
+                    return .Bool(released)
+                }
+                let is_xact: bool = name == "pg_advisory_xact_lock"
+                match lock_acquire_or_park(mut locks, k, conn_idx, ctx.pid, is_xact && in_tx) {
+                    .Acquired => return .Text(""),
+                    .Deadlock => fail SqlError { sqlstate: "40P01", message: "deadlock detected", hint: "" },
+                    .Parked => {
+                        if allow_retry_park {
+                            fail SqlError { sqlstate: "__PARK__", message: "parked on advisory lock", hint: "" }
+                        }
+                        fail SqlError { sqlstate: "55P03", message: "could not obtain advisory lock", hint: "" }
+                    }
+                }
+            }
+            if name == "pg_advisory_unlock_all" && args.len() == 0u64 {
+                let ws: Vec<u32> = lock_unlock_all_session(mut locks, ctx.pid)
+                for wi in 0..ws.len() { woken_conns.push(ws[wi]) }
+                return .Text("")
+            }
+            if name == "pg_notify" {
+                if args.len() != 2u64 {
+                    fail SqlError { sqlstate: "42883", message: "pg_notify(channel, payload) expects 2 arguments", hint: "" }
+                }
+                let cv: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                let pv: DynVal = eval_expr_ctx_vt(arena, args[1u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if cv is .Null {
+                    fail SqlError { sqlstate: "22023", message: "channel name cannot be null", hint: "" }
+                }
+                let ch_str: str = dyn_val_to_cell(cv).text
+                let pay_str: str = if pv is .Null { "" } else { dyn_val_to_cell(pv).text }
+                emitted.push((ch_str, pay_str))
+                return .Text("")
+            }
+            if name == "nextval" && args.len() == 1u64 {
+                let a: DynVal = eval_expr_ctx_vt(arena, args[0u64], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                if a is .Null { return .Null }
+                let raw_s: str = dyn_val_to_cell(a).text.trim()
+                let has_dot: bool = (try raw_s.find(".")).ok().is_some()
+                let qn: str = if !has_dot && ctx.current_schema != "public" && ctx.current_schema.len() > 0u64 {
+                    let cand: str = dyn_seq_key("${ctx.current_schema}.$raw_s")
+                    if seq_bumps.lookup(cand).is_some() || dyn_store_seq_get(ds, vis_ref, cand).is_some() { cand } else { dyn_seq_key(raw_s) }
+                } else {
+                    dyn_seq_key(raw_s)
+                }
+                let sq: SeqState = match seq_bumps.lookup(qn) {
+                    .Some(s) => s,
+                    .None => match dyn_store_seq_get(ds, vis_ref, qn) {
+                        .Some(s) => s,
+                        .None => fail SqlError { sqlstate: "42P01", message: "relation \"${dyn_val_to_cell(a).text}\" does not exist", hint: "" },
+                    },
+                }
+                let nv: i64 = if sq.is_called { sq.current_val + sq.step } else { sq.current_val }
+                seq_bumps.insert(qn, SeqState { current_val: nv, is_called: true, step: sq.step })
+                return .Int(nv)
+            }
+            if name == "coalesce" {
+                for ai in 0..args.len() {
+                    let av: DynVal = eval_select_expr_with_notify(arena, args[ai], ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params, mut emitted, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut woken_conns)?
+                    if !(av is .Null) { return av }
+                }
+                return .Null
+            }
+            eval_expr_ctx_vt(arena, eid, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+        }
+        .Case { operand, whens, else_expr } => {
+            match operand {
+                .Some(oe) => {
+                    let ov: DynVal = eval_expr_ctx_vt(arena, oe, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                    for i in 0..whens.len() {
+                        let cv: DynVal = eval_expr_ctx_vt(arena, whens[i].cond, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        if !(ov is .Null) && !(cv is .Null) && dyn_val_cmp(ov, cv) == .Some(0i32) {
+                            return eval_select_expr_with_notify(arena, whens[i].result, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params, mut emitted, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut woken_conns)?
+                        }
+                    }
+                }
+                .None => {
+                    for i in 0..whens.len() {
+                        let cv: DynVal = eval_expr_ctx_vt(arena, whens[i].cond, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?
+                        if tri_is_true(dyn_val_to_tribool(cv)) {
+                            return eval_select_expr_with_notify(arena, whens[i].result, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params, mut emitted, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut woken_conns)?
+                        }
+                    }
+                }
+            }
+            if else_expr is .Some(ee) {
+                return eval_select_expr_with_notify(arena, ee, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params, mut emitted, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut woken_conns)?
+            }
+            .Null
+        }
+        _ => eval_expr_ctx_vt(arena, eid, ds, vis_ref, ctx, vtables, in_cache, now_us, mut uuid_nonce, params)?,
+    }
+}
+
 pub fn exec_subquery_plan(
     ds: DynStore,
     vis_ref: CatalogRef,
@@ -3963,7 +4569,6 @@ pub fn exec_subquery_plan_locked(
     // 1. Expression-only SELECT (no FROM table, no FROM subquery, no FROM func)
     if plan.from_table.is_none() && plan.from_subquery.is_none() && plan.from_func.is_none() {
         let cols: Vec<QueryColumn> = []
-        let row: Vec<DynVal> = []
         let ctx: EvalRowCtx = eval_ctx_with_session(
             [],
             [],
@@ -3973,6 +4578,93 @@ pub fn exec_subquery_plan_locked(
             sess_info,
         )
         let empty_cache: Map<u32, Vec<DynVal>> = Map.new()
+        let has_srf: bool = false
+        for i in 0..plan.items.len() {
+            if plan.items[i].expr is .Some(eid) && is_target_srf(arena, eid) {
+                has_srf = true
+                break
+            }
+        }
+        if has_srf {
+            let col_vals: Vec<Vec<DynVal>> = []
+            let col_is_srf: Vec<bool> = []
+            let max_rows: u64 = 0u64
+            for i in 0..plan.items.len() {
+                let it: SelectItem = plan.items[i]
+                if it.expr is .Some(eid) {
+                    let inf_oid: u32 = infer_multi_expr_oid_vt(arena, eid, ds, [], [])
+                    let lbl: str = match it.alias {
+                        .Some(a) => a.clone(),
+                        .None => match arena.nodes[eid.idx.to_u64()] {
+                            .FuncCall { name, .. } => std.text.ascii_lower_str(name),
+                            _ => "?column?",
+                        },
+                    }
+                    if is_target_srf(arena, eid) {
+                        let vals: Vec<DynVal> = eval_target_srf_col(arena, eid, ds, vis_ref, ctx, [], empty_cache, now_us, mut uuid_nonce, params)?
+                        if vals.len() > max_rows { max_rows = vals.len() }
+                        let oid: i32 = if inf_oid != 0u32 {
+                            inf_oid.to_i32()
+                        } else if vals.len() > 0u64 {
+                            match vals[0u64] {
+                                .Bool(_) => OID_BOOL,
+                                .Int(_) => OID_INT8,
+                                .FloatBits(_) => OID_FLOAT8,
+                                .TimestampUs(_) => OID_TIMESTAMPTZ,
+                                .Uuid(_, _) => OID_UUID,
+                                .Bytes(_) => OID_BYTEA,
+                                .Jsonb(_) => OID_JSONB,
+                                .Array(_) => 1009i32,
+                                _ => OID_TEXT,
+                            }
+                        } else {
+                            OID_TEXT
+                        }
+                        cols.push(QueryColumn { name: lbl, type_oid: oid })
+                        col_vals.push(move vals)
+                        col_is_srf.push(true)
+                    } else {
+                        let v: DynVal = eval_expr_ctx_vt(arena, eid, ds, vis_ref, ctx, [], empty_cache, now_us, mut uuid_nonce, params)?
+                        let oid: i32 = if inf_oid != 0u32 {
+                            inf_oid.to_i32()
+                        } else {
+                            match v {
+                                .Bool(_) => OID_BOOL,
+                                .Int(_) => OID_INT8,
+                                .FloatBits(_) => OID_FLOAT8,
+                                .TimestampUs(_) => OID_TIMESTAMPTZ,
+                                .Uuid(_, _) => OID_UUID,
+                                .Bytes(_) => OID_BYTEA,
+                                .Jsonb(_) => OID_JSONB,
+                                .Array(_) => 1009i32,
+                                _ => OID_TEXT,
+                            }
+                        }
+                        cols.push(QueryColumn { name: lbl, type_oid: oid })
+                        col_vals.push([move v])
+                        col_is_srf.push(false)
+                    }
+                }
+            }
+            let out_rows: Vec<Vec<DynVal>> = Vec.with_capacity(max_rows)
+            for r in 0..max_rows {
+                let row: Vec<DynVal> = Vec.with_capacity(col_vals.len())
+                for c in 0..col_vals.len() {
+                    if col_is_srf[c] {
+                        if r < col_vals[c].len() {
+                            row.push(dyn_val_clone(col_vals[c][r]))
+                        } else {
+                            row.push(.Null)
+                        }
+                    } else {
+                        row.push(dyn_val_clone(col_vals[c][0u64]))
+                    }
+                }
+                out_rows.push(move row)
+            }
+            return QueryResult { tag: "SELECT ${out_rows.len()}", columns: cols, rows: out_rows }
+        }
+        let row: Vec<DynVal> = []
         for i in 0..plan.items.len() {
             let it: SelectItem = plan.items[i]
             if it.expr is .Some(eid) {
@@ -4060,8 +4752,8 @@ pub fn exec_subquery_plan_locked(
             virtual_idx: .Some(vidx),
         })
     } else if plan.from_table is .Some(from_tbl) {
-        let from_sch: str = plan.from_schema ?? "public"
-        match dyn_store_find_table(ds, vis_ref, from_sch, from_tbl) {
+        let from_sch: str = plan.from_schema ?? sess_info.current_schema.clone()
+        match dyn_store_find_table_path(ds, vis_ref, from_sch, from_tbl, sess_info.current_schema) {
             .Some(base_oid) => {
                 let .Some(base_ts) = dyn_store_table_state(ds, vis_ref, base_oid) else {
                     fail SqlError { sqlstate: "42P01", message: "relation \"$from_tbl\" does not exist", hint: "" }
@@ -4155,7 +4847,7 @@ pub fn exec_subquery_plan_locked(
                 virtual_idx: .Some(vidx),
             })
         } else {
-            let .Some(joid) = dyn_store_find_table(ds, vis_ref, jc.schema, jc.table) else {
+            let .Some(joid) = dyn_store_find_table_path(ds, vis_ref, jc.schema, jc.table, sess_info.current_schema) else {
                 fail SqlError { sqlstate: "42P01", message: "relation \"${jc.table}\" does not exist", hint: "" }
             }
             let .Some(jts) = dyn_store_table_state(ds, vis_ref, joid) else {
@@ -4724,6 +5416,17 @@ pub fn exec_subquery_plan_locked(
 
     let out_cols: Vec<QueryColumn> = describe_select_items_multi_vt(ds, bindings.view_of(), vtables.view_of(), arena, plan.items.view_of())
 
+    if joined.len() == 0u64 {
+        for i in 0..plan.items.len() {
+            if plan.items[i].expr is .Some(eid) {
+                validate_expr_cols_vt(arena, eid, ds, bindings.view_of(), vtables.view_of(), has_outer, outer_bindings, outer_vtables)?
+            }
+        }
+        if plan.where_expr is .Some(we) {
+            validate_expr_cols_vt(arena, we, ds, bindings.view_of(), vtables.view_of(), has_outer, outer_bindings, outer_vtables)?
+        }
+    }
+
     // Resolve positional GROUP BY 1, 2 & ORDER BY 1 against plan.items
     let eff_group_by: Vec<ExprId> = Vec.with_capacity(plan.group_by.len())
     for g in 0..plan.group_by.len() {
@@ -5035,8 +5738,18 @@ pub fn exec_subquery_plan_locked(
         }
     }
 
-    // 11. Non-aggregate ORDER BY (zero-row-clone sort, or skipped when index already delivered order!)
-    let row_order: Vec<u64> = if eff_order_by.len() > 0u64 && (!idx_already_ordered || has_windows) {
+    let plan_has_srf: bool = false
+    for ii in 0..plan.items.len() {
+        if !plan.items[ii].is_star {
+            if plan.items[ii].expr is .Some(eid) && is_target_srf(arena, eid) {
+                plan_has_srf = true
+                break
+            }
+        }
+    }
+
+    // 11. Non-aggregate ORDER BY (zero-row-clone sort, or skipped when index already delivered order or SRF expands rows!)
+    let row_order: Vec<u64> = if !plan_has_srf && eff_order_by.len() > 0u64 && (!idx_already_ordered || has_windows) {
         let skeys: Vec<SortRowKey> = Vec.with_capacity(joined.len())
         for r in 0..joined.len() {
             let ctx: EvalRowCtx = eval_ctx_with_session(
@@ -5091,6 +5804,9 @@ pub fn exec_subquery_plan_locked(
 
     // 13. Materialize output rows (with optional DISTINCT + OFFSET/LIMIT)
     let out_rows: Vec<Vec<DynVal>> = []
+    let rel_notifies: Vec<(str, str)> = []
+    let seq_bumps: Map<str, SeqState> = Map.new()
+    let rel_woken: Vec<u32> = []
     let seen_distinct: Set<str> = Set.new()
     let emitted_before_offset: u64 = 0u64
     let loop_start: u64 = if plan.distinct { 0u64 } else if offset_n < row_order.len() { offset_n } else { row_order.len() }
@@ -5155,6 +5871,87 @@ pub fn exec_subquery_plan_locked(
             sess_info,
         )
         if has_windows { ctx.window_vals = clone_val_map(per_row_win[r_idx]) }
+        let row_has_srf: bool = false
+        for ii in 0..plan.items.len() {
+            if !plan.items[ii].is_star {
+                if plan.items[ii].expr is .Some(eid) && is_target_srf(arena, eid) {
+                    row_has_srf = true
+                    break
+                }
+            }
+        }
+        if row_has_srf {
+            let item_cols: Vec<Vec<DynVal>> = []
+            let item_is_srf: Vec<bool> = []
+            let max_srf: u64 = 0u64
+            for ii in 0..plan.items.len() {
+                let it: SelectItem = plan.items[ii]
+                if it.is_star {
+                    for b in 0..bindings.len() {
+                        if it.star_table is .Some(st) {
+                            let lo_st: str = std.text.ascii_lower_str(st)
+                            if bindings[b].alias != lo_st && bindings[b].table_name != lo_st { continue }
+                        }
+                        let rslot: u32 = joined[r_idx].slots[b]
+                        match bindings[b].virtual_idx {
+                            .Some(vidx) => {
+                                let vi: u64 = vidx.to_u64()
+                                for c in 0..vtables[vi].cols.len() {
+                                    let v: DynVal = if rslot == DYN_NO_NODE || rslot.to_u64() >= vtables[vi].rows.len() || c >= vtables[vi].rows[rslot.to_u64()].len() {
+                                        .Null
+                                    } else {
+                                        dyn_val_clone(vtables[vi].rows[rslot.to_u64()][c])
+                                    }
+                                    item_cols.push([move v])
+                                    item_is_srf.push(false)
+                                }
+                            }
+                            .None => {
+                                let sid: u64 = bindings[b].schema_id.to_u64()
+                                for c in 0..ds.schemas[sid].cols.len() {
+                                    if ds.schemas[sid].cols[c].is_dropped { continue }
+                                    let v: DynVal = if rslot == DYN_NO_NODE { .Null } else { dyn_row_cell_val(ds, bindings[b].schema_id, rslot, c) }
+                                    item_cols.push([move v])
+                                    item_is_srf.push(false)
+                                }
+                            }
+                        }
+                    }
+                } else if it.expr is .Some(eid) {
+                    if is_target_srf(arena, eid) {
+                        let svals: Vec<DynVal> = eval_target_srf_col(arena, eid, ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?
+                        if svals.len() > max_srf { max_srf = svals.len() }
+                        item_cols.push(move svals)
+                        item_is_srf.push(true)
+                    } else {
+                        let sv: DynVal = eval_select_expr_with_notify(arena, eid, ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params, mut rel_notifies, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut rel_woken)?
+                        item_cols.push([move sv])
+                        item_is_srf.push(false)
+                    }
+                }
+            }
+            for sr in 0..max_srf {
+                if out_rows.len() >= limit_n { break }
+                let vals: Vec<DynVal> = Vec.with_capacity(item_cols.len())
+                for ci in 0..item_cols.len() {
+                    if item_is_srf[ci] {
+                        if sr < item_cols[ci].len() { vals.push(dyn_val_clone(item_cols[ci][sr])) } else { vals.push(.Null) }
+                    } else {
+                        vals.push(dyn_val_clone(item_cols[ci][0u64]))
+                    }
+                }
+                if plan.distinct {
+                    let dk: str = vals_hash_key(vals.view_of())
+                    if !seen_distinct.insert(dk) { continue }
+                    if emitted_before_offset < offset_n {
+                        emitted_before_offset += 1u64
+                        continue
+                    }
+                }
+                out_rows.push(move vals)
+            }
+            continue
+        }
         let vals: Vec<DynVal> = Vec.with_capacity(out_cols.len())
         for ii in 0..plan.items.len() {
             let it: SelectItem = plan.items[ii]
@@ -5190,7 +5987,7 @@ pub fn exec_subquery_plan_locked(
                     }
                 }
             } else if it.expr is .Some(eid) {
-                vals.push(eval_expr_ctx_vt(arena, eid, ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params)?)
+                vals.push(eval_select_expr_with_notify(arena, eid, ds, vis_ref, ctx, vtables.view_of(), in_cache, now_us, mut uuid_nonce, params, mut rel_notifies, mut seq_bumps, mut locks, branch_id, conn_idx, in_tx, allow_retry_park, mut rel_woken)?)
             }
         }
         if plan.distinct {
@@ -5204,5 +6001,53 @@ pub fn exec_subquery_plan_locked(
         out_rows.push(move vals)
     }
 
-    QueryResult { tag: "SELECT ${out_rows.len()}", columns: out_cols, rows: out_rows }
+    if plan_has_srf && plan.order_by.len() > 0u64 && out_rows.len() > 1u64 {
+        let ord_col_idx: Vec<Option<u64>> = Vec.with_capacity(plan.order_by.len())
+        for oi in 0..plan.order_by.len() {
+            let oe: ExprId = plan.order_by[oi].expr
+            let matched: Option<u64> = match arena.nodes[oe.idx.to_u64()] {
+                .Int(pos) => if pos >= 1i64 && pos.to_u64() <= out_cols.len() { .Some(pos.to_u64() - 1u64) } else { .None },
+                .Column { name, .. } => {
+                    let lo_n: str = std.text.ascii_lower_str(name)
+                    let found: Option<u64> = .None
+                    for ci in 0..out_cols.len() {
+                        if std.text.ascii_lower_str(out_cols[ci].name) == lo_n { found = .Some(ci); break }
+                    }
+                    found
+                }
+                _ => .None,
+            }
+            ord_col_idx.push(matched)
+        }
+        let skeys_srf: Vec<SortRowKey> = Vec.with_capacity(out_rows.len())
+        for r in 0..out_rows.len() {
+            let kv: Vec<DynVal> = Vec.with_capacity(ord_col_idx.len())
+            for oi in 0..ord_col_idx.len() {
+                match ord_col_idx[oi] {
+                    .Some(ci) => kv.push(if ci < out_rows[r].len() { dyn_val_clone(out_rows[r][ci]) } else { .Null }),
+                    .None => kv.push(.Null),
+                }
+            }
+            skeys_srf.push(SortRowKey { keys: move kv, row_idx: r })
+        }
+        skeys_srf.sort_by { a, b => compare_sort_keys(a, b, plan.order_by.view_of()) }
+        let sorted_rows: Vec<Vec<DynVal>> = Vec.with_capacity(skeys_srf.len())
+        for k in 0..skeys_srf.len() {
+            let src_r: Vec<DynVal> = out_rows[skeys_srf[k].row_idx]
+            let dst_r: Vec<DynVal> = Vec.with_capacity(src_r.len())
+            for c in 0..src_r.len() { dst_r.push(dyn_val_clone(src_r[c])) }
+            sorted_rows.push(move dst_r)
+        }
+        out_rows = move sorted_rows
+    }
+
+    let seq_ups: Vec<(str, SeqState)> = []
+    let skeys = seq_bumps.keys_view()
+    for ski in 0..skeys.len {
+        let sk: str = skeys[ski].clone()
+        if seq_bumps.lookup(sk) is .Some(sv) {
+            seq_ups.push((sk, sv))
+        }
+    }
+    QueryResult { tag: "SELECT ${out_rows.len()}", columns: out_cols, rows: out_rows, emitted_notifies: rel_notifies, seq_updates: seq_ups, woken_conns: rel_woken }
 }

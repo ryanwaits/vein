@@ -6,7 +6,7 @@ branding:
 
 inputs:
   version:
-    description: "Vein release tag to install (e.g. v0.5.8-beta) or 'latest'"
+    description: "Vein release tag to install (e.g. v0.5.9-beta) or 'latest'"
     required: false
     default: latest
 

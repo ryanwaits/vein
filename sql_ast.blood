@@ -250,7 +250,7 @@ pub enum ExprNode {
     ScalarSubquery { subq_id: u32 },
     ExistsSubquery { subq_id: u32, negated: bool },
     AnyOp { op: BinOp, left: ExprId, array_expr: ExprId },
-    Between { expr: ExprId, low: ExprId, high: ExprId, negated: bool },
+    Between { expr: ExprId, low: ExprId, high: ExprId, negated: bool, symmetric: bool = false },
     LikeEscape {
         expr: ExprId,
         pattern: ExprId,
@@ -262,6 +262,7 @@ pub enum ExprNode {
     ArrayLit { elems: Vec<ExprId> },
     RowLit { elems: Vec<ExprId> },
     Subscript { expr: ExprId, index: ExprId },
+    ArraySlice { expr: ExprId, lower: Option<ExprId>, upper: Option<ExprId> },
     IntervalLit { spec: str },
     AtTimeZone { expr: ExprId, tz: ExprId },
     FuncCall {
@@ -436,7 +437,7 @@ pub enum Stmt {
     },
     AlterIndexRename { schema: str, old_name: str, new_name: str, if_exists: bool },
     AlterTriggerRename { old_name: str, schema: str, table: str, new_name: str },
-    DropFunction { if_exists: bool, name: str },
+    DropFunction { if_exists: bool, schema: str, name: str },
     DropTrigger { if_exists: bool, name: str, schema: str, table: str },
     DoBlock { body: str },
     CreateFunction {

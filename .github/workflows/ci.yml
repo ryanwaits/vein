@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: Check & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-latest
+            target: darwin-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.28
+        shell: bash
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check & Guarded Test Suite
+        shell: bash
+        run: |
+          blood check --all-errors
+          blood test --guard
+
+      - name: Build Native Binary
+        shell: bash
+        run: |
+          blood build -o ./vein
+          ./vein version
+
+  pg18-diff-oracle:
+    name: PostgreSQL 18 Differential Oracle
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.28
+        shell: bash
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build Vein
+        shell: bash
+        run: |
+          blood build -o ./vein
+          ./vein version
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run PG 18 Differential Parity Harness
+        env:
+          PG18_PORT: "5432"
+          PG18_USER: postgres
+          VEIN_BIN: ./vein
+        run: |
+          uv run --with "psycopg[binary]" python3 scripts/diff_pg18.py

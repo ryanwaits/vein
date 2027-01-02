@@ -1383,6 +1383,15 @@ pub fn dyn_store_find_table(ds: DynStore, cref: CatalogRef, schema_name: str, ta
     .Some(ds.catalogs[cidx].tables[tslot.to_u64()].table_oid)
 }
 
+pub fn dyn_store_find_table_path(ds: DynStore, cref: CatalogRef, schema_name: str, table_name: str, current_schema: str) -> Option<u32> {
+    if (schema_name.len() == 0u64 || schema_name == "public") && current_schema.len() > 0u64 && current_schema != "public" {
+        if dyn_store_find_table(ds, cref, current_schema, table_name) is .Some(oid) {
+            return .Some(oid)
+        }
+    }
+    dyn_store_find_table(ds, cref, schema_name, table_name)
+}
+
 pub fn dyn_store_table_state(ds: DynStore, cref: CatalogRef, table_oid: u32) -> Option<TableState> {
     let cidx: u64 = cref.catalog_id.to_u64()
     let .Some(tslot) = ds.catalogs[cidx].oid_to_slot.lookup(table_oid) else {
@@ -2397,8 +2406,30 @@ pub fn dyn_val_to_cell(v: DynVal) -> DynCell {
                 let c: DynCell = dyn_val_to_cell(xs[i])
                 if c.is_null {
                     b.push_str("NULL")
+                } else if c.text.len() == 0u64 {
+                    b.push_str("\"\"")
                 } else {
-                    b.push_str(c.text)
+                    let needs_q: bool = std.text.ascii_lower_str(c.text) == "null"
+                    if !needs_q {
+                        for ci in 0..c.text.len() {
+                            let ch: u8 = c.text.byte(ci)
+                            if ch == ',' || ch == '"' || ch == '\\' || ch == '{' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\n' {
+                                needs_q = true
+                                break
+                            }
+                        }
+                    }
+                    if needs_q {
+                        b.push_byte('"')
+                        for ci in 0..c.text.len() {
+                            let ch: u8 = c.text.byte(ci)
+                            if ch == '"' || ch == '\\' { b.push_byte('\\') }
+                            b.push_byte(ch)
+                        }
+                        b.push_byte('"')
+                    } else {
+                        b.push_str(c.text)
+                    }
                 }
             }
             b.push_byte('}')

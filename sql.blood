@@ -22,6 +22,9 @@ pub struct QueryResult {
     pub tag: str
     pub columns: Vec<QueryColumn>
     pub rows: Vec<Vec<DynVal>>
+    pub emitted_notifies: Vec<(str, str)> = []
+    pub seq_updates: Vec<(str, SeqState)> = []
+    pub woken_conns: Vec<u32> = []
 }
 
 @derive(std.Eq, std.Show)
@@ -224,7 +227,7 @@ pub fn session_get_guc(sess: SessionState, raw_name: str) -> str {
     if lo == "search_path" { return sess.search_path.clone() }
     if lo == "timezone" || lo == "time zone" { return sess.timezone.clone() }
     if lo == "role" { return sess.current_user.clone() }
-    if lo == "server_version" { return "18.0 (vein 0.5.8-beta)" }
+    if lo == "server_version" { return "18.0 (vein 0.5.9-beta)" }
     if lo == "standard_conforming_strings" { return "on" }
     if lo == "client_encoding" || lo == "server_encoding" { return "UTF8" }
     if lo == "transaction_isolation" || lo == "default_transaction_isolation" { return "read committed" }
@@ -236,7 +239,7 @@ fn extract_first_schema_from_search_path(sp: str) -> str {
     for i in 0..parts.len() {
         let p: str = parts[i].trim()
         if p.len() == 0u64 || p == "\"$$user\"" || p == "$$user" { continue }
-        if p.starts_with("\"") && p.ends_with("\"") && p.len() >= 2u64 {
+        if ((p.starts_with("\"") && p.ends_with("\"")) || (p.starts_with("'") && p.ends_with("'"))) && p.len() >= 2u64 {
             return p[1u64..(p.len() - 1u64)].clone()
         }
         return std.text.ascii_lower_str(p)
@@ -427,7 +430,17 @@ fn describe_pg_catalog_select(
         }
     }
     describe_subquery_params(scratch_ds, scratch_ref, plan, arena, mut param_oids)
-    .Some(describe_select_items_multi(scratch_ds, bindings.view_of(), arena, plan.items.view_of()))
+    let sub_vt: VirtualTable = describe_subq_plan_to_vtable(
+        scratch_ds, scratch_ref, plan, arena, [], [], [], "pg_catalog",
+    )
+    let out_cols: Vec<QueryColumn> = Vec.with_capacity(sub_vt.cols.len())
+    for k in 0..sub_vt.cols.len() {
+        out_cols.push(QueryColumn {
+            name: sub_vt.cols[k].name.clone(),
+            type_oid: sub_vt.cols[k].type_oid.to_i32(),
+        })
+    }
+    .Some(out_cols)
 }
 
 pub fn sql_describe_stmt(
@@ -456,6 +469,16 @@ pub fn sql_describe_stmt(
     }
 
     let stmt: Stmt = stmts[stmts.len() - 1u64]
+    if stmt is .Select { items, from_schema, from_table, from_alias, joins, where_expr, group_by, having, order_by, limit, offset, distinct, distinct_on, from_subquery, from_func, from_with_ordinality, from_col_aliases, .. } {
+        let pg_plan: SubqueryPlan = make_select_plan_from_stmt(
+            items, from_schema, from_table, from_alias, joins, where_expr, group_by, having,
+            order_by, limit, offset, distinct, distinct_on, from_subquery, from_func,
+            from_with_ordinality, from_col_aliases,
+        )
+        if describe_pg_catalog_select(eng, sess, pg_plan, arena, mut param_oids) is .Some(pcols) {
+            return (param_oids, pcols)
+        }
+    }
     if dyn_describe_stmt(eng, sess, stmt, arena, mut param_oids) is .Some(cols) {
         return (param_oids, cols)
     }
@@ -813,6 +836,22 @@ fn exec_constant_select(
                     out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
                     row_vals.push(.Text(""))
                     handled = true
+                } else if lo == "set_config" && args.len() == 3u64 {
+                    let nv: DynVal = eval_expr_ctx(arena, args[0u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    let vv: DynVal = eval_expr_ctx(arena, args[1u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    let lv: DynVal = eval_expr_ctx(arena, args[2u64], eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
+                    if nv is .Null {
+                        out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
+                        row_vals.push(.Null)
+                    } else {
+                        let gname: str = dyn_val_to_cell(nv).text
+                        let gval: str = if vv is .Null { "" } else { dyn_val_to_cell(vv).text }
+                        let is_loc: bool = tri_is_true(dyn_val_to_tribool(lv))
+                        session_set_guc(mut sess, is_loc, gname, gval)?
+                        out_cols.push(QueryColumn { name: cname, type_oid: OID_TEXT })
+                        row_vals.push(.Text(gval))
+                    }
+                    handled = true
                 } else if lo == "pg_notify" {
                     if args.len() != 2u64 {
                         fail SqlError { sqlstate: "42883", message: "pg_notify(channel, payload) expects 2 arguments", hint: "" }
@@ -914,9 +953,44 @@ fn exec_constant_select(
         }
         if handled { continue }
 
+        if is_target_srf(arena, eid) {
+            // Re-execute the whole expression-only SELECT through the SRF-aware path
+            let sub_plan: SubqueryPlan = SubqueryPlan {
+                items: items.clone(),
+                distinct: false,
+                from_schema: .None,
+                from_table: .None,
+                from_alias: .None,
+                from_subquery: .None,
+                from_col_aliases: [],
+                from_func: .None,
+                joins: [],
+                where_expr: .None,
+                group_by: [],
+                having: .None,
+                order_by: [],
+                limit: .None,
+                offset: .None,
+            }
+            let si: EvalSessionInfo = EvalSessionInfo {
+                pid: base_ctx.pid,
+                branch_name: base_ctx.branch_name.clone(),
+                current_schema: base_ctx.current_schema.clone(),
+                deadline_ns: base_ctx.deadline_ns,
+                current_user: base_ctx.current_user.clone(),
+                statement_timeout: base_ctx.statement_timeout.clone(),
+                lock_timeout: base_ctx.lock_timeout.clone(),
+                tx_id: base_ctx.tx_id,
+            }
+            return exec_subquery_plan(
+                eng.dyn_store, vis_ref, sub_plan, arena, false, [], [],
+                now_us, mut uuid_nonce, params, si,
+            )?
+        }
+
         let dv: DynVal = eval_expr_ctx(arena, eid, eng.dyn_store, vis_ref, base_ctx, empty_cache, now_us, mut uuid_nonce, params)?
         let inf_oid: u32 = infer_multi_expr_oid_vt(arena, eid, eng.dyn_store, [], [])
-        let oid: i32 = if inf_oid != 0u32 && !(dv is .Null) {
+        let oid: i32 = if inf_oid != 0u32 {
             inf_oid.to_i32()
         } else {
             match dv {
@@ -1859,6 +1933,47 @@ fn exec_single_stmt(
                 lock_note_branch_write_holder(mut locks, sess.branch_id, sess.pid)
             }
         }
+    }
+    if res.emitted_notifies.len() > 0u64 {
+        for ni in 0..res.emitted_notifies.len() {
+            let (ch, pay) = res.emitted_notifies[ni]
+            let pn = PendingNotify {
+                branch_id: sess.branch_id,
+                channel: ch.clone(),
+                payload: pay.clone(),
+                sender_pid: sess.pid,
+            }
+            if sess.tx_status == .Active {
+                sess.staged_notifies.push(move pn)
+            } else {
+                rt.emitted_notifies.push(move pn)
+            }
+        }
+        res.emitted_notifies = []
+    }
+    if res.seq_updates.len() > 0u64 {
+        let sq_ops: Vec<WalOp> = Vec.with_capacity(res.seq_updates.len())
+        for si in 0..res.seq_updates.len() {
+            let (sk, st) = res.seq_updates[si]
+            sq_ops.push(.SeqSet {
+                seq_name: sk.clone(),
+                current_val: st.current_val,
+                is_called: st.is_called,
+                step: st.step,
+                is_drop: false,
+            })
+        }
+        engine_apply_dyn_ops(mut eng, sess.branch_id, .None, move sq_ops) catch {
+            EngineError.WalFailure { err } => fail map_engine_err(.WalFailure { err }),
+            _ => (),
+        }
+        res.seq_updates = []
+    }
+    if res.woken_conns.len() > 0u64 {
+        for wi in 0..res.woken_conns.len() {
+            rt.woken_conns.push(res.woken_conns[wi])
+        }
+        res.woken_conns = []
     }
     res
 }
